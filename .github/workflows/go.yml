@@ -5,67 +5,196 @@ on:
     branches:
       - master
       - develop
-    tags:        
+    tags:
       - v*
   pull_request:
     branches:
       - master
       - develop
+  # Weekly, so that new advisories and Go releases surface without a push.
+  # GitHub turns this off after 60 days without activity in the repository;
+  # turn the workflow back on in the Actions tab after a quiet spell.
+  schedule:
+    - cron: "41 4 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: write
+# Nothing by default; every job lists the permissions it needs.
+permissions: {}
+
+# Third-party actions are pinned to full commit SHAs, as a tag can be moved to
+# other code; Dependabot updates the SHAs and the version comments.
 
 jobs:
-  go:
-    name: Test, Build and Release on Tag
+  golangci:
+    name: Lint and test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Check out code
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+          # golangci-lint compares with the revision in .golangci.yml
+          # (new-from-rev), which needs the history.
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # Take the latest patch release, not the runner's cached one, so
+          # that lint and the tests see the Go release that builds releases.
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            tools/govulncheck/go.sum
+
+      # The restored module cache may come from another run: check that it
+      # still matches go.sum before building, linting and testing with it.
+      # Every later step needs this one to pass. The build cache, restored
+      # with it, holds compiled packages that this check cannot see.
+      - name: Verify the module cache
+        id: modcache
+        run: |
+          go mod verify
+          go -C tools mod verify
+          go -C tools/govulncheck mod verify
+
+      # Use the version pinned in tools/go.mod, the one `just lint` runs, so that
+      # CI and local linting agree and a new release cannot break CI. The lookup
+      # is a separate assignment, so that a failed lookup fails the step: an
+      # empty version would make the action lint with the latest release.
+      - name: Get golangci-lint version from tools/go.mod
+        id: golangci-lint-version
+        run: |
+          version=$(go -C tools list -m -f '{{.Version}}' github.com/golangci/golangci-lint/v2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Lint with .golangci.yml as it is, as `just lint` does: it reports the
+      # findings in all code changed since its new-from-rev, not only in the
+      # lines that this push or pull request changes.
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ steps.golangci-lint-version.outputs.version }}
+          # Build the linter with `go install`, which checks it against Go's
+          # checksum database; the default binary mode downloads a release
+          # archive without checking it.
+          install-mode: goinstall
+          args: --timeout=10m
+
+      # Vet the whole tree, as lint reports only the findings in changed code,
+      # and for each platform, as some files build only on one of them. The
+      # same commands as `just vet`. Run it even if linting fails, but not on
+      # an unverified cache.
+      - name: Run go vet
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
+
+      # Test in the same job, so that Go and the modules are only set up once.
+      # Run the tests even if linting fails, but not on an unverified cache.
+      - name: Run tests with the race detector and the coverage floor
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
+        run: sh scripts/coverage.sh
+
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # Take the latest patch release, not the runner's cached one, so
+          # that govulncheck sees the Go release that builds releases.
+          check-latest: true
+          # No cache: the jobs would share one cache key, and this job, which
+          # finishes first, would save a cache without the golangci-lint and
+          # test builds that the lint job needs.
+          cache: false
+
+      - name: Check that the modules are tidy and match go.sum
+        run: sh scripts/check-modules.sh
+
+      # Fails only on vulnerabilities that the code can reach, on Linux or on
+      # Windows. Run it even if the module check fails.
+      - name: Run govulncheck
+        if: ${{ !cancelled() }}
+        run: sh scripts/vuln.sh
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # cmd/mycoria/build takes the version from the tags.
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: 'go.mod'
+          go-version-file: go.mod
+          check-latest: true
+          # No cache, for the same reason as in the supply chain job.
+          cache: false
 
-      - name: Get dependencies
-        run: go mod download
-
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v8
-        continue-on-error: true
-        with:
-          version: v2.12.2
-          only-new-issues: true
-          args: --timeout=15m
-
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: Run go test
-        run: go test ./...
-
-      - name: Build Releases
+      - name: Build for every supported platform
         run: |
-          VERSION="$(git tag --points-at)"; test -z "$VERSION" && VERSION="$(git describe --tags --abbrev=0)_dev_build"; test -z "$VERSION" && VERSION="dev_build"
-          BUILD_SOURCE=$( ( git remote -v | cut -f2 | cut -d" " -f1 | head -n 1 ) || echo "unknown" )
-          BUILD_TIME=$(date -u "+%Y-%m-%dT%H:%M:%SZ" || echo "unknown")
-          LDFLAGS="-X main.Version=${VERSION} -X main.BuildSource=${BUILD_SOURCE} -X main.BuildTime=${BUILD_TIME}"
-          export CGO_ENABLED=0
-          GOOS=linux GOARCH=amd64 go build -C cmd/mycoria -ldflags "$LDFLAGS" -o dist/mycoria_linux_amd64
-          GOOS=linux GOARCH=arm64 go build -C cmd/mycoria -ldflags "$LDFLAGS" -o dist/mycoria_linux_arm64
-          GOOS=linux GOARCH=arm GOARM=7 go build -C cmd/mycoria -ldflags "$LDFLAGS" -o dist/mycoria_linux_armv7
-          GOOS=windows GOARCH=amd64 go build -C cmd/mycoria -ldflags "$LDFLAGS" -o dist/mycoria_windows_amd64.exe
-          GOOS=windows GOARCH=arm64 go build -C cmd/mycoria -ldflags "$LDFLAGS" -o dist/mycoria_windows_arm64.exe
+          sh scripts/build-release.sh
           cmd/mycoria/dist/mycoria_linux_amd64 version
 
-      - name: Publish Releases
-        uses: softprops/action-gh-release@v1
-        if: startsWith(github.ref, 'refs/tags/')
+  # Publishes a draft release for a version tag. It is the only job that may
+  # write to the repository, so it only builds and uploads, and it runs only
+  # once every other job has passed.
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [golangci, supply-chain, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          # No cache, so that a release is built only from modules that were
+          # downloaded and checked against go.sum in this job.
+          cache: false
+
+      - name: Build for every supported platform
+        run: |
+          sh scripts/build-release.sh
+          cmd/mycoria/dist/mycoria_linux_amd64 version
+
+      - name: Publish the draft release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           draft: true
           fail_on_unmatched_files: true

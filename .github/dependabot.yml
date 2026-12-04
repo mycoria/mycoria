@@ -1,0 +1,43 @@
+# Dependabot keeps the Go modules, the pinned GitHub Actions and the Docker
+# base images up to date. The cooldown holds a new release back for 7 days, so
+# that a compromised release can be caught before it gets here; security
+# updates skip it. For Go modules it counts from the commit time, which can be
+# older than the release: check the release date before merging (AGENTS.md,
+# Dependencies).
+#
+# The tool modules under tools/ are left out: Dependabot does not update Go
+# `tool` requirements, so they are upgraded by hand, as their go.mod says.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      go-modules:
+        patterns: ["*"]
+    ignore:
+      # gVisor's Go-compatible code lives on its `go` branch, which has no
+      # version tags; Dependabot would move it to a commit of the default
+      # branch, which does not build as a Go module. Update it by hand, as
+      # AGENTS.md (Dependencies) describes.
+      - dependency-name: gvisor.dev/gvisor
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
