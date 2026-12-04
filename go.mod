@@ -1,17 +1,6 @@
 module github.com/mycoria/mycoria
 
-go 1.26.3
-
-// gVisor uses special tags for go mod compatibility.
-// Tags are here: https://github.com/google/gvisor/tags
-// Option 1:
-// - go get gvisor.dev/gvisor@go
-// Option 2:
-// - require gvisor.dev/gvisor go
-// - go mod tidy # transforms the require into a valid version string
-// Option 3: Forced, but might break IDE
-// - replace gvisor.dev/gvisor => gvisor.dev/gvisor go
-require gvisor.dev/gvisor v0.0.0-20260709014902-8ed0c00a3f90
+go 1.27
 
 require (
 	github.com/brianvoe/gofakeit v3.18.0+incompatible
@@ -39,6 +28,16 @@ require (
 	golang.zx2c4.com/wireguard/windows v1.0.1
 	gopkg.in/yaml.v2 v2.4.0
 	gopkg.in/yaml.v3 v3.0.1
+	// gVisor uses special tags for go mod compatibility.
+	// Tags are here: https://github.com/google/gvisor/tags
+	// Option 1:
+	// - go get gvisor.dev/gvisor@go
+	// Option 2:
+	// - require gvisor.dev/gvisor go
+	// - go mod tidy # transforms the require into a valid version string
+	// Option 3: Forced, but might break IDE
+	// - replace gvisor.dev/gvisor => gvisor.dev/gvisor go
+	gvisor.dev/gvisor v0.0.0-20260709014902-8ed0c00a3f90
 )
 
 require (

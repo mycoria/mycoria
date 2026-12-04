@@ -1,4 +1,4 @@
-FROM golang:1.22 as builder
+FROM golang:1.27 AS builder
 
 # Ensure ca-certficates are up to date
 RUN update-ca-certificates
