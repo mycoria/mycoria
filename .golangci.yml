@@ -1,4 +1,15 @@
 version: "2"
+run:
+  go: "1.27"
+# The tree has findings from before golangci-lint ran as a blocking check in CI.
+# Report only the issues in code changed since then, so that every change is
+# clean while the old findings are fixed one concern at a time; `just lint-all`
+# lists them all.
+# TODO(lint): fix the old findings, then remove new-from-rev and every mention
+# of it and of `just lint-all` (git grep -e new-from-rev -e lint-all) — waits
+# on that cleanup.
+issues:
+  new-from-rev: 4cf95727c9c3b31a396548467fd24dd3eaaaddcd
 linters:
   default: all
   disable:
@@ -8,6 +19,7 @@ linters:
     - depguard
     - err113
     - exhaustruct
+    - exhaustruct_v5
     - forbidigo
     - funcorder
     - funlen

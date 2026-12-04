@@ -1,0 +1,75 @@
+# Justfile for Mycoria
+
+# Check this module on its own, as CI does: a go.work in a parent directory
+# would otherwise build it against other modules, or fail if it leaves it out.
+export GOWORK := "off"
+
+# Default recipe: list all available commands
+default:
+    @just --list
+
+# Check the golangci-lint config, as CI does, then lint the code changed since .golangci.yml's new-from-rev, with the version pinned in tools/go.mod
+lint:
+    @echo "Running golangci-lint..."
+    @go tool -modfile=tools/go.mod golangci-lint config verify
+    @go tool -modfile=tools/go.mod golangci-lint run --timeout=10m
+
+# List every lint finding, also those from before new-from-rev in .golangci.yml
+lint-all:
+    @go tool -modfile=tools/go.mod golangci-lint run --timeout=10m --new-from-rev=
+
+# Run tests
+test:
+    @echo "Running tests..."
+    @go test ./...
+
+# Run tests with the race detector and fail below the coverage floor
+cover:
+    @sh scripts/coverage.sh
+
+# Run tests with coverage and write an HTML report, also below the coverage floor
+test-coverage:
+    @COVERAGE_MIN=0 sh scripts/coverage.sh
+    @go tool cover -html=coverage.out -o coverage.html
+    @echo "Coverage report generated: coverage.html"
+
+# Run go vet on the whole tree, for every supported platform
+vet:
+    @go vet ./...
+    @GOOS=windows go vet ./...
+
+# Report known vulnerabilities the code can reach, for every supported platform, with govulncheck pinned in tools/govulncheck/go.mod
+vuln:
+    @sh scripts/vuln.sh
+
+# Check that every module is tidy and the module cache matches go.sum
+modules:
+    @sh scripts/check-modules.sh
+
+# Build every package
+build:
+    @echo "Building..."
+    @go build ./...
+
+# Build the release binaries for every supported platform into cmd/mycoria/dist, as CI does
+release:
+    @sh scripts/build-release.sh
+
+# Format the code with the formatters that lint checks, as .golangci.yml configures them
+fmt:
+    @echo "Formatting code..."
+    @go tool -modfile=tools/go.mod golangci-lint fmt
+
+# Tidy dependencies
+tidy:
+    @echo "Tidying dependencies..."
+    @go mod tidy
+
+# Clean build artifacts
+clean:
+    @echo "Cleaning..."
+    @rm -rf coverage.out coverage.html cmd/mycoria/dist
+
+# Run everything CI runs, without changing files: lint (with the format check), vet, tests, vulnerability scan, module checks and the release build
+check: lint vet cover vuln modules release
+    @echo "All checks passed!"
