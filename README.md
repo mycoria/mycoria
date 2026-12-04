@@ -41,6 +41,16 @@ See [Install Guide](https://mycoria.org/install/).
 
 ## Building
 
-0. Install Go
+0. Install the Go version in `go.mod`
 
 1. Run `./build` in `cmd/mycoria`
+
+[`just`](https://github.com/casey/just) runs the other tasks: `just release` builds for every
+supported platform, and `just check` runs everything CI runs.
+
+## Contributing
+
+- Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md); the rules for changes, for people and
+  coding agents, are in [`AGENTS.md`](AGENTS.md), and the review checklist in
+  [`REVIEW.md`](REVIEW.md).
+- Security: report vulnerabilities privately, as [`SECURITY.md`](SECURITY.md) describes.
