@@ -19,10 +19,23 @@ import (
 )
 
 // Default Cryptography.
+// TODO(identities): make new addresses from the key pair type of the selected
+// suite (config.Config.SelectedSuite), rather than from LegacySuite's Ed25519 —
+// waits on post-quantum identities.
 const (
 	AddressDigestAlg = crop.BLAKE3
 	AddressKeyToolID = crop.KeyPairTypeEd25519
 )
+
+// Addresses are made from Ed25519 key pairs, which crop's allow list leaves
+// out by default, as Ed25519 is not post-quantum: allow it, so that every
+// existing address keeps working.
+func init() {
+	err := crop.AddAllowedAlgorithms(AddressKeyToolID)
+	if err != nil {
+		panic(fmt.Sprintf("allow address key type: %s", err))
+	}
+}
 
 // Errors.
 var (
@@ -243,6 +256,10 @@ func tryToGenerateAddress(acceptablePrefixes, ignorePrefixes []netip.Prefix, max
 		// Check if address matches of the acceptable prefixes.
 		for _, prefix := range acceptablePrefixes {
 			if prefix.Contains(generatedIP) {
+				keyPair, err := crop.MakeEd25519KeyPair(privKey, pubKey)
+				if err != nil {
+					return nil, 0, fmt.Errorf("make key pair: %w", err)
+				}
 				return &Address{
 					PublicAddress: PublicAddress{
 						IP:        generatedIP,
@@ -252,7 +269,7 @@ func tryToGenerateAddress(acceptablePrefixes, ignorePrefixes []netip.Prefix, max
 						Easing:    easing,
 					},
 					PrivateKey: privKey,
-					KeyPair:    crop.MakeEd25519KeyPair(privKey, pubKey),
+					KeyPair:    keyPair,
 				}, easing + 1, nil
 			}
 		}
@@ -386,6 +403,14 @@ func AddressFromStorage(s AddressStorage) (*Address, error) {
 		return nil, fmt.Errorf("failed to parse private key: %w", err)
 	}
 
+	keyPair, err := crop.MakeEd25519KeyPair(
+		ed25519.PrivateKey(privKey),
+		ed25519.PublicKey(pubKey),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("make key pair: %w", err)
+	}
+
 	addr := &Address{
 		PublicAddress: PublicAddress{
 			IP:        ip,
@@ -395,10 +420,7 @@ func AddressFromStorage(s AddressStorage) (*Address, error) {
 			Easing:    s.Easing,
 		},
 		PrivateKey: privKey,
-		KeyPair: crop.MakeEd25519KeyPair(
-			ed25519.PrivateKey(privKey),
-			ed25519.PublicKey(pubKey),
-		),
+		KeyPair:    keyPair,
 	}
 	if len(addr.PrivateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("invalid private key size: %d (should be %d)", len(addr.PrivateKey), ed25519.PrivateKeySize)
@@ -454,6 +476,14 @@ func AddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, eas
 		return nil, errors.New("mycoria currently only supports Ed25519 keys")
 	}
 
+	ownKeyPair, err := crop.MakeEd25519KeyPair(
+		ed25519.PrivateKey(ed25519KeyPair.PrivateKeyData()),
+		ed25519.PublicKey(ed25519KeyPair.PublicKeyData()),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("make key pair: %w", err)
+	}
+
 	// Create and check address.
 	addr := &Address{
 		PublicAddress: PublicAddress{
@@ -464,10 +494,7 @@ func AddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, eas
 			Easing:    easing,
 		},
 		PrivateKey: ed25519.PrivateKey(ed25519KeyPair.PrivateKeyData()),
-		KeyPair: crop.MakeEd25519KeyPair(
-			ed25519.PrivateKey(ed25519KeyPair.PrivateKeyData()),
-			ed25519.PublicKey(ed25519KeyPair.PublicKeyData()),
-		),
+		KeyPair:    ownKeyPair,
 	}
 	if len(addr.PrivateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("invalid private key size: %d (should be %d)", len(addr.PrivateKey), ed25519.PrivateKeySize)

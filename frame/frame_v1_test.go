@@ -297,7 +297,7 @@ func getTestSessions(t *testing.T) (s1, s2 *state.Session) {
 		e1 := s1.Encryption()
 		e2 := s2.Encryption()
 		// Client
-		kxKey1, kxType1, err := e1.InitKeyClientStart()
+		kxKey1, kxType1, err := e1.InitKeyClientStart(m.DefaultSuite)
 		if err != nil {
 			t.Fatal(err)
 		}
