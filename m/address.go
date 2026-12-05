@@ -13,8 +13,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/mycoria/crop"
 	"github.com/tevino/abool"
+
+	"github.com/mycoria/crop"
 )
 
 // Default Cryptography.

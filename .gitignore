@@ -1,8 +1,9 @@
 # Binaries
 cmd/mycoria/mycoria*
 
-# Test Data
-testdata
+# Local test data, such as configs with private keys. Only the one at the root:
+# the testdata directories of packages hold fuzz inputs to commit.
+/testdata
 
 # Release Builds
 cmd/mycoria/dist
@@ -12,3 +13,12 @@ DEV.md
 
 # MacOS
 .DS_Store
+
+# Coverage output of `just cover` and `just test-coverage`.
+/coverage.out
+/coverage.html
+
+# Personal and runtime files of Claude Code.
+/.claude/settings.local.json
+/.claude/scheduled_tasks.lock
+/.claude/worktrees/

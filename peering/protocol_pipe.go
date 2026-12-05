@@ -13,12 +13,12 @@ func NewConnectedPipeStacks() (Protocol, Protocol) {
 	b := make(chan net.Conn)
 
 	return &protocolPipe{
-			acceptIn:  a,
-			acceptOut: b,
-		}, &protocolPipe{
-			acceptIn:  b,
-			acceptOut: a,
-		}
+		acceptIn:  a,
+		acceptOut: b,
+	}, &protocolPipe{
+		acceptIn:  b,
+		acceptOut: a,
+	}
 }
 
 type protocolPipe struct {
