@@ -64,6 +64,14 @@ type Router struct { //nolint:maligned
 	// Behavior will slightly change over time and also depends on other routers
 	// playing along - do not use for workarounds.
 	Lite bool `json:"lite,omitempty" yaml:"lite,omitempty"`
+
+	// Suite selects the default suite: the one whose key exchange the router
+	// offers to set up encryption with other routers, except with routers
+	// whose identity is of "ClassicV1", or unknown, which may run a release
+	// that knows no other suite and get ClassicV1. It is "SolidV1" if not set; "LiteV1" suits
+	// light devices, and "ClassicV1" networks whose routers have not all
+	// updated yet. Routers accept every suite, whichever they selected.
+	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
 }
 
 // FriendConfig is a trusted router in the network.

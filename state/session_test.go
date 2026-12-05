@@ -25,7 +25,7 @@ func TestKeyExchange(t *testing.T) {
 	// Setup encryption.
 
 	// Client
-	kxKey1, kxType1, err := e1.InitKeyClientStart()
+	kxKey1, kxType1, err := e1.InitKeyClientStart(m.DefaultSuite)
 	if err != nil {
 		t.Fatal(err)
 	}

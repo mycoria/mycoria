@@ -254,9 +254,11 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// Sign it with the frame later.
 	resp.Challenge = r.Challenge
 
-	// Generate key exchange.
+	// Generate key exchange, of the suite that the peer's verified identity
+	// calls for.
 	if state.client {
-		kxKey, kxType, err := state.session.Encryption().InitKeyClientStart()
+		suite := m.OfferSuite(remoteAddr.Type, state.peering.instance.Config().SelectedSuite())
+		kxKey, kxType, err := state.session.Encryption().InitKeyClientStart(suite)
 		if err != nil {
 			return nil, fmt.Errorf("init key exchange: %w", err)
 		}

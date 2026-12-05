@@ -120,8 +120,9 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 	}
 
 	// Initialize encryption session decoupled, as destination may not be known.
+	suite := h.r.instance.State().OfferSuite(dstIP)
 	pingState.encSession = state.NewEncryptionSession()
-	kxKey, kxType, err := pingState.encSession.InitKeyClientStart()
+	kxKey, kxType, err := pingState.encSession.InitKeyClientStart(suite)
 	if err != nil {
 		return nil, fmt.Errorf("init key exchange: %w", err)
 	}

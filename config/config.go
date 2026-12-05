@@ -104,6 +104,13 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 	if c.System.TunMTU != 0 {
 		c.SetTunMTU(c.System.TunMTU)
 	}
+	// Refuse a suite that routers do not support, so that a typo fails at
+	// startup instead of every key exchange.
+	if c.Router.Suite != "" {
+		if _, ok := m.GetSuite(c.Router.Suite); !ok {
+			return nil, fmt.Errorf("router.suite %q is not supported - use one of: %s", c.Router.Suite, strings.Join(m.SuiteNames(), ", "))
+		}
+	}
 	if !test && c.System.StatePath != "" && !filepath.IsAbs(c.System.StatePath) {
 		return nil, errors.New("system.statePath must be an absolute path")
 	}
@@ -444,6 +451,16 @@ func (c *Config) GetRouterInfo() *m.RouterInfo {
 	// Set and return.
 	info.PublicServices = srv
 	return info
+}
+
+// SelectedSuite returns the name of the default suite, which the router offers
+// to other routers to set up encryption (see m.OfferSuite): router.suite, or
+// m.DefaultSuite if it is not set.
+func (c *Config) SelectedSuite() string {
+	if c.Router.Suite == "" {
+		return m.DefaultSuite
+	}
+	return c.Router.Suite
 }
 
 // DevMode returns if the development mode is enabled.

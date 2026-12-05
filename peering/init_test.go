@@ -1,10 +1,9 @@
 package peering
 
 import (
+	"bytes"
 	"context"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
 
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
@@ -15,6 +14,10 @@ import (
 
 var testData = []byte("The quick brown fox jumps over the lazy dog. ")
 
+// TestPeeringInit checks that two routers peer, and that the link encryption
+// they set up works both ways. Both have Ed25519 identities, of the legacy
+// suite, so the client offers that suite rather than the one it selected:
+// either may run a release from before suites.
 func TestPeeringInit(t *testing.T) {
 	t.Parallel()
 
@@ -22,6 +25,7 @@ func TestPeeringInit(t *testing.T) {
 		Router: config.Router{
 			Universe:       "test",
 			UniverseSecret: "password",
+			Suite:          "LiteV1",
 		},
 	})
 	cB := config.MakeTestConfig(config.Store{
@@ -73,6 +77,11 @@ func TestPeeringInit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, linkEnc := range []*state.EncryptionSession{linkEncA, linkEncB} {
+		if got := linkEnc.Suite(); got != m.LegacySuite {
+			t.Fatalf("link encryption uses suite %q, want %s", got, m.LegacySuite)
+		}
+	}
 
 	// Send some messages as test.
 	testFrameData := make([]byte, FrameOffset+len(testData)+FrameOverhead)
@@ -94,7 +103,9 @@ func TestPeeringInit(t *testing.T) {
 		}
 	}
 
-	assert.Equal(t, testData, testFrame.LinkData(), "link data must match")
+	if !bytes.Equal(testData, testFrame.LinkData()) {
+		t.Fatal("link data does not match")
+	}
 }
 
 func getTestInstance(t *testing.T, c *config.Config) instance {

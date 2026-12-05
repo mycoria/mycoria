@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
@@ -77,6 +78,17 @@ func (state *State) Stop() error {
 	state.mgr.WaitForWorkers(10 * time.Second)
 
 	return nil
+}
+
+// OfferSuite returns the name of the suite that the router offers to the
+// router with the given IP to set up encryption: the one that m.OfferSuite
+// returns for that router's identity, if the state knows it.
+func (state *State) OfferSuite(ip netip.Addr) string {
+	var identity crop.KeyPairType
+	if session := state.GetSession(ip); session != nil && session.Address() != nil {
+		identity = session.Address().Type
+	}
+	return m.OfferSuite(identity, state.instance.Config().SelectedSuite())
 }
 
 // AddRouter adds a router to the state manager.

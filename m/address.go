@@ -19,6 +19,9 @@ import (
 )
 
 // Default Cryptography.
+// TODO(identities): make new addresses from the key pair type of the selected
+// suite (config.Config.SelectedSuite), rather than from LegacySuite's Ed25519 —
+// waits on post-quantum identities.
 const (
 	AddressDigestAlg = crop.BLAKE3
 	AddressKeyToolID = crop.KeyPairTypeEd25519
