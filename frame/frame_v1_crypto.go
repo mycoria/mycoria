@@ -112,8 +112,12 @@ func (f *FrameV1) SignRaw(key ed25519.PrivateKey) error {
 	return nil
 }
 
-// VerifyRaw verifies the raw frame, with any special handling.
+// VerifyRaw verifies the raw frame, with any special handling. It fails for a
+// key that is not an Ed25519 public key, on which ed25519.Verify would panic.
 func (f *FrameV1) VerifyRaw(key ed25519.PublicKey) error {
+	if len(key) != ed25519.PublicKeySize {
+		return ErrVerificationFailed
+	}
 	if !ed25519.Verify(key, f.data[:f.authIndex], f.authData()) {
 		return ErrVerificationFailed
 	}

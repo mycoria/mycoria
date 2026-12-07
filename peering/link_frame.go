@@ -1,6 +1,7 @@
 package peering
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/mycoria/mycoria/m"
@@ -27,6 +28,11 @@ import (
 const (
 	FrameOffset   = 12
 	FrameOverhead = 16
+)
+
+var (
+	errLinkFrameTooShort           = errors.New("link frame too short")
+	errUnsupportedLinkFrameVersion = errors.New("unsupported link frame version")
 )
 
 // LinkFrame is a minimal frame used to protect links.
@@ -120,8 +126,18 @@ func (f LinkFrame) Seal(encrypt *state.EncryptionSession) error {
 	return nil
 }
 
-// Unseal decrypts the link frame.
+// Unseal decrypts the link frame. It fails for a link frame that is too short
+// to hold the header and the MAC, or of another version.
 func (f LinkFrame) Unseal(encrypt *state.EncryptionSession) error {
+	// Check the size and version before slicing: the bytes come from the peer,
+	// before anything is authenticated.
+	if len(f) < FrameOffset+FrameOverhead {
+		return errLinkFrameTooShort
+	}
+	if f.Version() != 1 {
+		return errUnsupportedLinkFrameVersion
+	}
+
 	// Prepare.
 	seqNum := f.SequenceNum()
 	c, err := encrypt.In(seqNum, false)

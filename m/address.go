@@ -60,6 +60,10 @@ func (addr *Address) SignWithContext(data, context []byte) (sig []byte, err erro
 	return addr.PrivateKey.Sign(nil, data, &ed25519.Options{Context: string(context)})
 }
 
+// errInvalidPublicKeySize is returned for a public key that is not the size
+// of an Ed25519 public key.
+var errInvalidPublicKeySize = errors.New("invalid public key size")
+
 // PublicAddress is the public part of an address in a shareable form.
 type PublicAddress struct {
 	IP        netip.Addr        `cbor:"i,omitempty" json:"ip,omitempty"   yaml:"ip,omitempty"`
@@ -69,13 +73,22 @@ type PublicAddress struct {
 	Easing    uint64            `cbor:"e,omitempty" json:"easing,omitempty"  yaml:"easing,omitempty"`
 }
 
-// VerifySig verifies the given data and signature.
+// VerifySig verifies the given data and signature. It fails for a public key
+// that is not an Ed25519 key, on which ed25519.Verify would panic.
 func (addr *PublicAddress) VerifySig(data, sig []byte) (ok bool) {
+	if len(addr.PublicKey) != ed25519.PublicKeySize {
+		return false
+	}
 	return ed25519.Verify(addr.PublicKey, data, sig)
 }
 
-// VerifySigWithContext verifies the given data and signature.
+// VerifySigWithContext verifies the given data and signature. It fails for a
+// public key that is not an Ed25519 key, on which ed25519.VerifyWithOptions
+// would panic.
 func (addr *PublicAddress) VerifySigWithContext(data, sig, context []byte) error {
+	if len(addr.PublicKey) != ed25519.PublicKeySize {
+		return errInvalidPublicKeySize
+	}
 	return ed25519.VerifyWithOptions(
 		addr.PublicKey, data, sig,
 		&ed25519.Options{Context: string(context)},
@@ -220,7 +233,10 @@ func tryToGenerateAddress(acceptablePrefixes, ignorePrefixes []netip.Prefix, max
 
 	// Prepare for hashing.
 	h := AddressDigestAlg.New()
-	baseBuf := makeAddressDigestData(crop.KeyPairTypeEd25519, pubKey)
+	baseBuf, err := makeAddressDigestData(crop.KeyPairTypeEd25519, pubKey)
+	if err != nil {
+		return nil, 0, err
+	}
 	easingBuf := make([]byte, 8)
 	digestBuf := make([]byte, 512/8)
 
@@ -278,7 +294,13 @@ func tryToGenerateAddress(acceptablePrefixes, ignorePrefixes []netip.Prefix, max
 	return nil, 0, nil
 }
 
-// VerifyAddressKey checks if the given IP address matches the digest of the given key type and data.
+// VerifyAddressKey checks that the IP is derived from the public key, with the
+// given hash, key type and easing. The values usually come from other nodes,
+// before anything is authenticated, so it checks them before it hashes: the
+// hash must be known, as crop's Hash.New returns nil for an unknown name, and
+// the key must be an Ed25519 key of the right size, the only type that
+// addresses are made from, as signature verification panics on a key of
+// another size.
 func VerifyAddressKey(ip netip.Addr, digestAlg crop.Hash, keyType crop.KeyPairType, pubKeyData []byte, easing uint64) error {
 	// Check parameters.
 	switch {
@@ -286,14 +308,21 @@ func VerifyAddressKey(ip netip.Addr, digestAlg crop.Hash, keyType crop.KeyPairTy
 		return errors.New("IP not specified")
 	case digestAlg == "":
 		return errors.New("hash algorithm not specified")
+	case !digestAlg.IsValid():
+		return errors.New("unknown hash algorithm")
 	case keyType == "":
 		return errors.New("key type not specified")
-	case len(pubKeyData) == 0:
-		return errors.New("key not specified")
+	case keyType != AddressKeyToolID:
+		return errors.New("unsupported key type")
+	case len(pubKeyData) != ed25519.PublicKeySize:
+		return errInvalidPublicKeySize
 	}
 
 	// Make comparison.
-	digest := makeAddressDigest(digestAlg, keyType, pubKeyData, easing)
+	digest, err := makeAddressDigest(digestAlg, keyType, pubKeyData, easing)
+	if err != nil {
+		return err
+	}
 	if len(digest) < 16 {
 		return fmt.Errorf("digest has only %d/16 of required bytes", len(digest))
 	}
@@ -306,7 +335,10 @@ func VerifyAddressKey(ip netip.Addr, digestAlg crop.Hash, keyType crop.KeyPairTy
 
 // DigestToAddress derives an IP address from the given parameters.
 func DigestToAddress(digestAlg crop.Hash, keyToolID crop.KeyPairType, pubKeyData []byte, easing uint64) (ip netip.Addr, err error) {
-	digest := makeAddressDigest(digestAlg, keyToolID, pubKeyData, easing)
+	digest, err := makeAddressDigest(digestAlg, keyToolID, pubKeyData, easing)
+	if err != nil {
+		return netip.Addr{}, err
+	}
 	return digestToAddress(digest)
 }
 
@@ -320,31 +352,37 @@ func digestToAddress(digest []byte) (ip netip.Addr, err error) {
 	return ip, nil
 }
 
-func makeAddressDigest(digestAlg crop.Hash, keyToolID crop.KeyPairType, pubKeyData []byte, easing uint64) []byte {
-	// Create hasher.
+func makeAddressDigest(digestAlg crop.Hash, keyToolID crop.KeyPairType, pubKeyData []byte, easing uint64) ([]byte, error) {
+	// Create hasher. New returns nil for an unknown hash name.
 	h := digestAlg.New()
+	if h == nil {
+		return nil, errors.New("unknown hash algorithm")
+	}
 
 	// Hash data.
-	_, _ = h.Write(makeAddressDigestData(keyToolID, pubKeyData))
+	data, err := makeAddressDigestData(keyToolID, pubKeyData)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = h.Write(data) // hash.Hash never returns an error on Write().
 
 	// Hash easing, if used.
 	if easing > 0 {
 		easingBuf := make([]byte, 8)
 		PutUint64(easingBuf, easing)
-		h.Write(easingBuf)
+		_, _ = h.Write(easingBuf) // hash.Hash never returns an error on Write().
 	}
 
 	// Return result.
-	defer h.Reset()
-	return h.Sum(nil)
+	return h.Sum(nil), nil
 }
 
-func makeAddressDigestData(keyToolID crop.KeyPairType, pubKeyData []byte) []byte {
-	// Check sizes.
+func makeAddressDigestData(keyToolID crop.KeyPairType, pubKeyData []byte) ([]byte, error) {
+	// Check sizes, so that the lengths fit their fields. Key types and keys
+	// from other nodes can be of any size.
 	keyToolData := []byte(keyToolID)
 	if len(keyToolData) > 0xFF || len(pubKeyData) > 0xFFFF {
-		// Will be triggered in tests or generation at worst, but not in router.
-		panic("sizes out of bound")
+		return nil, errors.New("key type or key too long for an address")
 	}
 
 	// Create buf in the right size.
@@ -363,7 +401,7 @@ func makeAddressDigestData(keyToolID crop.KeyPairType, pubKeyData []byte) []byte
 		panic("buf too small")
 	}
 
-	return buf
+	return buf, nil
 }
 
 // AddressStorage is an address in a storable format.

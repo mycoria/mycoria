@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 )
@@ -12,6 +13,10 @@ import (
 const (
 	MaxRoutableSwitchLabel = 127   // Fits into 1 byte varint
 	MaxPrivateSwitchLabel  = 16383 // Fits into 2 byte varint
+
+	// maxSwitchBlockSize is the size of the largest switch block that a frame
+	// holds: its length field is one byte.
+	maxSwitchBlockSize = 255
 
 	MinHopDelay = 5 // In milliseconds.
 )
@@ -77,8 +82,13 @@ blockScan:
 		}
 	}
 
-	// Add return label at correct position and reverse it.
-	labelSlot := block[returnLabelStart : returnLabelStart+returnLabel.EncodedSize()]
+	// Add return label at correct position and reverse it. Check that it fits
+	// first: the block comes from another node and may leave no room for it.
+	returnLabelEnd := returnLabelStart + returnLabel.EncodedSize()
+	if returnLabelEnd > len(block) {
+		return 0, ErrBufTooSmall
+	}
+	labelSlot := block[returnLabelStart:returnLabelEnd]
 	binary.PutUvarint(labelSlot, uint64(returnLabel))
 	slices.Reverse[[]byte, byte](labelSlot)
 
@@ -174,19 +184,21 @@ func (sp *SwitchPath) CalculateBlockSize() (int, error) {
 		return 0, errors.New("invalid switch path")
 	}
 
-	// Build label simulation with encoded sizes.
-	var size uint8
+	// Build label simulation with encoded sizes. Add them up as int: the
+	// hops come from announcements of other nodes, and a sum that wraps would
+	// give a block too small for its labels.
+	var size int
 	// Size simulation contains both hop paths in the order they are added,
 	// but the zero label in the center overlaps!
-	sizeSim := make([]uint8, len(sp.Hops)*2-1)
+	sizeSim := make([]int, len(sp.Hops)*2-1)
 	for i := 0; i < len(sp.Hops); i++ {
-		sizeSim[i] = uint8(sp.Hops[i].ForwardLabel.EncodedSize())
-		sizeSim[len(sp.Hops)+i-1] = uint8(sp.Hops[i].ReturnLabel.EncodedSize())
+		sizeSim[i] = sp.Hops[i].ForwardLabel.EncodedSize()
+		sizeSim[len(sp.Hops)+i-1] = sp.Hops[i].ReturnLabel.EncodedSize()
 	}
 	// Now, simulate the label rotation and check every rotation for the required size.
 	// Labels are always one element shorter than the path.
 	for i := 0; i <= len(sp.Hops); i++ {
-		var caseSize uint8
+		var caseSize int
 		for j := i; j < i+len(sp.Hops)-1; j++ {
 			caseSize += sizeSim[j]
 		}
@@ -195,7 +207,10 @@ func (sp *SwitchPath) CalculateBlockSize() (int, error) {
 		}
 	}
 	// fmt.Println(sizeSim)
-	return int(size), nil
+	if size > maxSwitchBlockSize {
+		return 0, fmt.Errorf("switch path needs a block of %d bytes, more than %d", size, maxSwitchBlockSize)
+	}
+	return size, nil
 
 	// Failed Alternative 1:
 	// Count encoded size of both all forward and return labels separately, use bigger of the two.

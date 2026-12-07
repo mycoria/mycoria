@@ -573,8 +573,13 @@ func (f *FrameV1) Clone() Frame {
 	c.builder = f.builder
 	c.psDataOffset = f.psDataOffset
 
-	// Copy pooled slice to new pooled slice.
-	c.pooledSlice = f.builder.GetPooledSlice(len(c.pooledSlice))
+	// Copy pooled slice to a new pooled slice of the same size, so that the
+	// clone keeps the frame's margins. A slice larger than every pool size is
+	// not pooled.
+	c.pooledSlice = f.builder.GetPooledSlice(len(f.pooledSlice))
+	if c.pooledSlice == nil {
+		c.pooledSlice = make([]byte, len(f.pooledSlice))
+	}
 	copy(c.pooledSlice, f.pooledSlice)
 
 	// Recreate correct data slice.
