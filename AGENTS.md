@@ -48,13 +48,14 @@ development tools; `scripts/` holds the shell scripts that CI and the `Justfile`
 
 | Command | What it does |
 |---|---|
-| `just check` | Everything CI runs: lint (including the format check), vet, tests with race detector and coverage floor, vulnerability scan, module checks, release build |
+| `just check` | Everything CI runs: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release build |
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
 | `just lint` | golangci-lint, in the version pinned in `tools/go.mod`, on the code changed since `new-from-rev` |
 | `just lint-all` | Every lint finding, also in older code |
 | `just vet` | go vet on the whole tree, for Linux and Windows |
 | `just cover` | Tests with the race detector; fails below the coverage floor in `scripts/coverage.sh` |
+| `just fuzz` | Every fuzz target for 10s (`FUZZTIME=1m just fuzz` for longer) |
 | `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod`, for Linux and Windows |
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
 | `just release` | The binaries for every supported platform, into `cmd/mycoria/dist` |
@@ -211,7 +212,8 @@ Other nodes run older releases, and routers keep their config and state across u
   present tense — not the story of the bug that led to it.
 - New code that parses input from other nodes gets a fuzz target; a crash saves its input
   under the package's `testdata/fuzz/`: fix the bug and commit that file, so that it stays a
-  regression test.
+  regression test. In CI, the input is in the run's `fuzz-crashers` artifact, whose root is the
+  repository's: `gh run download <run-id> -n fuzz-crashers -D .` puts it in place.
 - CI fails when total coverage drops below the floor in `scripts/coverage.sh`. Raise the floor
   when coverage rises; never lower it to make a change pass.
 

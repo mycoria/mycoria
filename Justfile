@@ -33,6 +33,10 @@ test-coverage:
     @go tool cover -html=coverage.out -o coverage.html
     @echo "Coverage report generated: coverage.html"
 
+# Run every fuzz target for 10s, or for FUZZTIME (`FUZZTIME=1m just fuzz`)
+fuzz:
+    @sh scripts/fuzz.sh
+
 # Run go vet on the whole tree, for every supported platform
 vet:
     @go vet ./...
@@ -70,6 +74,6 @@ clean:
     @echo "Cleaning..."
     @rm -rf coverage.out coverage.html cmd/mycoria/dist
 
-# Run everything CI runs, without changing files: lint (with the format check), vet, tests, vulnerability scan, module checks and the release build
-check: lint vet cover vuln modules release
+# Run everything CI runs, without changing files: lint (with the format check), vet, tests, fuzz smoke test, vulnerability scan, module checks and the release build
+check: lint vet cover fuzz vuln modules release
     @echo "All checks passed!"

@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte(" !\"#$\xab%&'()*+,.\xab01\x02012789ABCXYZabcxyz !\"#\xab$%&'()*+,.\xab01\x02012789ABCXYZabcxyz !\xab\"#$%&'()*+,\xab.\xab01\x02012789ABCXYZabcxyz !\"#$%&'()*+,.\xab0\x00")
+uint16(299)

@@ -102,6 +102,26 @@ jobs:
         if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
         run: sh scripts/coverage.sh
 
+      # Briefly fuzz every fuzz target, with the same loop as `just fuzz`.
+      - name: Run fuzz smoke test
+        id: fuzz
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
+        run: sh scripts/fuzz.sh
+
+      # A crash saves its input under the package's testdata/fuzz/, which the
+      # log does not show. Keep it, so that it can be committed as a
+      # regression test. The fuzz targets are public, so the input tells an
+      # attacker little that a short fuzz run of their own would not; keep it
+      # no longer than needed.
+      - name: Upload the inputs of fuzz crashes
+        if: ${{ failure() && steps.fuzz.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers
+          path: "**/testdata/fuzz/"
+          if-no-files-found: ignore
+          retention-days: 14
+
   supply-chain:
     name: Supply chain
     runs-on: ubuntu-latest
