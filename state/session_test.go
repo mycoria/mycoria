@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	mathrand "math/rand"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -120,11 +121,16 @@ func TestSequence(t *testing.T) {
 	}
 }
 
+// TestTimeSequence checks that the replay table accepts the times that Next
+// hands out in order, and refuses duplicates and late ones when they arrive
+// shuffled.
 func TestTimeSequence(t *testing.T) {
 	t.Parallel()
 
 	var (
 		sh        = NewTimeSequenceHandler(DefaultPrecision)
+		rt        = newReplayTable(nil, time.Time{}, maxReplayEntries)
+		ip        = netip.MustParseAddr("fd00::1")
 		batches   = 100
 		batchSize = 100
 	)
@@ -151,7 +157,7 @@ func TestTimeSequence(t *testing.T) {
 			errs     = make(map[string]int)
 		)
 		for _, timestamp := range times {
-			err := sh.Check(timestamp)
+			err := rt.check(ip, timestamp, netip.Addr{}, false, time.Now())
 			if err != nil {
 				errs[err.Error()]++
 			} else {

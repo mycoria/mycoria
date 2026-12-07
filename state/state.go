@@ -24,6 +24,8 @@ type State struct {
 	sessions     map[netip.Addr]*Session
 	sessionsLock sync.Mutex
 
+	replay *replayTable
+
 	instance instance
 }
 
@@ -55,6 +57,7 @@ func New(instance instance, store storage.Storage) *State {
 		maxStorageSize: maxStorageSize,
 
 		sessions: make(map[netip.Addr]*Session),
+		replay:   newReplayTable(instance.Config(), instance.Config().Started(), maxReplayEntries),
 		instance: instance,
 	}
 }
@@ -228,6 +231,25 @@ func (state *State) SetEncryptionSession(ip netip.Addr, encSession *EncryptionSe
 	return nil
 }
 
+// LinkUp records that a link to the given peer is up: the replay table pins
+// the peer and counts the link for its link share. It is safe for concurrent
+// use.
+func (state *State) LinkUp(peer netip.Addr) {
+	state.replay.linkUp(peer)
+}
+
+// LinkDown records that the link to the given peer is down. It is safe for
+// concurrent use.
+func (state *State) LinkDown(peer netip.Addr) {
+	state.replay.linkDown(peer)
+}
+
+// ReplayInfo returns what the replay table holds for the given router. It is
+// safe for concurrent use.
+func (state *State) ReplayInfo(ip netip.Addr) ReplayInfo {
+	return state.replay.info(ip)
+}
+
 // GetSession returns a new session for the given router.
 func (state *State) GetSession(ip netip.Addr) *Session {
 	state.sessionsLock.Lock()
@@ -271,8 +293,9 @@ func (state *State) sessionCleanerWorker(w *mgr.WorkerCtx) error {
 		case <-w.Done():
 			return nil
 		case <-ticker.C:
-			// Clean session every tick.
+			// Clean sessions and the replay table every tick.
 			state.cleanSessions()
+			state.replay.clean(time.Now())
 
 			// Clean storage every 10 ticks.
 			// TODO: Clean storage in separate worker.

@@ -292,63 +292,71 @@ func getTestSessions(t *testing.T) (s1, s2 *state.Session) {
 	t.Helper()
 
 	generateTestSessions.Do(func() {
-		ctx := context.Background()
-		config := &config.Config{}
-
-		a1, _, err := m.GeneratePrivacyAddress(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		a2, _, err := m.GeneratePrivacyAddress(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		state := state.New(&instanceStub{
-			IdentityStub: a1,
-			ConfigStub:   config,
-		}, nil)
-		err = state.AddRouter(&a1.PublicAddress)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = state.AddRouter(&a2.PublicAddress)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		s1 = state.GetSession(a1.IP)
-		if s1 == nil {
-			t.Fatal("failed to get session 1")
-		}
-		s2 = state.GetSession(a2.IP)
-		if s1 == nil {
-			t.Fatal("failed to get session 2")
-		}
-
-		// Setup encryption.
-		e1 := s1.Encryption()
-		e2 := s2.Encryption()
-		// Client
-		kxKey1, kxType1, err := e1.InitKeyClientStart(m.DefaultSuite)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Server
-		kxKey2, kxType2, err := e2.InitKeyServer(kxKey1, kxType1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Client
-		err = e1.InitKeyClientComplete(kxKey2, kxType2)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		generatedS1 = s1
-		generatedS2 = s2
+		_, generatedS1, generatedS2 = newTestSessions(t)
 	})
 
 	return generatedS1, generatedS2
+}
+
+// newTestSessions returns a new state, whose identity is the router of s1,
+// and two of its sessions with encryption set up between them: frames that
+// s1's router seals for s2 unseal with s1.
+func newTestSessions(t *testing.T) (st *state.State, s1, s2 *state.Session) {
+	t.Helper()
+
+	ctx := context.Background()
+	config := &config.Config{}
+
+	a1, _, err := m.GeneratePrivacyAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, _, err := m.GeneratePrivacyAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := state.New(&instanceStub{
+		IdentityStub: a1,
+		ConfigStub:   config,
+	}, nil)
+	err = state.AddRouter(&a1.PublicAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = state.AddRouter(&a2.PublicAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s1 = state.GetSession(a1.IP)
+	if s1 == nil {
+		t.Fatal("failed to get session 1")
+	}
+	s2 = state.GetSession(a2.IP)
+	if s1 == nil {
+		t.Fatal("failed to get session 2")
+	}
+
+	// Setup encryption.
+	e1 := s1.Encryption()
+	e2 := s2.Encryption()
+	// Client
+	kxKey1, kxType1, err := e1.InitKeyClientStart(m.DefaultSuite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Server
+	kxKey2, kxType2, err := e2.InitKeyServer(kxKey1, kxType1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Client
+	err = e1.InitKeyClientComplete(kxKey2, kxType2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return state, s1, s2
 }
 
 // instanceStub is a stub to easily create an inst.Ance.
@@ -389,4 +397,60 @@ func (stub *instanceStub) FrameBuilder() *Builder {
 // State returns the state manager.
 func (stub *instanceStub) State() *state.State {
 	return stub.StateStub
+}
+
+// recvLinkStub is a link that frames come through.
+type recvLinkStub struct {
+	LinkAccessor
+
+	peer netip.Addr
+}
+
+func (l recvLinkStub) Peer() netip.Addr { return l.peer }
+func (l recvLinkStub) Outgoing() bool   { return false }
+
+// TestUnsealFeedsReplayTable checks that unsealing a signed frame records the
+// peer of the link that it came through in the replay table, which the link
+// share needs, and that a sealed frame that opens adds standing there.
+func TestUnsealFeedsReplayTable(t *testing.T) {
+	t.Parallel()
+
+	st, s1, s2 := newTestSessions(t)
+	ip := s1.Address().IP
+	peer := netip.MustParseAddr("fd00::1")
+	b := NewFrameBuilder()
+
+	signed, err := b.NewFrameV1(ip, s2.Address().IP, RouterPing, nil, testData, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = signed.Seal(s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed.SetRecvLink(recvLinkStub{peer: peer})
+	err = signed.Unseal(s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := st.ReplayInfo(ip)
+	if !info.Known || info.Via != peer {
+		t.Fatalf("replay entry %+v, want one through link %s", info, peer)
+	}
+
+	sealed, err := b.NewFrameV1(ip, s2.Address().IP, NetworkTraffic, nil, testData, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sealed.Seal(s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sealed.Unseal(s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keepUntil := st.ReplayInfo(ip).KeepUntil; !keepUntil.After(info.KeepUntil) {
+		t.Fatal("an opened sealed frame added no standing")
+	}
 }

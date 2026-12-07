@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
@@ -127,6 +128,11 @@ func getTestInstance(t *testing.T, c *config.Config) instance {
 
 	// Set margins.
 	instance.FrameBuilderStub.SetFrameMargins(FrameOffset, FrameOverhead)
+
+	// Requests are dated up to a millisecond and a half back; wait, so that
+	// those of the test are not older than the router's start, before which
+	// the replay table refuses signed frames.
+	time.Sleep(2 * time.Millisecond)
 
 	return instance
 }

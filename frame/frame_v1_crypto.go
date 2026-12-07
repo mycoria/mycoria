@@ -80,7 +80,7 @@ func (f *FrameV1) Unseal(s *state.Session) error {
 		if err := f.VerifyRaw(s.Signing().RemotePubKey()); err != nil {
 			return fmt.Errorf("verify: %w", err)
 		}
-		return s.Signing().Seq().Check(f.SequenceTime())
+		return s.CheckSignedTime(f.SequenceTime(), f.RecvLink())
 
 	case MessageClassPriorityEncrypted, MessageClassEncrypted:
 		// Decrypt and authenticate, and check the sequence number.
@@ -94,6 +94,7 @@ func (f *FrameV1) Unseal(s *state.Session) error {
 		if err != nil {
 			return fmt.Errorf("decrypt: %w", err)
 		}
+		s.RecordOpenedFrame()
 		return nil
 
 	case MessageClassUnknown:

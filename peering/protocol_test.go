@@ -5,7 +5,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"golang.org/x/exp/slog"
 
 	"github.com/mycoria/mycoria/config"
@@ -88,8 +87,25 @@ func TestProtocol(t *testing.T) {
 
 	// Wait for message to arrive.
 	<-arrived1
-	assert.Equal(t, testRequest, result1, "result must match")
+	if result1 != testRequest {
+		t.Fatalf("received %q, want %q", result1, testRequest)
+	}
 	t.Log("received test message!")
+
+	// Linked peers are pinned in each other's replay table, and their
+	// handshake recorded no link.
+	for _, view := range []struct {
+		local  instance
+		remote netip.Addr
+	}{
+		{i1, i2.Identity().IP},
+		{i2, i1.Identity().IP},
+	} {
+		info := view.local.State().ReplayInfo(view.remote)
+		if !info.Known || !info.Pinned || info.Via.IsValid() {
+			t.Fatalf("replay entry of linked peer: %+v", info)
+		}
+	}
 
 	err = p1.Stop()
 	if err != nil {
@@ -98,5 +114,53 @@ func TestProtocol(t *testing.T) {
 	err = p2.Stop()
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Peers whose links are closed are no longer pinned.
+	if i1.State().ReplayInfo(i2.Identity().IP).Pinned {
+		t.Fatal("peer still pinned after its link closed")
+	}
+}
+
+// TestRemoveReplacedLink checks that removing a link that a second link to
+// the same peer replaced leaves the peer listed, routed and pinned in the
+// replay table, and the second link's label listed, so that a peer that
+// connected twice keeps working when one of the links closes.
+func TestRemoveReplacedLink(t *testing.T) {
+	t.Parallel()
+
+	i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(i, nil)
+	peer := netip.MustParseAddr("fd00::1")
+	// Both setups may derive the same switch label.
+	first := &LinkBase{peer: peer, switchLabel: 1, peering: p}
+	second := &LinkBase{peer: peer, switchLabel: 1, peering: p}
+	for _, link := range []*LinkBase{first, second} {
+		err := p.AddLink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p.RemoveLink(first)
+	if p.GetLink(peer) != Link(second) || p.GetLinkByLabel(1) != Link(second) {
+		t.Fatal("second link not listed after the first was removed")
+	}
+	if _, routed := i.RoutingTable().LookupNearest(peer); !routed {
+		t.Fatal("peer not routed after the first link was removed")
+	}
+	if !i.State().ReplayInfo(peer).Pinned {
+		t.Fatal("peer not pinned after the first link was removed")
+	}
+
+	p.RemoveLink(second)
+	if p.GetLink(peer) != nil || p.GetLinkByLabel(1) != nil {
+		t.Fatal("link listed after both were removed")
+	}
+	if _, routed := i.RoutingTable().LookupNearest(peer); routed {
+		t.Fatal("peer routed after both links were removed")
+	}
+	if i.State().ReplayInfo(peer).Pinned {
+		t.Fatal("peer pinned after both links were removed")
 	}
 }

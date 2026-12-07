@@ -36,6 +36,10 @@ type Session struct {
 	encryption *EncryptionSession
 	mtu        atomic.Int32
 
+	// trafficMinute is the last minute, in Unix minutes, in which a sealed
+	// frame from the router opened.
+	trafficMinute atomic.Int64
+
 	lock  sync.Mutex
 	state *State
 }
@@ -87,6 +91,51 @@ func (s *Session) Encryption() *EncryptionSession {
 	return s.encryption
 }
 
+// RecvLink is the link that a frame came through, as frame.LinkAccessor.
+type RecvLink interface {
+	// Peer returns the IP of the peer at the other end of the link; it is the
+	// zero address until the link's peering handshake is done.
+	Peer() netip.Addr
+	// Outgoing returns whether this router opened the connection.
+	Outgoing() bool
+}
+
+// CheckSignedTime checks the sequence time of a signed frame from the router
+// whose signature verified, against the replay table, and records it if it is
+// accepted. recvLink is the link that the frame came through, or nil. A frame
+// of a peering handshake on a connection that this router opened is admitted
+// past the table's limit, within a headroom of its own, so that a full table
+// does not keep this router from peering. See replayTable.check for the
+// errors it returns. It is safe for concurrent use.
+func (s *Session) CheckSignedTime(seqTime time.Time, recvLink RecvLink) error {
+	var (
+		via    netip.Addr
+		dialed bool
+	)
+	if recvLink != nil {
+		via = recvLink.Peer()
+		dialed = !via.IsValid() && recvLink.Outgoing()
+	}
+	return s.state.replay.check(s.id, seqTime, via, dialed, time.Now())
+}
+
+// RecordOpenedFrame records that a sealed frame from the router opened: the
+// first one in each minute adds standing to the router's entry in the replay
+// table, if it has one. The session keeps the minute, so that the data path
+// takes the table's lock once per router and minute. It is safe for
+// concurrent use.
+func (s *Session) RecordOpenedFrame() {
+	s.recordOpenedFrame(time.Now())
+}
+
+func (s *Session) recordOpenedFrame(now time.Time) {
+	minute := now.Unix() / 60
+	if s.trafficMinute.Swap(minute) == minute {
+		return
+	}
+	s.state.replay.addTraffic(s.id, now)
+}
+
 // SetTunMTU sets the reported tun device MTU of that router.
 func (s *Session) SetTunMTU(mtu int) {
 	// Raise to minimum 1280 mtu.
@@ -110,16 +159,10 @@ func (s *Session) inUse() {
 	s.lastActivity = time.Now()
 }
 
-// killable checks if the session may be destroyed. It keeps a session whose
-// signing session accepted a signed frame that could still be replayed, as
-// the new session that would replace it would accept the replay.
+// killable checks if the session may be destroyed.
 func (s *Session) killable() bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-
-	if s.signing != nil && s.signing.seqHandler.replayable(time.Now()) {
-		return false
-	}
 
 	// Check if the session is old enough to kill.
 	ttl := time.Hour

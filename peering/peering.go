@@ -163,6 +163,7 @@ func (p *Peering) AddLink(link Link) error {
 
 	p.links[link.Peer()] = link
 	p.linksByLabel[link.SwitchLabel()] = link
+	p.instance.State().LinkUp(link.Peer())
 	return nil
 }
 
@@ -172,9 +173,16 @@ func (p *Peering) RemoveLink(link Link) {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()
 
-	delete(p.links, link.Peer())
-	delete(p.linksByLabel, link.SwitchLabel())
-	p.instance.RoutingTable().RemoveNextHop(link.Peer())
+	// A second link to the same peer replaces the first in the lists, so that
+	// removing the first must leave the peer, its route and its pin alone.
+	if p.links[link.Peer()] == link {
+		delete(p.links, link.Peer())
+		p.instance.RoutingTable().RemoveNextHop(link.Peer())
+		p.instance.State().LinkDown(link.Peer())
+	}
+	if p.linksByLabel[link.SwitchLabel()] == link {
+		delete(p.linksByLabel, link.SwitchLabel())
+	}
 
 	// If we reach zero links, trigger peering.
 	if len(p.links) == 0 && !p.mgr.IsDone() {
