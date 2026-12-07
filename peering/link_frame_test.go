@@ -64,3 +64,45 @@ func TestLinkFrameUnsealRejects(t *testing.T) {
 		t.Fatalf("got %v, want %v", err, errUnsupportedLinkFrameVersion)
 	}
 }
+
+// TestLinkFrameRollover checks that link frames keep opening while the key of
+// one direction rolls over, and in the other direction after it.
+func TestLinkFrameRollover(t *testing.T) {
+	t.Parallel()
+
+	client, server := newTestLinkSessions(t, m.LegacySuite)
+	clientH := &state.EncryptionSessionTestHelper{EncryptionSession: client}
+	serverH := &state.EncryptionSessionTestHelper{EncryptionSession: server}
+	clientH.ReglSetOut(0xFFFF_FFFF - 50)
+	oldKey := clientH.OutKey()
+	data := []byte("link frame data")
+	send := func(from, to *state.EncryptionSession, i int) {
+		t.Helper()
+
+		f := make(LinkFrame, FrameOffset+len(data)+FrameOverhead)
+		copy(f.LinkData(), data)
+		err := f.Seal(from)
+		if err != nil {
+			t.Fatalf("seal %d: %s", i, err)
+		}
+		err = f.Unseal(to)
+		if err != nil {
+			t.Fatalf("unseal %d: %s", i, err)
+		}
+		if string(f.LinkData()) != string(data) {
+			t.Fatalf("frame %d opened to other data", i)
+		}
+	}
+	for i := range 100 {
+		send(client, server, i)
+	}
+	for i := range 10 {
+		send(server, client, i)
+	}
+	if ack, _ := serverH.ReglSeq().Ack(); ack != 50 {
+		t.Fatalf("server's sequence is at %d, want 50", ack)
+	}
+	if string(clientH.OutKey()) == string(oldKey) || string(serverH.InKey()) != string(clientH.OutKey()) {
+		t.Fatal("key did not roll over on both ends")
+	}
+}

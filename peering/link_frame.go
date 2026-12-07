@@ -138,19 +138,6 @@ func (f LinkFrame) Unseal(encrypt *state.EncryptionSession) error {
 		return errUnsupportedLinkFrameVersion
 	}
 
-	// Prepare.
-	seqNum := f.SequenceNum()
-	c, err := encrypt.In(seqNum, false)
-	if err != nil {
-		return err
-	}
-
-	// Decrypt and authenticate data.
-	toDecrypt := f.LinkDataWithAuth()
-	if _, err := c.Open(toDecrypt[:0], f.Nonce(), toDecrypt, nil); err != nil {
-		return err
-	}
-
-	// Check sequence.
-	return encrypt.Check(seqNum, false)
+	// Decrypt and authenticate data, and check the sequence number.
+	return encrypt.Open(f.SequenceNum(), false, f.Nonce(), f.LinkDataWithAuth(), nil)
 }

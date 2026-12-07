@@ -432,3 +432,138 @@ func TestStateOfferSuite(t *testing.T) {
 		}
 	}
 }
+
+// TestCrossedKeyExchange checks that a key exchange that a client started
+// completes with keys that match its server's, when a server key exchange with
+// another client, of any suite, and its InitCleanup come in between, as when
+// two routers start a key exchange with each other at the same time: the
+// started key exchange keeps its own key, which the server key exchange does
+// not touch.
+func TestCrossedKeyExchange(t *testing.T) {
+	t.Parallel()
+
+	for _, started := range m.SuiteNames() {
+		for _, crossing := range m.SuiteNames() {
+			t.Run(started+"/crossed by/"+crossing, func(t *testing.T) {
+				t.Parallel()
+
+				client := NewEncryptionSession()
+				kxKey, kxType, err := client.InitKeyClientStart(started)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = runKeyExchange(t, NewEncryptionSession(), client, crossing, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				client.InitCleanup()
+
+				server := NewEncryptionSession()
+				reply, replyType, err := server.InitKeyServer(kxKey, kxType)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = client.InitKeyClientComplete(reply, replyType)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkSessionKeys(t, client, server)
+				if client.Suite() != started {
+					t.Fatalf("session has suite %q, want %q", client.Suite(), started)
+				}
+			})
+		}
+	}
+}
+
+// TestInitCleanupServer checks that InitCleanup after a server key exchange,
+// as a hello's, leaves no key exchange material from which more sessions could
+// be derived, and keeps the session keys.
+func TestInitCleanupServer(t *testing.T) {
+	t.Parallel()
+
+	for _, suite := range m.SuiteNames() {
+		t.Run(suite, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := NewEncryptionSession(), NewEncryptionSession()
+			err := runKeyExchange(t, client, server, suite, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.InitCleanup()
+			switch {
+			case server.kxKeyMaker != nil || server.kxRouterPrivate != nil || server.kxRemotePublic != nil:
+				t.Fatal("InitCleanup left key exchange material")
+			case !server.IsSetUp():
+				t.Fatal("InitCleanup removed the session keys")
+			}
+			_, err = server.DeriveSessionFromKX(false, "late purpose")
+			if err == nil {
+				t.Fatal("derived a session after InitCleanup")
+			}
+			checkSessionKeys(t, client, server)
+		})
+	}
+}
+
+// TestInitKeyClientCancel checks that a canceled key exchange holds no key and
+// does not complete with the server's reply, and that the client can start a
+// new one.
+func TestInitKeyClientCancel(t *testing.T) {
+	t.Parallel()
+
+	for _, suite := range m.SuiteNames() {
+		t.Run(suite, func(t *testing.T) {
+			t.Parallel()
+
+			client := NewEncryptionSession()
+			kxKey, kxType, err := client.InitKeyClientStart(suite)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, replyType, err := NewEncryptionSession().InitKeyServer(kxKey, kxType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.InitKeyClientCancel()
+			if client.kx != nil || client.kxClientPrivate != nil {
+				t.Fatal("canceled key exchange kept its key")
+			}
+			err = client.InitKeyClientComplete(reply, replyType)
+			if err == nil {
+				t.Fatal("canceled key exchange completed")
+			}
+			if client.IsSetUp() {
+				t.Fatal("canceled key exchange set up keys")
+			}
+
+			err = runKeyExchange(t, client, NewEncryptionSession(), suite, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestInitKeyClientCompleteDropsClientKey checks that a completed key
+// exchange keeps no started key exchange, so that its key is not kept and a
+// later reply cannot complete it again.
+func TestInitKeyClientCompleteDropsClientKey(t *testing.T) {
+	t.Parallel()
+
+	for _, suite := range m.SuiteNames() {
+		t.Run(suite, func(t *testing.T) {
+			t.Parallel()
+
+			client := NewEncryptionSession()
+			err := runKeyExchange(t, client, NewEncryptionSession(), suite, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if client.kx != nil || client.kxClientPrivate != nil || client.kxSuite != "" {
+				t.Fatal("completed key exchange kept the started one")
+			}
+		})
+	}
+}

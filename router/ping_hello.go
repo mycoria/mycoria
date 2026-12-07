@@ -64,14 +64,22 @@ func (h *HelloPingHandler) getActive(remote netip.Addr) *helloPingState {
 	return nil
 }
 
+// setActive sets the hello state of a remote router. It cancels the key
+// exchange of a state that it replaces and that got no response, such as an
+// expired one that Clean did not remove yet.
 func (h *HelloPingHandler) setActive(remote netip.Addr, helloState *helloPingState) {
 	h.activeLock.Lock()
 	defer h.activeLock.Unlock()
 
+	if old := h.active[remote]; old != nil && old != helloState && old.done.CompareAndSwap(false, true) {
+		old.encSession.InitKeyClientCancel()
+	}
 	h.active[remote] = helloState
 }
 
-// Clean cleans any internal state of the ping handler.
+// Clean cleans any internal state of the ping handler. It cancels the key
+// exchange of an expired hello that got no response, which the response
+// handler then refuses.
 func (h *HelloPingHandler) Clean(w *mgr.WorkerCtx) error {
 	h.activeLock.Lock()
 	defer h.activeLock.Unlock()
@@ -79,6 +87,9 @@ func (h *HelloPingHandler) Clean(w *mgr.WorkerCtx) error {
 	now := time.Now()
 	for remote, helloState := range h.active {
 		if now.After(helloState.expires) {
+			if helloState.done.CompareAndSwap(false, true) {
+				helloState.encSession.InitKeyClientCancel()
+			}
 			delete(h.active, remote)
 		}
 	}
@@ -126,6 +137,12 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 	if err != nil {
 		return nil, fmt.Errorf("init key exchange: %w", err)
 	}
+	// Cancel the key exchange if the hello is not sent.
+	defer func() {
+		if err != nil {
+			pingState.encSession.InitKeyClientCancel()
+		}
+	}()
 
 	// Create request and send it.
 	request := HelloPingRequest{
@@ -181,10 +198,14 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 	if session == nil {
 		return fmt.Errorf("internal error: router %s unknown", f.SrcIP())
 	}
-	kxKey, kxType, err := session.Encryption().InitKeyServer(request.KeyExchange, request.KeyExchangeType)
+	// Drop the exchange keys once the keys are set up, as nothing derives
+	// more sessions from a hello's key exchange.
+	encSession := session.Encryption()
+	kxKey, kxType, err := encSession.InitKeyServer(request.KeyExchange, request.KeyExchangeType)
 	if err != nil {
 		return fmt.Errorf("server key exchange: %w", err)
 	}
+	encSession.InitCleanup()
 	if request.MTU > 0 {
 		session.SetTunMTU(request.MTU)
 	}
@@ -243,6 +264,7 @@ func (h *HelloPingHandler) handlePingHelloResponse(w *mgr.WorkerCtx, f frame.Fra
 	// Finalize key exchange and set it.
 	err := pingState.encSession.InitKeyClientComplete(response.KeyExchange, response.KeyExchangeType)
 	if err != nil {
+		pingState.encSession.InitKeyClientCancel()
 		return fmt.Errorf("complete client key exchange: %w", err)
 	}
 	pingState.encSession.InitCleanup()

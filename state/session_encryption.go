@@ -62,9 +62,10 @@ type EncryptionSession struct {
 	// Key exchange and keys.
 	suite           string           // Suite whose key exchange set up the session.
 	kxSuite         string           // Suite of the key exchange that a client started.
-	kxRouterPrivate *ecdh.PrivateKey // Legacy key exchange.
-	kxRemotePublic  *ecdh.PublicKey  // Legacy key exchange.
+	kxClientPrivate *ecdh.PrivateKey // Legacy key exchange of a client, until the server replies.
 	kx              crop.KeyExchange // Key exchange of a client, until the server replies.
+	kxRouterPrivate *ecdh.PrivateKey // Completed legacy key exchange.
+	kxRemotePublic  *ecdh.PublicKey  // Completed legacy key exchange.
 	kxKeyMaker      crop.KeyMaker    // Completed key exchange of a suite other than the legacy one.
 	inKey           []byte
 	outKey          []byte
@@ -97,7 +98,11 @@ func (s *EncryptionSession) IsSetUp() bool {
 
 // InitKeyClientStart starts the key exchange of the given suite on the client,
 // and returns the exchange key and key exchange type to send to the server.
-// The suite is the one that m.OfferSuite returns for the server.
+// The suite is the one that m.OfferSuite returns for the server. It replaces
+// a key exchange that the client started before. The started key exchange is
+// kept apart from the keys of completed ones, so that a server key exchange
+// with the same peer, which crosses it, does not change what the client
+// completes with.
 func (s *EncryptionSession) InitKeyClientStart(suite string) (kxKey []byte, kxType string, err error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -109,9 +114,9 @@ func (s *EncryptionSession) InitKeyClientStart(suite string) (kxKey []byte, kxTy
 			return nil, "", fmt.Errorf("generate key: %w", err)
 		}
 		s.dropClientKeyExchange()
-		s.kxRouterPrivate = private
+		s.kxClientPrivate = private
 		s.kxSuite = suite
-		return s.kxRouterPrivate.PublicKey().Bytes(), kxTypeOf(suite), nil
+		return private.PublicKey().Bytes(), kxTypeOf(suite), nil
 	}
 
 	cropSuite, ok := m.GetSuite(suite)
@@ -133,13 +138,25 @@ func (s *EncryptionSession) InitKeyClientStart(suite string) (kxKey []byte, kxTy
 	return kxKey, kxTypeOf(suite), nil
 }
 
+// InitKeyClientCancel drops a key exchange that the client started and did
+// not complete, so that a hello that failed or got no reply does not keep its
+// key. It burns the key exchange of a crop suite; the X25519 key of the legacy
+// suite it only drops, as Go cannot wipe it. A later reply then fails to
+// complete.
+func (s *EncryptionSession) InitKeyClientCancel() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.dropClientKeyExchange()
+}
+
 // dropClientKeyExchange drops a key exchange that the client started.
 func (s *EncryptionSession) dropClientKeyExchange() {
 	if s.kx != nil {
 		s.kx.Burn()
 		s.kx = nil
 	}
-	s.kxRouterPrivate = nil
+	s.kxClientPrivate = nil
 	s.kxSuite = ""
 }
 
@@ -147,7 +164,8 @@ func (s *EncryptionSession) dropClientKeyExchange() {
 // the exchange key of the server, for every suite that routers support,
 // whichever this router selected. The exchange key is only as authentic as
 // the message that carries it.
-// It already uses that information to finalize the encryption keys.
+// It already uses that information to finalize the encryption keys. It does
+// not touch a key exchange that this router started as client.
 // Call InitCleanup() when done with key setup.
 func (s *EncryptionSession) InitKeyServer(kxKey []byte, kxType string) (returnKxKey []byte, returnKxType string, err error) {
 	s.lock.Lock()
@@ -229,7 +247,7 @@ func (s *EncryptionSession) InitKeyClientComplete(kxKey []byte, kxType string) e
 	defer s.lock.Unlock()
 
 	switch {
-	case s.kxSuite == m.LegacySuite && s.kxRouterPrivate != nil:
+	case s.kxSuite == m.LegacySuite && s.kxClientPrivate != nil:
 	case s.kxSuite != "" && s.kx != nil:
 	default:
 		return errors.New("key exchange not started")
@@ -250,6 +268,7 @@ func (s *EncryptionSession) InitKeyClientComplete(kxKey []byte, kxType string) e
 	// Complete a key exchange once, so that a later reply cannot change the
 	// keys.
 	s.suite, s.kxSuite = s.kxSuite, ""
+	s.kxClientPrivate = nil
 	return nil
 }
 
@@ -259,7 +278,7 @@ func (s *EncryptionSession) completeLegacyKeyClient(kxKey []byte) error {
 	if err != nil {
 		return fmt.Errorf("parse remote public key: %w", err)
 	}
-	s.setLegacyKeys(s.kxRouterPrivate, public)
+	s.setLegacyKeys(s.kxClientPrivate, public)
 
 	// Make keys and ciphers from new shared secret.
 	if err := s.initFinalize(true, kxSetupContext); err != nil {
@@ -396,16 +415,20 @@ func (s *EncryptionSession) initFinalize(reverse bool, keyContext string) error 
 	return nil
 }
 
-// InitCleanup cleans up the exchange keys after the initial setup.
+// InitCleanup cleans up the exchange keys of the completed key exchange after
+// the initial setup, so that no more sessions can be derived from them. It
+// does not touch a key exchange that the client started and did not complete
+// yet: a server key exchange with the same peer, which crossed it, must not
+// cancel it; InitKeyClientCancel does.
 func (s *EncryptionSession) InitCleanup() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	s.dropClientKeyExchange()
 	if s.kxKeyMaker != nil {
 		s.kxKeyMaker.Burn()
 		s.kxKeyMaker = nil
 	}
+	s.kxRouterPrivate = nil
 	s.kxRemotePublic = nil
 }
 
@@ -452,17 +475,22 @@ func (s *EncryptionSession) DeriveSessionFromKX(reverse bool, purpose string) (*
 	return newS, nil
 }
 
-// In returns the cipher to decrypt an incoming frame.
-func (s *EncryptionSession) In(seqNum uint32, prio bool) (
-	c cipher.AEAD,
-	err error,
-) {
+// Open decrypts and authenticates an incoming frame in place: sealed holds the
+// encrypted data and the tag, and the decrypted data replaces the start of it.
+// The sequence number chooses the key: the current one, or for a regular frame
+// that starts the next key period, the next one. Only once the frame
+// authenticated does Open install the next key and record the sequence number,
+// so that a forged frame, whose sequence number is not authenticated yet,
+// changes no state. It returns ErrEncryptionNotSetUp before a key exchange set
+// up the keys, and an error for a frame that does not authenticate, and for a
+// duplicate or a frame that is too late. It is safe for concurrent use.
+func (s *EncryptionSession) Open(seqNum uint32, prio bool, nonce, sealed, additionalData []byte) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	// Check if encryption is set up.
 	if s.inCipher == nil {
-		return nil, ErrEncryptionNotSetUp
+		return ErrEncryptionNotSetUp
 	}
 
 	// Get correct sequence handler.
@@ -471,18 +499,40 @@ func (s *EncryptionSession) In(seqNum uint32, prio bool) (
 		sh = s.prioSeqHandler
 	}
 
-	// Check if we need to rollover key.
-	if sh.RolloverRequired(seqNum) {
+	// Choose the key. A frame that starts the next key period opens with the
+	// next key only, which is installed once the frame authenticated: a frame
+	// can be tried with one key only, as x/crypto's ChaCha20-Poly1305 clears
+	// the buffer when it fails to open in place.
+	c := s.inCipher
+	var nextKey []byte
+	if sh.rolloverRequired(seqNum) {
 		if prio {
-			return nil, errors.New("prio sequence handler requested key rollover")
+			return errors.New("prio sequence handler requested key rollover")
 		}
-		s.prioSeqHandler.Reset()
-		if err := s.rolloverInKey(); err != nil {
-			return nil, fmt.Errorf("rollover in key: %w", err)
+		var err error
+		nextKey, c, err = rolloverKey(s.inKey)
+		if err != nil {
+			return fmt.Errorf("rollover in key: %w", err)
 		}
 	}
 
-	return s.inCipher, nil
+	// Decrypt and authenticate.
+	_, err := c.Open(sealed[:0], nonce, sealed, additionalData)
+	if err != nil {
+		return err
+	}
+
+	// Install the next key, and restart the incoming sequences under it. The
+	// outgoing ones keep counting, as the outgoing key stays.
+	if nextKey != nil {
+		s.inKey = nextKey
+		s.inCipher = c
+		s.reglSeqHandler.resetIn()
+		s.prioSeqHandler.resetIn()
+	}
+
+	// Check the sequence number, which is authenticated now.
+	return sh.Check(seqNum)
 }
 
 // Out returns all data to set on the outgoing frame and the cipher to encrypt it.
@@ -513,26 +563,16 @@ func (s *EncryptionSession) Out(prio bool) (
 		if prio {
 			return 0, 0, 0, nil, errors.New("prio sequence handler requested key rollover")
 		}
-		s.prioSeqHandler.Reset()
+		// Restart the outgoing priority sequence under the next key. The
+		// incoming ones keep their place, as the incoming key stays.
+		s.prioSeqHandler.resetOut()
 		if err := s.rolloverOutKey(); err != nil {
-			return 0, 0, 0, nil, fmt.Errorf("rollover in key: %w", err)
+			return 0, 0, 0, nil, fmt.Errorf("rollover out key: %w", err)
 		}
 	}
 
 	ack, recvRate = sh.Ack()
 	return seqNum, ack, recvRate, s.outCipher, nil
-}
-
-// rolloverInKey rolls over the incoming encryption key.
-func (s *EncryptionSession) rolloverInKey() error {
-	newKey, newCipher, err := rolloverKey(s.inKey)
-	if err != nil {
-		return err
-	}
-
-	s.inKey = newKey
-	s.inCipher = newCipher
-	return nil
 }
 
 // rolloverOutKey rolls over the outgoing encryption key.
@@ -545,14 +585,6 @@ func (s *EncryptionSession) rolloverOutKey() error {
 	s.outKey = newKey
 	s.outCipher = newCipher
 	return nil
-}
-
-// Check checks the given sequence number and returns an error if there is an issue.
-func (s *EncryptionSession) Check(seqNum uint32, prio bool) error {
-	if prio {
-		return s.prioSeqHandler.Check(seqNum)
-	}
-	return s.reglSeqHandler.Check(seqNum)
 }
 
 func rolloverKey(oldKey []byte) (newKey []byte, newCipher cipher.AEAD, err error) {
@@ -602,34 +634,35 @@ func (sh *SequenceHandler) NextOut() (seqNum uint32, rollover bool) {
 	return
 }
 
-// RolloverRequired returns whether the current sequence number allows
-// for a key rollover.
-// It makes sure to only return true once per key rollover.
-// Therefore, the rollover must be executed.
-func (sh *SequenceHandler) RolloverRequired(seqNum uint32) bool {
+// rolloverRequired returns whether an incoming sequence number starts the
+// next key period: a low number after the highest one came close to the end.
+// It changes no state, as the sequence number is not authenticated yet; the
+// rollover happens once a frame authenticated under the next key.
+func (sh *SequenceHandler) rolloverRequired(seqNum uint32) bool {
 	sh.lock.Lock()
 	defer sh.lock.Unlock()
 
-	switch {
-	case sh.highest < rolloverUpperBound:
-		return false
-	case seqNum > rolloverLowerBound:
-		return false
-	default:
-		// Zero is only used as a rollover indicator and safeguard.
-		sh.highest = 0
-		return true
-	}
+	return sh.highest >= rolloverUpperBound && seqNum <= rolloverLowerBound
 }
 
-// Reset resets the sequence counters to zero.
-// This is only used for resetting the priority sequence,
-// when the regular triggered a key rollover.
+// Reset restarts the incoming and the outgoing sequence, for new keys in both
+// directions.
 func (sh *SequenceHandler) Reset() {
+	sh.resetIn()
+	sh.resetOut()
+}
+
+// resetIn restarts the incoming sequence, for a new incoming key.
+func (sh *SequenceHandler) resetIn() {
 	sh.lock.Lock()
 	defer sh.lock.Unlock()
 
 	sh.highest = 0
+}
+
+// resetOut restarts the outgoing sequence, for a new outgoing key. Under the
+// same key, a sequence number must never repeat, as it is part of the nonce.
+func (sh *SequenceHandler) resetOut() {
 	sh.outSeq.Store(0)
 }
 

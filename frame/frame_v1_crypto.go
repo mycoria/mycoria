@@ -83,17 +83,18 @@ func (f *FrameV1) Unseal(s *state.Session) error {
 		return s.Signing().Seq().Check(f.SequenceTime())
 
 	case MessageClassPriorityEncrypted, MessageClassEncrypted:
-		seqNum := f.SequenceNum()
-		c, err := s.Encryption().In(seqNum, msgClass == MessageClassPriorityEncrypted)
+		// Decrypt and authenticate, and check the sequence number.
+		err := s.Encryption().Open(
+			f.SequenceNum(),
+			msgClass == MessageClassPriorityEncrypted,
+			f.nonce(),
+			f.MessageDataWithAuth(),
+			f.associatedData(),
+		)
 		if err != nil {
-			return err
-		}
-
-		// Decrypt.
-		if err := f.decryptFrame(c); err != nil {
 			return fmt.Errorf("decrypt: %w", err)
 		}
-		return s.Encryption().Check(seqNum, msgClass == MessageClassPriorityEncrypted)
+		return nil
 
 	case MessageClassUnknown:
 		fallthrough
@@ -128,13 +129,6 @@ func (f *FrameV1) encryptFrame(c cipher.AEAD) {
 	// Encrypt and authenticate data.
 	toEncrypt := f.MessageData()
 	c.Seal(toEncrypt[:0], f.nonce(), toEncrypt, f.associatedData())
-}
-
-func (f *FrameV1) decryptFrame(c cipher.AEAD) error {
-	// Decrypt and authenticate data.
-	toDecrypt := f.MessageDataWithAuth()
-	_, err := c.Open(toDecrypt[:0], f.nonce(), toDecrypt, f.associatedData())
-	return err
 }
 
 func (f *FrameV1) putFieldsIntoCryptoState() (done func()) {

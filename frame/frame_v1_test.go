@@ -1,6 +1,7 @@
 package frame
 
 import (
+	"bytes"
 	"context"
 	"net/netip"
 	"sync"
@@ -171,6 +172,11 @@ func TestFrameV1(t *testing.T) {
 	f2.ReturnToPool()
 }
 
+// TestKeyRollover checks that frames keep opening while the sender's
+// regular sequence wraps and the key of its direction rolls over, that both
+// ends restart that direction's sequences, and that the receiver's outgoing
+// priority sequence keeps counting, as its key stays and a sequence number
+// that repeats under a key repeats a nonce.
 func TestKeyRollover(t *testing.T) { //nolint:paralleltest // Key iteration must be done exlusively.
 	// Setup.
 	b := NewFrameBuilder()
@@ -200,32 +206,58 @@ func TestKeyRollover(t *testing.T) { //nolint:paralleltest // Key iteration must
 		t.Fatal(err)
 	}
 
+	// Send a priority frame, which moves the receiver's incoming priority
+	// sequence that the rollover restarts.
+	ctrl, err := b.NewFrameV1(s1.Address().IP, s2.Address().IP, RouterCtrl, testData, testData, testData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ctrl.Seal(s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ctrl.Unseal(s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.ReturnToPool()
+
 	// Encrypt 100 frames, and roll over the sequence number and keys.
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		// Clear auth data.
 		clear(f.authData())
 
-		if err := f.Seal(s1); err != nil {
+		err = f.Seal(s1)
+		if err != nil {
 			t.Fatalf("failed to seal at %d: %s", i, err)
 		}
-		if err := f.Unseal(s2); err != nil {
-			assert.NotEqual(t, e1h.OutKey(), s1OldOutKey, "s1 out key should have changed")
-			assert.NotEqual(t, e2h.InKey(), s2OldInKey, "s2 in key should have changed")
+		err = f.Unseal(s2)
+		if err != nil {
 			t.Fatalf("failed to unseal at %d: %s", i, err)
 		}
 	}
 
 	nextReglSeq, _ := e1h.ReglSeq().NextOut()
 	nextPrioSeq, _ := e1h.PrioSeq().NextOut()
-	assert.Equal(t, 51, int(nextReglSeq), "regl seq did not roll over")
-	assert.Equal(t, 1, int(nextPrioSeq), "prio seq did not roll over")
 	recvReglSeq, _ := e2h.ReglSeq().Ack()
 	recvPrioSeq, _ := e2h.PrioSeq().Ack()
-	assert.Equal(t, 50, int(recvReglSeq), "regl seq did not roll over on receiver")
-	assert.Equal(t, 0, int(recvPrioSeq), "prio seq did not roll over on receiver")
-
-	assert.NotEqual(t, e1h.OutKey(), s1OldOutKey, "s1 out key should have changed")
-	assert.NotEqual(t, e2h.InKey(), s2OldInKey, "s2 in key should have changed")
+	nextPrioSeq2, _ := e2h.PrioSeq().NextOut()
+	switch {
+	case nextReglSeq != 51:
+		t.Errorf("sender's next regular seq is %d, want 51", nextReglSeq)
+	case nextPrioSeq != 1:
+		t.Errorf("sender's next prio seq is %d, want 1", nextPrioSeq)
+	case recvReglSeq != 50:
+		t.Errorf("receiver's regular seq is at %d, want 50", recvReglSeq)
+	case recvPrioSeq != 0:
+		t.Errorf("receiver's prio seq is at %d, want 0", recvPrioSeq)
+	case nextPrioSeq2 != 0x1_0000:
+		t.Errorf("receiver's next outgoing prio seq is %#x, want 0x10000", nextPrioSeq2)
+	case bytes.Equal(e1h.OutKey(), s1OldOutKey):
+		t.Error("sender's out key did not roll over")
+	case bytes.Equal(e2h.InKey(), s2OldInKey):
+		t.Error("receiver's in key did not roll over")
+	}
 }
 
 // TODO: Delete if not used anymore.
