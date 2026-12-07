@@ -124,7 +124,7 @@ func TestTimeSequence(t *testing.T) {
 	t.Parallel()
 
 	var (
-		sh        = NewTimeSequenceHandler(time.Second)
+		sh        = NewTimeSequenceHandler(DefaultPrecision)
 		batches   = 100
 		batchSize = 100
 	)

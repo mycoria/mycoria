@@ -110,10 +110,16 @@ func (s *Session) inUse() {
 	s.lastActivity = time.Now()
 }
 
-// killable checks if the session may be destroyed.
+// killable checks if the session may be destroyed. It keeps a session whose
+// signing session accepted a signed frame that could still be replayed, as
+// the new session that would replace it would accept the replay.
 func (s *Session) killable() bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+
+	if s.signing != nil && s.signing.seqHandler.replayable(time.Now()) {
+		return false
+	}
 
 	// Check if the session is old enough to kill.
 	ttl := time.Hour
