@@ -23,6 +23,21 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 	if err := f.Unseal(session); err != nil {
 		// Send error ping if encryption is not set up.
 		if errors.Is(err, state.ErrEncryptionNotSetUp) {
+			// A router that answered a hello may send frames with the new keys
+			// before its response arrives or while it is handled. Answering
+			// those with "no encryption keys" would make it drop the keys that
+			// the response sets up. Check the keys after the hello, as the
+			// response can set them up after Unseal and end the hello before
+			// the check. If the response is lost, this router drops the
+			// frames until the hello times out, as it cannot send to the
+			// router before then either.
+			if r.HelloPing.pending(f.SrcIP()) || session.Encryption().IsSetUp() {
+				w.Debug(
+					"dropping frame that came before its keys",
+					"router", f.SrcIP(),
+				)
+				return nil
+			}
 			if err := r.ErrorPing.SendNoEncryptionKeys(f.SrcIP()); err != nil {
 				return fmt.Errorf("send error ping no encryption keys: %w", err)
 			}

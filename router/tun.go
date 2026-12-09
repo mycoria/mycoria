@@ -192,6 +192,14 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 			)
 			return
 		}
+		if !session.Encryption().IsSetUp() {
+			// The hello failed; the response handler returned why.
+			w.Debug(
+				"hello ping failed, dropping packet",
+				"dst", dst,
+			)
+			return
+		}
 	}
 
 	// Check MTU.

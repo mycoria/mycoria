@@ -15,11 +15,21 @@ import (
 	"github.com/mycoria/mycoria/state"
 )
 
-const helloPingType = "hello"
+const (
+	helloPingType = "hello"
+
+	// helloTimeout is how long a hello waits for its response.
+	helloTimeout = 30 * time.Second
+	// helloCooldown is how long after a response no new hello to the same
+	// router starts, so that a router cannot be asked for hellos too quickly.
+	helloCooldown = 5 * time.Second
+)
 
 // HelloPingHandler handles hello pings.
 type HelloPingHandler struct {
 	r *Router
+	// send sends a ping; a test can replace it.
+	send func(sendPingOpts) error
 
 	sendLock sync.Mutex
 
@@ -27,13 +37,15 @@ type HelloPingHandler struct {
 	activeLock sync.Mutex
 }
 
-// helloPingState is hello ping state.
+// helloPingState is hello ping state. Whoever sets done first owns the key
+// exchange: the response handler, which closes notify, or a canceling path.
 type helloPingState struct {
 	pingID     uint64
 	encSession *state.EncryptionSession
 
-	done    atomic.Bool
-	notify  chan struct{}
+	done   atomic.Bool
+	notify chan struct{}
+	// expires is guarded by the handler's activeLock once the state is set.
 	expires time.Time
 }
 
@@ -43,6 +55,7 @@ var _ PingHandler = &HelloPingHandler{}
 func NewHelloPingHandler(r *Router) *HelloPingHandler {
 	return &HelloPingHandler{
 		r:      r,
+		send:   r.sendPingMsg,
 		active: make(map[netip.Addr]*helloPingState),
 	}
 }
@@ -75,6 +88,50 @@ func (h *HelloPingHandler) setActive(remote netip.Addr, helloState *helloPingSta
 		old.encSession.InitKeyClientCancel()
 	}
 	h.active[remote] = helloState
+}
+
+// removeActive removes the hello state of a remote router, unless another
+// state replaced it.
+func (h *HelloPingHandler) removeActive(remote netip.Addr, helloState *helloPingState) {
+	h.activeLock.Lock()
+	defer h.activeLock.Unlock()
+
+	if h.active[remote] == helloState {
+		delete(h.active, remote)
+	}
+}
+
+// finish ends a hello that got its response, also one whose key exchange
+// failed: it closes notify, so that waiters go on, and keeps the state for
+// helloCooldown, unless another state replaced it, so that no new hello to the
+// router starts before then.
+func (h *HelloPingHandler) finish(remote netip.Addr, helloState *helloPingState) {
+	h.activeLock.Lock()
+	defer h.activeLock.Unlock()
+
+	close(helloState.notify)
+	if h.active[remote] == helloState {
+		helloState.expires = time.Now().Add(helloCooldown)
+	}
+}
+
+// pending returns whether a hello to the remote router waits for its response
+// or handles it: until finish closes notify, after the response set up the
+// keys or failed. A hello stops being pending once it times out, also while
+// its response is handled; frames of the response's keys that come in that
+// moment are answered with "no encryption keys", and the session heals with a
+// new hello after the cooldown.
+func (h *HelloPingHandler) pending(remote netip.Addr) bool {
+	helloState := h.getActive(remote)
+	if helloState == nil {
+		return false
+	}
+	select {
+	case <-helloState.notify:
+		return false
+	default:
+		return true
+	}
 }
 
 // Clean cleans any internal state of the ping handler. It cancels the key
@@ -137,10 +194,13 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 	if err != nil {
 		return nil, fmt.Errorf("init key exchange: %w", err)
 	}
-	// Cancel the key exchange if the hello is not sent.
+	// Withdraw the hello and cancel its key exchange if it is not sent.
 	defer func() {
 		if err != nil {
-			pingState.encSession.InitKeyClientCancel()
+			h.removeActive(dstIP, pingState)
+			if pingState.done.CompareAndSwap(false, true) {
+				pingState.encSession.InitKeyClientCancel()
+			}
 		}
 	}()
 
@@ -155,8 +215,12 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 		return nil, fmt.Errorf("marshal: %w", err)
 	}
 
+	// Save the state before sending, so that a fast response finds it.
+	pingState.expires = time.Now().Add(helloTimeout)
+	h.setActive(dstIP, pingState)
+
 	// Send new ping.
-	err = h.r.sendPingMsg(sendPingOpts{
+	err = h.send(sendPingOpts{
 		dst:      dstIP,
 		msgType:  frame.RouterPing,
 		pingID:   pingState.pingID,
@@ -171,10 +235,6 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 		"sent hello ping",
 		"router", dstIP,
 	)
-
-	// Ping is sent, add expiry and save to state.
-	pingState.expires = time.Now().Add(30 * time.Second)
-	h.setActive(dstIP, pingState)
 	return pingState.notify, nil
 }
 
@@ -220,7 +280,7 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 	if err != nil {
 		return fmt.Errorf("init client key exchange: %w", err)
 	}
-	err = h.r.sendPingMsg(sendPingOpts{
+	err = h.send(sendPingOpts{
 		dst:      f.SrcIP(),
 		msgType:  frame.RouterPing,
 		pingID:   hdr.PingID,
@@ -260,6 +320,11 @@ func (h *HelloPingHandler) handlePingHelloResponse(w *mgr.WorkerCtx, f frame.Fra
 	if !pingState.done.CompareAndSwap(false, true) {
 		return errors.New("hello response already processed")
 	}
+	// Notify waiters and set the cooldown when done, also if it fails, so
+	// that waiters do not wait in vain and the next hello can start soon.
+	// Do so after the keys are set, as pending and the waiters' check of the
+	// keys rely on it.
+	defer h.finish(f.SrcIP(), pingState)
 
 	// Finalize key exchange and set it.
 	err := pingState.encSession.InitKeyClientComplete(response.KeyExchange, response.KeyExchangeType)
@@ -278,11 +343,6 @@ func (h *HelloPingHandler) handlePingHelloResponse(w *mgr.WorkerCtx, f frame.Fra
 	if response.MTU > 0 {
 		session.SetTunMTU(response.MTU)
 	}
-
-	// Notify waiters, set cooldown (to block too quick requests) and save.
-	close(pingState.notify)
-	pingState.expires = time.Now().Add(5 * time.Second)
-	h.setActive(f.SrcIP(), pingState)
 
 	w.Debug(
 		"hello ping successful (client)",

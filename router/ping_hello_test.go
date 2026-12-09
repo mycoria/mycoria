@@ -1,15 +1,25 @@
 package router
 
 import (
+	"context"
+	"errors"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
+	"github.com/mycoria/mycoria/api/httpapi"
+	"github.com/mycoria/mycoria/api/netstack"
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/mgr"
+	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/switchr"
+	"github.com/mycoria/mycoria/tun"
 )
 
 // TestHelloCleanCancelsExpired checks that Clean cancels the key exchange of
@@ -134,7 +144,9 @@ func TestHelloSetActiveCancelsReplaced(t *testing.T) {
 
 // TestHelloResponseFailureCancels checks that a hello client whose key
 // exchange fails to complete with a response cancels it, so that its key does
-// not stay in memory and no later response completes it.
+// not stay in memory and no later response completes it; and that it wakes
+// its waiters and holds off a new hello only for the cooldown, not until the
+// hello would have timed out.
 func TestHelloResponseFailureCancels(t *testing.T) {
 	t.Parallel()
 
@@ -145,10 +157,12 @@ func TestHelloResponseFailureCancels(t *testing.T) {
 			h := NewHelloPingHandler(nil)
 			src := netip.MustParseAddr("fd00::1")
 			encSession, reply, replyType := startTestHello(t, suite)
+			notify := make(chan struct{})
 			h.setActive(src, &helloPingState{
 				pingID:     1,
 				encSession: encSession,
-				expires:    time.Now().Add(time.Minute),
+				notify:     notify,
+				expires:    time.Now().Add(helloTimeout),
 			})
 
 			data, err := cbor.Marshal(&HelloPingResponse{KeyExchange: []byte{1, 2, 3}, KeyExchangeType: replyType})
@@ -168,6 +182,399 @@ func TestHelloResponseFailureCancels(t *testing.T) {
 			if err == nil {
 				t.Fatal("failed hello completed its key exchange later")
 			}
+			select {
+			case <-notify:
+			default:
+				t.Error("failed hello left its waiters waiting")
+			}
+			h.activeLock.Lock()
+			expires := h.active[src].expires
+			h.activeLock.Unlock()
+			if time.Until(expires) > helloCooldown {
+				t.Errorf("failed hello holds off new hellos for %s, want at most %s", time.Until(expires), helloCooldown)
+			}
 		})
+	}
+}
+
+// newTestRouter returns a router with a new identity, made by New, without
+// links, switch or TUN device. Ping handlers that send need their send
+// replaced, as the router has no route to send on.
+func newTestRouter(t *testing.T) *Router {
+	t.Helper()
+
+	id, _, err := m.GeneratePrivacyAddress(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := &testInstance{
+		config:       &config.Config{},
+		identity:     id,
+		frameBuilder: frame.NewFrameBuilder(),
+	}
+	inst.state = state.New(inst, nil)
+	r, err := New(inst, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// introduceTestRouters adds each router to the other's state, as a ping
+// would.
+func introduceTestRouters(t *testing.T, a, b *Router) {
+	t.Helper()
+
+	err := a.instance.State().AddRouter(&b.instance.Identity().PublicAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b.instance.State().AddRouter(&a.instance.Identity().PublicAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// testWorker returns a worker context for calling handlers.
+func testWorker(t *testing.T) *mgr.WorkerCtx {
+	t.Helper()
+
+	var w *mgr.WorkerCtx
+	err := mgr.New("test").Do("test", func(wc *mgr.WorkerCtx) error {
+		w = wc
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// testPingFrame returns a ping frame from src to dst that carries data.
+func testPingFrame(t *testing.T, src, dst netip.Addr, data []byte) frame.Frame {
+	t.Helper()
+
+	f, err := frame.NewFrameBuilder().NewFrameV1(src, dst, frame.RouterPing, nil, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// testInstance is the instance of a test router.
+type testInstance struct {
+	config       *config.Config
+	identity     *m.Address
+	frameBuilder *frame.Builder
+	state        *state.State
+}
+
+var _ instance = &testInstance{}
+
+func (i *testInstance) Version() string              { return "v0.0.0" }
+func (i *testInstance) Config() *config.Config       { return i.config }
+func (i *testInstance) Identity() *m.Address         { return i.identity }
+func (i *testInstance) FrameBuilder() *frame.Builder { return i.frameBuilder }
+func (i *testInstance) State() *state.State          { return i.state }
+func (i *testInstance) NetStack() *netstack.NetStack { return nil }
+func (i *testInstance) API() *httpapi.API            { return nil }
+func (i *testInstance) TunDevice() *tun.Device       { return nil }
+func (i *testInstance) Switch() *switchr.Switch      { return nil }
+func (i *testInstance) Peering() *peering.Peering    { return nil }
+
+// TestHelloFastResponse checks that a hello whose response arrives before
+// Send returns completes, as Send saves the hello's state before it sends the
+// request; and, under the race detector, that the response handler changes
+// the state only under the lock that its readers take. It runs many hellos,
+// so that the race detector sees them overlap with the readers also on a
+// runner with few cores.
+func TestHelloFastResponse(t *testing.T) {
+	t.Parallel()
+
+	client, server := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, client, server)
+	clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
+	w := testWorker(t)
+
+	// Read the hello state while the hello runs, as the traffic handler and
+	// Clean do.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				client.HelloPing.pending(serverIP)
+				_ = client.HelloPing.Clean(w)
+			}
+		}
+	})
+
+	var responseErr error
+	server.HelloPing.send = func(opts sendPingOpts) error {
+		responseErr = client.HelloPing.handlePingHelloResponse(
+			w, testPingFrame(t, serverIP, clientIP, opts.pingData),
+			&PingHeader{PingID: opts.pingID, FollowUp: true}, opts.pingData,
+		)
+		return nil
+	}
+	client.HelloPing.send = func(opts sendPingOpts) error {
+		return server.HelloPing.handlePingHelloRequest(
+			w, testPingFrame(t, clientIP, serverIP, opts.pingData),
+			&PingHeader{PingID: opts.pingID}, opts.pingData,
+		)
+	}
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+	for range 100 {
+		// Start over, as after the client lost its keys and the cooldown
+		// ended.
+		client.HelloPing.removeActive(serverIP, client.HelloPing.getActive(serverIP))
+		err := client.instance.State().SetEncryptionSession(serverIP, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		notify, err := client.HelloPing.Send(serverIP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if responseErr != nil {
+			t.Fatalf("response that arrived before Send returned failed: %s", responseErr)
+		}
+		select {
+		case <-notify:
+		default:
+			t.Fatal("completed hello left its waiters waiting")
+		}
+		if !client.instance.State().GetSession(serverIP).Encryption().IsSetUp() {
+			t.Fatal("completed hello set up no keys")
+		}
+	}
+}
+
+// TestTrafficWhileHelloPending checks that a router does not answer frames
+// that it has no keys for with "no encryption keys" while its hello to their
+// sender waits for the response or handles it: the sender already set up the
+// keys of the hello and would drop them. Without a hello, or after the
+// response, it does answer.
+func TestTrafficWhileHelloPending(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		pending  bool
+		handling bool
+		answered bool
+	}{
+		{"hello pending", true, false, false},
+		{"response being handled", true, true, false},
+		{"no hello", false, false, false},
+		{"hello answered, keys dropped since", false, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := newTestRouter(t), newTestRouter(t)
+			introduceTestRouters(t, client, server)
+			clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
+			w := testWorker(t)
+
+			// The server answers the hello and sets up its keys; the
+			// response is still under way unless the hello is answered.
+			var responseErr error
+			server.HelloPing.send = func(opts sendPingOpts) error {
+				if test.answered {
+					responseErr = client.HelloPing.handlePingHelloResponse(
+						w, testPingFrame(t, serverIP, clientIP, opts.pingData),
+						&PingHeader{PingID: opts.pingID, FollowUp: true}, opts.pingData,
+					)
+				}
+				return nil
+			}
+			client.HelloPing.send = func(opts sendPingOpts) error {
+				return server.HelloPing.handlePingHelloRequest(
+					w, testPingFrame(t, clientIP, serverIP, opts.pingData),
+					&PingHeader{PingID: opts.pingID}, opts.pingData,
+				)
+			}
+			_, err := client.HelloPing.Send(serverIP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case responseErr != nil:
+				t.Fatal(responseErr)
+			case test.answered:
+				// The client lost the keys, such as through a "no encryption
+				// keys" error, while the hello's cooldown runs.
+				err = client.instance.State().SetEncryptionSession(serverIP, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+			case test.handling:
+				// The response handler claimed the hello, but has not set up
+				// the keys yet.
+				client.HelloPing.getActive(serverIP).done.Store(true)
+			case !test.pending:
+				client.HelloPing.removeActive(serverIP, client.HelloPing.getActive(serverIP))
+			}
+
+			// The server sends traffic with its new keys.
+			f, err := server.instance.FrameBuilder().NewFrameV1(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 64), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(server.instance.State().GetSession(clientIP))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The client has no route, so an error ping fails to send, but
+			// the error ping handler records that it tried.
+			err = client.handleIncomingTraffic(w, f)
+			if test.pending && err != nil {
+				t.Fatal(err)
+			}
+			errState := client.ErrorPing.getOrCreateState(serverIP)
+			errState.Lock()
+			_, sentNoKeys := errState.sent[pingCodeErrorNoEncryptionKeys]
+			errState.Unlock()
+			if sentNoKeys == test.pending {
+				t.Errorf("answered with \"no encryption keys\": %v, want %v", sentNoKeys, !test.pending)
+			}
+		})
+	}
+}
+
+// TestHelloSendFailureWithdraws checks that a hello whose request fails to send
+// cancels its key exchange, so that its key does not stay in memory, and
+// withdraws its state, so that the next hello to the router can start at once
+// rather than after the hello would have timed out.
+func TestHelloSendFailureWithdraws(t *testing.T) {
+	t.Parallel()
+
+	client, server := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, client, server)
+	serverIP := server.instance.Identity().IP
+
+	var (
+		sent    *helloPingState
+		request HelloPingRequest
+	)
+	client.HelloPing.send = func(opts sendPingOpts) error {
+		sent = client.HelloPing.getActive(serverIP)
+		err := cbor.Unmarshal(opts.pingData, &request)
+		if err != nil {
+			t.Error(err)
+		}
+		return errors.New("no route")
+	}
+	_, err := client.HelloPing.Send(serverIP)
+	if err == nil {
+		t.Fatal("hello whose request failed to send succeeded")
+	}
+	if sent == nil {
+		t.Fatal("hello had no state when its request was sent")
+	}
+	if client.HelloPing.getActive(serverIP) != nil {
+		t.Error("hello whose request failed to send kept its state")
+	}
+	reply, replyType, err := state.NewEncryptionSession().InitKeyServer(request.KeyExchange, request.KeyExchangeType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sent.encSession.InitKeyClientComplete(reply, replyType)
+	if err == nil {
+		t.Error("hello whose request failed to send completed its key exchange later")
+	}
+}
+
+// TestTrafficDuringHelloResponse checks that frames that the server of a hello
+// sealed with its new keys, handled while the client handles the response, are
+// never answered with "no encryption keys", which would make the server drop
+// the keys: neither before the response set up the keys, nor after Unseal
+// failed and the response set them up and ended the hello. These moments are
+// short, so the test runs many hellos, with frames handled throughout each.
+func TestTrafficDuringHelloResponse(t *testing.T) {
+	t.Parallel()
+
+	client, server := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, client, server)
+	clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
+	w := testWorker(t)
+
+	var responseErr error
+	server.HelloPing.send = func(opts sendPingOpts) error {
+		frames := make([]frame.Frame, 1000)
+		for i := range frames {
+			f, err := server.instance.FrameBuilder().NewFrameV1(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 10), nil)
+			if err != nil {
+				return err
+			}
+			err = f.Seal(server.instance.State().GetSession(clientIP))
+			if err != nil {
+				return err
+			}
+			frames[i] = f
+		}
+
+		// Handle the frames while the response is handled. They are too
+		// short to be passed on once they open.
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for _, f := range frames {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = client.handleIncomingTraffic(w, f)
+				}
+			}
+		})
+		responseErr = client.HelloPing.handlePingHelloResponse(
+			w, testPingFrame(t, serverIP, clientIP, opts.pingData),
+			&PingHeader{PingID: opts.pingID, FollowUp: true}, opts.pingData,
+		)
+		close(stop)
+		wg.Wait()
+		return nil
+	}
+	client.HelloPing.send = func(opts sendPingOpts) error {
+		return server.HelloPing.handlePingHelloRequest(
+			w, testPingFrame(t, clientIP, serverIP, opts.pingData),
+			&PingHeader{PingID: opts.pingID}, opts.pingData,
+		)
+	}
+
+	for range 200 {
+		// Start over, as after the client lost its keys and the cooldown
+		// ended.
+		client.HelloPing.removeActive(serverIP, client.HelloPing.getActive(serverIP))
+		err := client.instance.State().SetEncryptionSession(serverIP, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = client.HelloPing.Send(serverIP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if responseErr != nil {
+			t.Fatal(responseErr)
+		}
+	}
+
+	errState := client.ErrorPing.getOrCreateState(serverIP)
+	errState.Lock()
+	_, sentNoKeys := errState.sent[pingCodeErrorNoEncryptionKeys]
+	errState.Unlock()
+	if sentNoKeys {
+		t.Error("answered frames sealed with the hello's new keys with \"no encryption keys\"")
 	}
 }
