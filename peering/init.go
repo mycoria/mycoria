@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/fxamacker/cbor/v2"
 
@@ -19,7 +21,11 @@ import (
 
 // Peering Errors.
 var (
-	ErrUnsupportedVersion  = errors.New("unsupported version")
+	ErrUnsupportedVersion = errors.New("unsupported version")
+	// ErrRemoteDeniedPeering is returned when the remote refused peering.
+	// Error replies are not signed, so the refusal may come from anyone on
+	// the connection: log it, but do not act on it, as by blocking the
+	// remote.
 	ErrRemoteDeniedPeering = errors.New("remote denied peering")
 	ErrAlreadyLinked       = errors.New("already linked to router")
 	ErrHandshakeInProgress = errors.New("handshake with router in progress")
@@ -114,6 +120,61 @@ type peeringAck struct {
 
 type peeringErr struct {
 	Err string `cbor:"err,omitempty" json:"err,omitempty"`
+}
+
+// maxRefusalReason bounds the reason that a remote gives for refusing a
+// peering frame, which this router logs.
+const maxRefusalReason = 200
+
+// cleanReason returns the reason that a remote gave for refusing a peering
+// frame as this router logs it: without control and other unprintable
+// characters, so that the remote cannot move the cursor or rewrite earlier
+// lines in a terminal, nor backslashes, as the colour log handler turns the
+// text \x1b into an escape character; and cut to maxRefusalReason bytes of
+// valid UTF-8. If nothing is left, it returns "(unprintable)", so that a
+// refusal still reads as one.
+func cleanReason(reason string) string {
+	reason = strings.Map(func(r rune) rune {
+		if r == '\\' || !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, reason)
+	if len(reason) > maxRefusalReason {
+		reason = reason[:maxRefusalReason]
+	}
+	reason = strings.ToValidUTF8(reason, "")
+	if reason == "" {
+		return "(unprintable)"
+	}
+	return reason
+}
+
+// refusalReason returns the reason in data if data is an error reply with a
+// reason, with which the remote refused this router's last peering frame,
+// cleaned with cleanReason, or an empty string if not.
+func refusalReason(data []byte) string {
+	r := new(peeringErr)
+	if cbor.Unmarshal(data, r) != nil || r.Err == "" {
+		return ""
+	}
+	return cleanReason(r.Err)
+}
+
+// unseal verifies the peering frame in, which answers a frame of this router.
+// If that fails and in is an error reply with a reason, it returns an error
+// that wraps ErrRemoteDeniedPeering with the reason, cleaned with cleanReason:
+// error replies are not signed, so neither the reason nor that the remote sent
+// it is verified, but the reason says more than the failed signature check.
+func (state *peeringRequestState) unseal(in frame.Frame) error {
+	err := in.Unseal(state.session)
+	if err == nil {
+		return nil
+	}
+	if reason := refusalReason(in.MessageData()); reason != "" {
+		return fmt.Errorf("%w (unverified): %s", ErrRemoteDeniedPeering, reason)
+	}
+	return fmt.Errorf("unseal: %w", err)
 }
 
 func (p *Peering) createPeeringRequest(client bool) (*peeringRequestState, frame.Frame, error) {
@@ -339,8 +400,9 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	}
 
 	// Verify integrity and check IPs.
-	if err := in.Unseal(state.session); err != nil {
-		return nil, fmt.Errorf("unseal: %w", err)
+	err := state.unseal(in)
+	if err != nil {
+		return nil, err
 	}
 	if in.MessageType() != frame.RouterPing {
 		return nil, fmt.Errorf("unexpected frame type: %s", in.MessageType())
@@ -354,14 +416,14 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 
 	// Unmarshal request.
 	r := new(peeringResponse)
-	err := cbor.Unmarshal(in.MessageData(), r)
+	err = cbor.Unmarshal(in.MessageData(), r)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal peering response: %w", err)
 	}
 
 	// Check for error.
 	if r.Err != "" {
-		return nil, fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, r.Err)
+		return nil, fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, cleanReason(r.Err))
 	}
 
 	// Check challenge value.
@@ -442,7 +504,8 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) error {
 	}
 
 	// Verify integrity and check IPs.
-	if err := in.Unseal(state.session); err != nil {
+	err := state.unseal(in)
+	if err != nil {
 		return err
 	}
 	if in.MessageType() != frame.RouterPing {
@@ -457,14 +520,14 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) error {
 
 	// Unmarshal request.
 	r := new(peeringAck)
-	err := cbor.Unmarshal(in.MessageData(), r)
+	err = cbor.Unmarshal(in.MessageData(), r)
 	if err != nil {
 		return fmt.Errorf("unmarshal peering ack: %w", err)
 	}
 
 	// Check for error.
 	if r.Err != "" {
-		return fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, r.Err)
+		return fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, cleanReason(r.Err))
 	}
 
 	// Complete key exchange, if on client.

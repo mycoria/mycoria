@@ -3,8 +3,11 @@ package peering
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/fxamacker/cbor/v2"
 
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
@@ -106,6 +109,49 @@ func TestPeeringInit(t *testing.T) {
 
 	if !bytes.Equal(testData, testFrame.LinkData()) {
 		t.Fatal("link data does not match")
+	}
+}
+
+// TestRefusalReason checks that the reason of an error reply is read and
+// cleaned as this router logs it: without control and other unprintable
+// characters, which could rewrite the log in a terminal, nor backslashes,
+// which the colour log handler turns into escapes, and cut to
+// maxRefusalReason bytes of valid UTF-8 after that, or "(unprintable)" if
+// nothing is left, so that the refusal still reads as one; and that other
+// messages, and an error reply without a reason, give none.
+func TestRefusalReason(t *testing.T) {
+	t.Parallel()
+
+	marshal := func(v any) []byte {
+		data, err := cbor.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	// The cut falls inside the last character, which takes two bytes.
+	long := strings.Repeat("a", maxRefusalReason-1) + "\u00e9"
+	for _, test := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"error reply", marshal(peeringErr{Err: "already linked"}), "already linked"},
+		{"long reason", marshal(peeringErr{Err: long}), strings.Repeat("a", maxRefusalReason-1)},
+		{"control characters", marshal(peeringErr{Err: "\x1b[1A\x1b[2Kfake \\x1b\r\nline\u202e"}), "[1A[2Kfake x1bline"},
+		{"long reason with control characters", marshal(peeringErr{Err: strings.Repeat("\x1b", 300) + long}), strings.Repeat("a", maxRefusalReason-1)},
+		{"only control characters", marshal(peeringErr{Err: "\x1b\n\\"}), "(unprintable)"},
+		{"no reason", marshal(peeringErr{}), ""},
+		{"peering response", marshal(peeringResponse{Challenge: []byte("challenge")}), ""},
+		{"not CBOR", []byte{0xff, 0x00}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := refusalReason(test.data); got != test.want {
+				t.Errorf("got %q, want %q", got, test.want)
+			}
+		})
 	}
 }
 

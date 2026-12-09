@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -325,6 +326,149 @@ func TestSetupReleasesRouter(t *testing.T) {
 			waitFor(t, "the listening router's release", func() bool {
 				return !p1.handshakeInProgress(i2.Identity().IP)
 			})
+		})
+	}
+}
+
+// TestHandshakeShowsRefusalReason checks that a router whose frame the remote
+// refuses, its request or its response, fails with the remote's reason,
+// marked as unverified, as the remote does not sign its refusal, rather than
+// with a failed signature check, and answers the refusal with no error reply
+// of its own. The server, A, refuses the client, B, for a handshake with B
+// that it has in progress, or for the universe's secret, which it requires
+// and B does not have.
+func TestHandshakeShowsRefusalReason(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		request bool // Whether A refuses B's request, rather than its response.
+		reason  string
+	}{
+		{"refused request", true, "handshake with router in progress"},
+		{"refused response", false, "universe auth missing"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			const universe = "shared"
+			iA := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{Universe: universe, UniverseSecret: "secret"}}))
+			iB := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{Universe: universe}}))
+			pA := New(iA, nil)
+			a, requestA, err := pA.createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, requestB, err := New(iB, nil).createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			responseB, err := b.handle(requestA)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var refusal, responseA frame.Frame
+			if test.request {
+				err = pA.startHandshake(iB.Identity().IP)
+				if err != nil {
+					t.Fatal(err)
+				}
+				refusal, err = a.handle(requestB)
+			} else {
+				responseA, err = a.handle(requestB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = b.handle(responseA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				refusal, err = a.handle(responseB)
+			}
+			if err == nil || refusal == nil {
+				t.Fatalf("server did not refuse the client: %v", err)
+			}
+
+			reply, err := b.handle(refusal)
+			if !errors.Is(err, ErrRemoteDeniedPeering) || !strings.Contains(err.Error(), "(unverified): "+test.reason) {
+				t.Fatalf("got %v, want %v with the remote's reason", err, ErrRemoteDeniedPeering)
+			}
+			if reply != nil {
+				t.Fatal("refusal answered with an error reply")
+			}
+		})
+	}
+}
+
+// TestHandshakeCleansSignedRefusalReason checks that a reason that the remote
+// gives in a signed response or ack, which any router with an identity can
+// send, is cleaned as cleanReason cleans it, so that it cannot rewrite the
+// log in a terminal or flood it.
+func TestHandshakeCleansSignedRefusalReason(t *testing.T) {
+	t.Parallel()
+
+	dirty := strings.Repeat("\x1b[2K", 100) + strings.Repeat("a", 2*maxRefusalReason)
+	for _, test := range []struct {
+		name string
+		ack  bool // Whether A refuses in its ack, rather than B in its response.
+	}{
+		{"response", false},
+		{"ack", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			iA := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+			iB := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+			a, requestA, err := New(iA, nil).createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, requestB, err := New(iB, nil).createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = b.handle(requestA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			responseA, err := a.handle(requestB)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The refusing router signs a message that holds only the reason.
+			sender, receiver, msg := iB, a, any(&peeringResponse{Err: dirty})
+			if test.ack {
+				_, err = b.handle(responseA) // B goes on to wait for the ack.
+				if err != nil {
+					t.Fatal(err)
+				}
+				sender, receiver, msg = iA, b, any(&peeringAck{Err: dirty})
+			}
+			data, err := cbor.Marshal(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			from, to := sender.Identity().IP, receiver.peering.instance.Identity().IP
+			out, err := sender.FrameBuilder().NewFrameV1(from, to, frame.RouterPing, nil, data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = out.Seal(sender.State().GetSession(to))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = receiver.handle(out)
+			if !errors.Is(err, ErrRemoteDeniedPeering) {
+				t.Fatalf("got %v, want %v", err, ErrRemoteDeniedPeering)
+			}
+			_, reason, _ := strings.Cut(err.Error(), ErrRemoteDeniedPeering.Error()+": ")
+			if reason != cleanReason(dirty) {
+				t.Fatalf("got reason %q, want %q", reason, cleanReason(dirty))
+			}
 		})
 	}
 }

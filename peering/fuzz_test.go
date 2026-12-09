@@ -1,7 +1,10 @@
 package peering
 
 import (
+	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/fxamacker/cbor/v2"
 
@@ -32,7 +35,9 @@ func FuzzLinkFrameUnseal(f *testing.F) {
 // FuzzPeeringMessages feeds the decoders of the peering handshake the messages
 // that a peer sends, and checks the address of a request as the handshake
 // does. Whatever they are, decoding and checking fail or succeed, but never
-// panic, so that no peer can stop a handshake worker.
+// panic, so that no peer can stop a handshake worker, and the reason of an
+// error reply, which this router logs, stays bounded, valid UTF-8 and free of
+// control characters and backslashes.
 func FuzzPeeringMessages(f *testing.F) {
 	addr, _, err := m.GeneratePrivacyAddress(f.Context())
 	if err != nil {
@@ -43,6 +48,8 @@ func FuzzPeeringMessages(f *testing.F) {
 		peeringResponse{Challenge: []byte("challenge"), KeyExchangeType: m.LegacySuite},
 		peeringAck{Ack: true},
 		peeringErr{Err: "error"},
+		peeringErr{Err: strings.Repeat("\u00e9", maxRefusalReason)},
+		peeringErr{Err: "\x1b[2K\\x1b\n"},
 	} {
 		data, err := cbor.Marshal(msg)
 		if err != nil {
@@ -58,6 +65,12 @@ func FuzzPeeringMessages(f *testing.F) {
 		}
 		_ = cbor.Unmarshal(data, new(peeringResponse))
 		_ = cbor.Unmarshal(data, new(peeringAck))
-		_ = cbor.Unmarshal(data, new(peeringErr))
+		reason := refusalReason(data)
+		if len(reason) > maxRefusalReason || !utf8.ValidString(reason) {
+			t.Fatalf("refusal reason %q is not bounded valid UTF-8", reason)
+		}
+		if i := strings.IndexFunc(reason, func(r rune) bool { return r == '\\' || !unicode.IsPrint(r) }); i >= 0 {
+			t.Fatalf("refusal reason %q holds %q", reason, reason[i:])
+		}
 	})
 }
