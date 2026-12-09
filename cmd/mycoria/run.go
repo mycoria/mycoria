@@ -61,24 +61,27 @@ func run(cmd *cobra.Command, args []string) error {
 		logHandler = tint.NewHandler(
 			colorable.NewColorable(logOutput),
 			&tint.Options{
-				AddSource:  true,
-				Level:      level,
-				TimeFormat: time.DateTime,
+				AddSource:   true,
+				Level:       level,
+				TimeFormat:  time.DateTime,
+				ReplaceAttr: cleanLogAttr,
 			},
 		)
 	case "linux":
 		logHandler = tint.NewHandler(logOutput, &tint.Options{
-			AddSource:  true,
-			Level:      level,
-			TimeFormat: time.DateTime,
-			NoColor:    !isatty.IsTerminal(logOutput.Fd()),
+			AddSource:   true,
+			Level:       level,
+			TimeFormat:  time.DateTime,
+			ReplaceAttr: cleanLogAttr,
+			NoColor:     !isatty.IsTerminal(logOutput.Fd()),
 		})
 	default:
 		logHandler = tint.NewHandler(os.Stdout, &tint.Options{
-			AddSource:  true,
-			Level:      level,
-			TimeFormat: time.DateTime,
-			NoColor:    true,
+			AddSource:   true,
+			Level:       level,
+			TimeFormat:  time.DateTime,
+			ReplaceAttr: cleanLogAttr,
+			NoColor:     true,
 		})
 	}
 	// Set as default logger.
