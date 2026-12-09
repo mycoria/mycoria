@@ -3,6 +3,8 @@ package mgr
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
 	"log/slog"
 	"runtime"
 	"strings"
@@ -28,7 +30,13 @@ func captureSource(t *testing.T, emit func()) (file string) {
 		f, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
 		file = f.File
 	}}
-	defer func(old *slog.Logger) { slog.SetDefault(old) }(slog.Default())
+	// Setting a logger that is not the default one redirects the log
+	// package, which restoring the default one does not undo.
+	defer func(old *slog.Logger, w io.Writer, flags int) {
+		slog.SetDefault(old)
+		log.SetOutput(w)
+		log.SetFlags(flags)
+	}(slog.Default(), log.Writer(), log.Flags())
 	slog.SetDefault(slog.New(h))
 	emit()
 	return file
