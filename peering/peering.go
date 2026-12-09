@@ -19,6 +19,11 @@ import (
 // defaultSetupTimeout bounds a link's setup; see handleSetupMessages.
 const defaultSetupTimeout = 30 * time.Second
 
+// minTriggerUptime is how long the last link must have been up for its loss
+// to trigger peering at once; see RemoveLink. Uptime counts from when the
+// link's connection opened, handshake included.
+const minTriggerUptime = 10 * time.Second
+
 // Peering is a peering manager.
 type Peering struct {
 	mgr            *mgr.Manager
@@ -240,14 +245,19 @@ func (p *Peering) RemoveLink(link Link) {
 		delete(p.links, link.Peer())
 		p.instance.RoutingTable().RemoveNextHop(link.Peer())
 		p.instance.State().LinkDown(link.Peer())
+
+		// If we lost the last link, trigger peering, but only for a link that
+		// was up for minTriggerUptime. A link whose setup failed was never
+		// listed and triggers nothing either. Both are dialled again on the
+		// connect schedule, not at once, so that a router that fails each
+		// handshake, or completes it and closes the link, is not dialled in a
+		// tight loop.
+		if len(p.links) == 0 && link.Uptime() >= minTriggerUptime && !p.mgr.IsDone() {
+			p.TriggerPeering()
+		}
 	}
 	if p.linksByLabel[link.SwitchLabel()] == link {
 		delete(p.linksByLabel, link.SwitchLabel())
-	}
-
-	// If we reach zero links, trigger peering.
-	if len(p.links) == 0 && !p.mgr.IsDone() {
-		p.TriggerPeering()
 	}
 }
 

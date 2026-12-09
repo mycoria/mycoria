@@ -407,6 +407,50 @@ func TestSplicedServersReserveNothing(t *testing.T) {
 	}
 }
 
+// TestRemoveLinkTriggersPeering checks that losing the last listed link
+// triggers peering only if the link was up for minTriggerUptime, and that
+// removing a link whose setup failed, which was never listed, triggers
+// nothing, so that a router that fails each handshake, or completes it and
+// closes the link, is not dialled again at once.
+func TestRemoveLinkTriggersPeering(t *testing.T) {
+	t.Parallel()
+
+	i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(i, nil)
+	triggered := func() bool {
+		select {
+		case <-p.triggerPeering:
+			return true
+		default:
+			return false
+		}
+	}
+
+	p.RemoveLink(testLink(t, p, netip.Addr{}, 0, true))
+	if triggered() {
+		t.Fatal("link whose setup failed triggered peering")
+	}
+
+	for _, test := range []struct {
+		uptime  time.Duration
+		trigger bool
+	}{
+		{minTriggerUptime - time.Second, false},
+		{minTriggerUptime, true},
+	} {
+		link := testLink(t, p, netip.MustParseAddr("fd00::1"), 1, true)
+		link.started = time.Now().Add(-test.uptime)
+		err := p.AddLink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.RemoveLink(link)
+		if triggered() != test.trigger {
+			t.Fatalf("link up for %v: triggered peering %v, want %v", test.uptime, !test.trigger, test.trigger)
+		}
+	}
+}
+
 // TestSetupErrorLevel checks that a setup refused because the router is
 // linked, or because a handshake with it is in progress, is logged at Debug,
 // as it is normal when two routers dial each other, and any other failure at
