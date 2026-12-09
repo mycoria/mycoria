@@ -106,7 +106,9 @@ type RecvLink interface {
 // of a peering handshake on a connection that this router opened is admitted
 // past the table's limit, within a headroom of its own, so that a full table
 // does not keep this router from peering. See replayTable.check for the
-// errors it returns. It is safe for concurrent use.
+// errors it returns. It also records how far the frame is dated from this
+// router's clock, and warns if that is too far; see State.observeClock. It
+// is safe for concurrent use.
 func (s *Session) CheckSignedTime(seqTime time.Time, recvLink RecvLink) error {
 	var (
 		via    netip.Addr
@@ -116,7 +118,10 @@ func (s *Session) CheckSignedTime(seqTime time.Time, recvLink RecvLink) error {
 		via = recvLink.Peer()
 		dialed = !via.IsValid() && recvLink.Outgoing()
 	}
-	return s.state.replay.check(s.id, seqTime, via, dialed, time.Now())
+	now := time.Now()
+	err := s.state.replay.check(s.id, seqTime, via, dialed, now)
+	s.state.observeClock(s.id, seqTime, now, err)
+	return err
 }
 
 // RecordOpenedFrame records that a sealed frame from the router opened: the

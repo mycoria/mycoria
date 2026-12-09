@@ -24,7 +24,8 @@ type State struct {
 	sessions     map[netip.Addr]*Session
 	sessionsLock sync.Mutex
 
-	replay *replayTable
+	replay    *replayTable
+	clockSkew *clockSkew
 
 	instance instance
 }
@@ -56,9 +57,10 @@ func New(instance instance, store storage.Storage) *State {
 		storage:        store,
 		maxStorageSize: maxStorageSize,
 
-		sessions: make(map[netip.Addr]*Session),
-		replay:   newReplayTable(instance.Config(), instance.Config().Started(), maxReplayEntries),
-		instance: instance,
+		sessions:  make(map[netip.Addr]*Session),
+		replay:    newReplayTable(instance.Config(), instance.Config().Started(), maxReplayEntries),
+		clockSkew: newClockSkew(),
+		instance:  instance,
 	}
 }
 

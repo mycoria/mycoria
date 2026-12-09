@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"sync"
 	"time"
@@ -161,15 +162,18 @@ func newReplayTable(cfg *config.Config, started time.Time, limit int) *replayTab
 // it: while at least two links are up, and always for frames that came
 // through no link.
 //
-// It returns ErrTooOldFrame, ErrTooNewFrame, ErrFrameBeforeStart,
-// ErrImmediateDuplicateFrame, ErrDelayedFrame, ErrReplayTableFull or
-// ErrLinkShareFull; a refused frame changes nothing.
+// It returns ErrTooOldFrame or ErrTooNewFrame, wrapped with how far the frame
+// is dated from now, ErrFrameBeforeStart, ErrImmediateDuplicateFrame,
+// ErrDelayedFrame, ErrReplayTableFull or ErrLinkShareFull; a refused frame
+// changes nothing. A frame dated more than maxTimeSkew before now is refused
+// as delayed, also wrapped with how far, if the router's latest accepted
+// frame is dated less than maxTimeSkew before now; see tooOld.
 func (t *replayTable) check(ip netip.Addr, seqTime time.Time, via netip.Addr, dialed bool, now time.Time) error {
 	switch {
 	case seqTime.Before(now.Add(-maxTimeSkew)):
-		return ErrTooOldFrame
+		return t.tooOld(ip, seqTime, now)
 	case seqTime.After(now.Add(maxTimeSkew)):
-		return ErrTooNewFrame
+		return fmt.Errorf("%w: dated %s", ErrTooNewFrame, describeOffset(now.Sub(seqTime)))
 	case seqTime.Before(t.floor(now)):
 		// The table is empty after a restart: refuse what it may have
 		// accepted before.
@@ -203,6 +207,35 @@ func (t *replayTable) check(ip netip.Addr, seqTime time.Time, via netip.Addr, di
 		e.keepUntil = addStanding(e.keepUntil, now, signedStanding, maxSignedStanding)
 	}
 	return nil
+}
+
+// tooOld returns the error for a frame of router ip dated more than
+// maxTimeSkew before now. If the router's latest accepted frame is dated less
+// than maxTimeSkew before now, the frame is older than that one, and the
+// router's clock agreed with this router's recently: the frame is more likely
+// a replay than a sign that the router's clock went back, and is refused as
+// delayed, so that State.observeClock does not take it for a wrong clock, as
+// anyone who kept an old frame of the router could make it do. Once the
+// router's latest accepted frame is dated maxTimeSkew before now or more,
+// such frames are refused as too old again, so that a router whose clock did
+// go back is still found.
+//
+// This covers every frame dated more than maxTimeSkew before now, also one
+// that this router refused when it came. Frames dated too far ahead get no
+// such check, which would hide this router's own clock going back for longer
+// than it went back; so a kept frame that a router signed while its clock was
+// ahead can make this router warn wrongly about that router while the frame
+// is still dated more than maxTimeSkew ahead.
+func (t *replayTable) tooOld(ip netip.Addr, seqTime, now time.Time) error {
+	t.lock.Lock()
+	e := t.entries[ip]
+	recent := e != nil && now.Sub(e.latest) < maxTimeSkew
+	t.lock.Unlock()
+
+	if recent {
+		return fmt.Errorf("%w: dated %s", ErrDelayedFrame, describeOffset(now.Sub(seqTime)))
+	}
+	return fmt.Errorf("%w: dated %s", ErrTooOldFrame, describeOffset(now.Sub(seqTime)))
 }
 
 // admit returns whether a new entry for router ip, whose first frame came

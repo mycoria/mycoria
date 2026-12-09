@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,7 +29,9 @@ func (l linkStub) Outgoing() bool   { return l.outgoing }
 // maxTimeSkew of the receiver's clock, so that the table needs to keep a
 // router only until a replay of its frames would be refused anyway; that a
 // frame dated before the router started is refused, as the table is empty
-// after a restart; and that a refused frame adds no entry.
+// after a restart; that a refusal for the time says how far the frame is
+// dated from the clock, so that a wrong clock can be found; and that a
+// refused frame adds no entry.
 func TestReplayCheckTime(t *testing.T) {
 	t.Parallel()
 
@@ -38,14 +41,15 @@ func TestReplayCheckTime(t *testing.T) {
 		started time.Time
 		time    time.Time
 		want    error
+		dated   string
 	}{
-		{"too old", time.Time{}, now.Add(-maxTimeSkew - time.Minute), ErrTooOldFrame},
-		{"too new", time.Time{}, now.Add(maxTimeSkew + time.Minute), ErrTooNewFrame},
-		{"old", time.Time{}, now.Add(-maxTimeSkew + time.Minute), nil},
-		{"now", time.Time{}, now, nil},
-		{"new", time.Time{}, now.Add(maxTimeSkew - time.Minute), nil},
-		{"before start", now.Add(-time.Minute), now.Add(-time.Minute - time.Millisecond), ErrFrameBeforeStart},
-		{"at start", now.Add(-time.Minute), now.Add(-time.Minute), nil},
+		{"too old", time.Time{}, now.Add(-maxTimeSkew - time.Minute), ErrTooOldFrame, "dated 16m0s before this router's clock"},
+		{"too new", time.Time{}, now.Add(maxTimeSkew + time.Minute), ErrTooNewFrame, "dated 16m0s after this router's clock"},
+		{"old", time.Time{}, now.Add(-maxTimeSkew + time.Minute), nil, ""},
+		{"now", time.Time{}, now, nil, ""},
+		{"new", time.Time{}, now.Add(maxTimeSkew - time.Minute), nil, ""},
+		{"before start", now.Add(-time.Minute), now.Add(-time.Minute - time.Millisecond), ErrFrameBeforeStart, ""},
+		{"at start", now.Add(-time.Minute), now.Add(-time.Minute), nil, ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -56,8 +60,55 @@ func TestReplayCheckTime(t *testing.T) {
 			if !errors.Is(err, test.want) {
 				t.Fatalf("got %v, want %v", err, test.want)
 			}
+			if test.dated != "" && !strings.HasSuffix(err.Error(), test.dated) {
+				t.Fatalf("got %q, want it to end in %q", err, test.dated)
+			}
 			if test.want != nil && len(rt.entries) != 0 {
 				t.Fatal("refused frame added an entry")
+			}
+		})
+	}
+}
+
+// TestReplayCheckTakesOldFramesForReplays checks that a frame dated more than
+// maxTimeSkew ago is refused as delayed while the router's latest accepted
+// frame is dated less than maxTimeSkew ago, as it is then more likely a replay
+// than a clock that went back, so that a kept old frame cannot make the
+// router's clock look wrong; that it is refused as too old once that frame is
+// dated maxTimeSkew ago or more, so that a clock that did go back is found;
+// and that a frame dated too far ahead is refused as too new, as such a check
+// would hide this router's own clock going back.
+func TestReplayCheckTakesOldFramesForReplays(t *testing.T) {
+	t.Parallel()
+
+	start := time.Now()
+	for _, test := range []struct {
+		name  string
+		at    time.Duration // Since the accepted frame, dated start.
+		dated time.Duration // From then.
+		want  error
+	}{
+		{"old frame after an accepted one", time.Minute, -maxTimeSkew - time.Minute, ErrDelayedFrame},
+		{"old frame just before the accepted one ages", maxTimeSkew - time.Nanosecond, -maxTimeSkew - time.Minute, ErrDelayedFrame},
+		{"old frame as the accepted one ages", maxTimeSkew, -maxTimeSkew - time.Minute, ErrTooOldFrame},
+		{"old frame long after an accepted one", maxTimeSkew + time.Second, -maxTimeSkew - time.Minute, ErrTooOldFrame},
+		{"new frame after an accepted one", time.Minute, maxTimeSkew + time.Minute, ErrTooNewFrame},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			rt := newReplayTable(nil, time.Time{}, 10)
+			err := rt.check(testIP(0), start, netip.Addr{}, false, start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := start.Add(test.at)
+			err = rt.check(testIP(0), now.Add(test.dated), netip.Addr{}, false, now)
+			if !errors.Is(err, test.want) || !strings.Contains(err.Error(), "dated 16m0s") {
+				t.Fatalf("got %v, want %v with how far", err, test.want)
+			}
+			if !rt.entries[testIP(0)].latest.Equal(start) {
+				t.Fatal("refused frame changed the entry")
 			}
 		})
 	}

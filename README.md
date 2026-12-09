@@ -39,6 +39,11 @@ See [Quick Start](https://mycoria.org/quick-start/).
 
 See [Install Guide](https://mycoria.org/install/).
 
+Keep the router's clock synchronized, as a time service such as NTP does: routers date the
+frames that they sign, and refuse signed frames dated more than 15 minutes from their own clock.
+A router warns when most routers that it hears from are a minute or more off from its clock,
+and when it refuses a router's frames for their time.
+
 ## Building
 
 0. Install the Go version in `go.mod`
