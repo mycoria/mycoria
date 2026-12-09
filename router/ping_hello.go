@@ -18,8 +18,11 @@ import (
 const (
 	helloPingType = "hello"
 
-	// helloTimeout is how long a hello waits for its response.
-	helloTimeout = 30 * time.Second
+	// helloTimeout is how long a hello waits for its response. A response
+	// takes a round trip, which is well under a second even over many hops;
+	// while a lost one waits, no new hello to the router starts, so traffic to
+	// it is dropped.
+	helloTimeout = 10 * time.Second
 	// helloCooldown is how long after a response no new hello to the same
 	// router starts, so that a router cannot be asked for hellos too quickly.
 	helloCooldown = 5 * time.Second

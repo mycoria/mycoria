@@ -578,3 +578,29 @@ func TestTrafficDuringHelloResponse(t *testing.T) {
 		t.Error("answered frames sealed with the hello's new keys with \"no encryption keys\"")
 	}
 }
+
+// TestHelloTimeout checks that a hello whose response is lost refuses new
+// hellos to the router, and so drops traffic to it, for at most 10 seconds.
+func TestHelloTimeout(t *testing.T) {
+	t.Parallel()
+
+	client, server := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, client, server)
+	serverIP := server.instance.Identity().IP
+
+	client.HelloPing.send = func(sendPingOpts) error { return nil }
+	_, err := client.HelloPing.Send(serverIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.HelloPing.Send(serverIP)
+	if !errors.Is(err, ErrAlreadyActive) {
+		t.Fatalf("second hello while the first waits: got %v, want %v", err, ErrAlreadyActive)
+	}
+	client.HelloPing.activeLock.Lock()
+	wait := time.Until(client.HelloPing.active[serverIP].expires)
+	client.HelloPing.activeLock.Unlock()
+	if wait > 10*time.Second {
+		t.Errorf("lost response refuses new hellos for %s, want at most 10s", wait)
+	}
+}
