@@ -761,3 +761,21 @@ func (h *EncryptionSessionTestHelper) InKey() []byte {
 func (h *EncryptionSessionTestHelper) OutKey() []byte {
 	return h.outKey
 }
+
+// ClientKeyExchangePending returns whether a key exchange that this router
+// started as client is pending.
+func (h *EncryptionSessionTestHelper) ClientKeyExchangePending() bool {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+
+	return h.kx != nil || h.kxClientPrivate != nil
+}
+
+// CompletedKeyExchangeKept returns whether the session keeps the keys of a
+// completed key exchange, which InitCleanup drops.
+func (h *EncryptionSessionTestHelper) CompletedKeyExchangeKept() bool {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+
+	return h.kxKeyMaker != nil || h.kxRouterPrivate != nil
+}

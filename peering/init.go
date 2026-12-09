@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"time"
 
@@ -20,7 +21,34 @@ import (
 var (
 	ErrUnsupportedVersion  = errors.New("unsupported version")
 	ErrRemoteDeniedPeering = errors.New("remote denied peering")
+	ErrAlreadyLinked       = errors.New("already linked to router")
+	ErrHandshakeInProgress = errors.New("handshake with router in progress")
 )
+
+// alreadyLinkedError is ErrAlreadyLinked with the router that it refused, so
+// that the connect manager can record a peering URL as connected when the
+// router at it dialled this one first.
+type alreadyLinkedError struct {
+	router netip.Addr
+}
+
+func (e *alreadyLinkedError) Error() string {
+	return ErrAlreadyLinked.Error() + " " + e.router.String()
+}
+
+func (e *alreadyLinkedError) Unwrap() error {
+	return ErrAlreadyLinked
+}
+
+// setupErrorLevel returns the level to log a failed link setup at. A
+// handshake refused because the router is linked, or because a handshake with
+// it is in progress, is normal when two routers dial each other.
+func setupErrorLevel(err error) slog.Level {
+	if errors.Is(err, ErrAlreadyLinked) || errors.Is(err, ErrHandshakeInProgress) {
+		return slog.LevelDebug
+	}
+	return slog.LevelWarn
+}
 
 const (
 	challengeSize    = 32
@@ -39,6 +67,15 @@ type peeringRequestState struct { //nolint:maligned
 
 	client  bool
 	session *state.Session
+	// reserved is the router that startHandshake reserved for this
+	// handshake, until endHandshake.
+	reserved netip.Addr
+	// kxStarted is whether this handshake started a key exchange as client,
+	// and kxCompleting whether it went on to complete one, as server at step
+	// 2 or as client at step 3, whether that succeeded or not; see
+	// cancelKeyExchange.
+	kxStarted    bool
+	kxCompleting bool
 
 	remoteIP      netip.Addr
 	remoteVersion string
@@ -190,9 +227,12 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 		return nil, fmt.Errorf("verify address: %w", err)
 	}
 
-	// Check if we already have a connection to this router.
-	if state.peering.GetLink(r.Address.IP) != nil {
-		return nil, errors.New("already connected to this router")
+	// Refuse a second handshake with the router before checking the
+	// request's signature, so that the refused request leaves the replay
+	// state alone: its time could make the next frames of the handshake in
+	// progress look delayed. The router is reserved at step 2.
+	if state.peering.handshakeInProgress(r.Address.IP) {
+		return nil, ErrHandshakeInProgress
 	}
 
 	// Get session and add router if necessary.
@@ -255,13 +295,18 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	resp.Challenge = r.Challenge
 
 	// Generate key exchange, of the suite that the peer's verified identity
-	// calls for.
+	// calls for. It comes before the router is reserved at step 2 and
+	// replaces an exchange that this router started with it before, which
+	// the session keeps apart from server exchanges. That is safe because
+	// this router dials one router at a time, as the connect manager does:
+	// two dials to one router at once would replace each other's exchange.
 	if state.client {
 		suite := m.OfferSuite(remoteAddr.Type, state.peering.instance.Config().SelectedSuite())
 		kxKey, kxType, err := state.session.Encryption().InitKeyClientStart(suite)
 		if err != nil {
 			return nil, fmt.Errorf("init key exchange: %w", err)
 		}
+		state.kxStarted = true
 		resp.KeyExchange = kxKey
 		resp.KeyExchangeType = kxType
 	}
@@ -286,6 +331,11 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.Frame, error) {
 	if state.step != 2 {
 		return nil, fmt.Errorf("wrong step for receiving peering response: %d", state.step)
+	}
+
+	// Refuse a second handshake before checking the signature, as at step 1.
+	if state.peering.handshakeInProgress(state.remoteIP) {
+		return nil, ErrHandshakeInProgress
 	}
 
 	// Verify integrity and check IPs.
@@ -336,14 +386,31 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 		}
 	}
 
+	// A server needs the client's key exchange. Check it before reserving
+	// the router, so that a response that the router sent as server, which
+	// an attacker that dialled both routers relays, reserves nothing.
+	if !state.client && (len(r.KeyExchange) == 0 || r.KeyExchangeType == "") {
+		return nil, errors.New("key exchange missing")
+	}
+
+	// Reserve the router for this handshake, or refuse it if another one
+	// runs or a link to it is listed, before a key exchange sets the
+	// router's session keys: the server's at this step, the client's at
+	// step 3. Only now has the router proved that it takes part in this
+	// handshake opposite this router, by signing this connection's challenge:
+	// anyone can relay a peering request that it sent elsewhere.
+	err = state.peering.startHandshake(state.remoteIP)
+	if err != nil {
+		return nil, err
+	}
+	state.reserved = state.remoteIP
+
 	// Start building response.
 	resp := &peeringAck{}
 
 	// Process key exchange.
 	if !state.client {
-		if len(r.KeyExchange) == 0 || r.KeyExchangeType == "" {
-			return nil, errors.New("key exchange missing")
-		}
+		state.kxCompleting = true
 		kxKey, kxType, err := state.session.Encryption().InitKeyServer(r.KeyExchange, r.KeyExchangeType)
 		if err != nil {
 			return nil, fmt.Errorf("process key exchange: %w", err)
@@ -405,12 +472,42 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) error {
 		if len(r.KeyExchange) == 0 || r.KeyExchangeType == "" {
 			return errors.New("key exchange missing")
 		}
+		state.kxCompleting = true
 		if err := state.session.Encryption().InitKeyClientComplete(r.KeyExchange, r.KeyExchangeType); err != nil {
 			return fmt.Errorf("complete key exchange: %w", err)
 		}
 	}
 
 	return nil
+}
+
+// endHandshake releases the router that the handshake reserved, if any. It
+// accepts a nil state, which a failed setup may return.
+func (state *peeringRequestState) endHandshake() {
+	if state == nil || !state.reserved.IsValid() {
+		return
+	}
+	state.peering.endHandshake(state.reserved)
+	state.reserved = netip.Addr{}
+}
+
+// cancelKeyExchange drops the key exchange of a failed handshake, so that its
+// keys do not stay in the router's session until the next exchange with the
+// router: one that the handshake started as client and did not complete, and
+// one that it completed, or failed to complete after storing its keys, which
+// only finalize cleans up otherwise. It accepts a nil state.
+func (state *peeringRequestState) cancelKeyExchange() {
+	if state == nil {
+		return
+	}
+	if state.kxStarted {
+		state.session.Encryption().InitKeyClientCancel()
+		state.kxStarted = false
+	}
+	if state.kxCompleting {
+		state.session.Encryption().InitCleanup()
+		state.kxCompleting = false
+	}
 }
 
 func (state *peeringRequestState) finalize() (*state.EncryptionSession, error) {

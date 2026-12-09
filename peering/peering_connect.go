@@ -82,8 +82,14 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 
 		// Connect to router.
 		newLink, err := p.PeerWith(u, netip.Addr{})
+		if linked, ok := errors.AsType[*alreadyLinkedError](err); ok {
+			// The router at the URL dialled this one first; check it with
+			// its link from now on.
+			connected[peeringURL] = linked.router
+		}
 		if err != nil {
-			w.Warn(
+			w.Log(
+				setupErrorLevel(err),
 				"failed to connect",
 				"peeringURL", peeringURL,
 				"err", err,
@@ -163,7 +169,7 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 						}
 
 						// Log error according to source.
-						logLevel := slog.LevelWarn
+						logLevel := setupErrorLevel(err)
 						var opError *net.OpError
 						if errors.As(err, &opError) {
 							// Log network errors only on debug, as they are common.
@@ -199,7 +205,8 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 			// Connect to router.
 			_, err = p.PeerWith(u, netip.Addr{})
 			if err != nil {
-				w.Warn(
+				w.Log(
+					setupErrorLevel(err),
 					"failed to bootstrap",
 					"peeringURL", peeringURL,
 					"err", err,

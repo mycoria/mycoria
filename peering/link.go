@@ -612,6 +612,8 @@ func (link *LinkBase) writeData(data []byte) error {
 
 func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 	peeringState, err := link.handleSetupMessages(link.outgoing)
+	// Release the router once the link is listed or closed.
+	defer peeringState.endHandshake()
 	// TODO: Improve error handling here.
 	if err == nil {
 		link.encSession, err = peeringState.finalize()
@@ -633,7 +635,8 @@ func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 	}
 	if err != nil {
 		link.Close(func() {
-			w.Warn(
+			w.Log(
+				setupErrorLevel(err),
 				"link setup failed",
 				"remote", link.RemoteAddr(),
 				"peeringURL", link.peeringURL,
@@ -657,6 +660,8 @@ func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 
 func (link *LinkBase) handleSetup(mgr *mgr.Manager) (*LinkBase, error) {
 	peeringState, err := link.handleSetupMessages(link.outgoing)
+	// Release the router once the link is listed or closed.
+	defer peeringState.endHandshake()
 	if err == nil {
 		link.encSession, err = peeringState.finalize()
 	}
@@ -692,7 +697,7 @@ func (link *LinkBase) handleSetup(mgr *mgr.Manager) (*LinkBase, error) {
 	return link, nil
 }
 
-func (link *LinkBase) handleSetupMessages(client bool) (*peeringRequestState, error) {
+func (link *LinkBase) handleSetupMessages(client bool) (_ *peeringRequestState, err error) {
 	builder := link.peering.instance.FrameBuilder()
 
 	// Initialize connection.
@@ -700,6 +705,31 @@ func (link *LinkBase) handleSetupMessages(client bool) (*peeringRequestState, er
 	if err != nil {
 		return nil, fmt.Errorf("create peering request (1): %w", err)
 	}
+	// If the setup fails, drop its key exchange, see cancelKeyExchange, and
+	// release the router, as the caller finalizes only a setup that succeeded.
+	defer func() {
+		if err != nil {
+			state.cancelKeyExchange()
+			state.endHandshake()
+		}
+	}()
+
+	// Bound the setup, so that a remote that stops answering holds neither
+	// this setup nor the router that its handshake reserved. A read from a
+	// remote that stays connected and silent never fails otherwise; TCP
+	// keep-alive, which dialled connections turn off, would not catch it.
+	err = link.conn.SetDeadline(time.Now().Add(link.peering.setupTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("set setup deadline: %w", err)
+	}
+	defer func() {
+		// Lift the deadline for the link's workers.
+		clearErr := link.conn.SetDeadline(time.Time{})
+		if clearErr != nil && err == nil {
+			err = fmt.Errorf("clear setup deadline: %w", clearErr)
+		}
+	}()
+
 	err = link.writeFrame(f)
 	if err != nil {
 		return nil, fmt.Errorf("write peering request (1): %w", err)

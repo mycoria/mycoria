@@ -1,11 +1,692 @@
 package peering
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
 	"net/netip"
+	"os"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/fxamacker/cbor/v2"
 
 	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/frame"
+	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/mgr"
+	"github.com/mycoria/mycoria/state"
 )
+
+// testLink returns a link to peer over one end of a pipe, so that Close can
+// close it.
+func testLink(t *testing.T, p *Peering, peer netip.Addr, label m.SwitchLabel, outgoing bool) *LinkBase {
+	t.Helper()
+
+	conn, other := net.Pipe()
+	t.Cleanup(func() { _ = other.Close() })
+	link := newLinkBase(conn, nil, outgoing, p)
+	link.peer = peer
+	link.switchLabel = label
+	return link
+}
+
+// pipeProtocol is the name of the protocol that pipePeerings adds.
+const pipeProtocol = "pipe"
+
+// pipePeerings returns two peerings that can dial each other over connected
+// pipes, both listening; dialPipe dials.
+func pipePeerings(t *testing.T, c1, c2 *config.Config) (i1, i2 instance, p1, p2 *Peering) {
+	t.Helper()
+
+	i1 = getTestInstance(t, c1)
+	i2 = getTestInstance(t, c2)
+	p1 = New(i1, nil)
+	p2 = New(i2, nil)
+	t.Cleanup(func() {
+		_ = p1.Stop()
+		_ = p2.Stop()
+	})
+	pipe1, pipe2 := NewConnectedPipeStacks()
+	p1.AddProtocol(pipeProtocol, pipe1)
+	p2.AddProtocol(pipeProtocol, pipe2)
+	for _, p := range []*Peering{p1, p2} {
+		_, err := p.StartListener(&m.PeeringURL{Protocol: pipeProtocol}, netip.IPv4Unspecified())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return i1, i2, p1, p2
+}
+
+// dialPipe has p dial the other peering of pipePeerings.
+func dialPipe(p *Peering) (Link, error) {
+	return p.PeerWith(&m.PeeringURL{Protocol: pipeProtocol}, netip.IPv4Unspecified())
+}
+
+// waitFor fails the test if done does not return true within a second.
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+
+	for start := time.Now(); !done(); time.Sleep(time.Millisecond) {
+		if time.Since(start) > time.Second {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// TestAddLinkKeepsListedLink checks that AddLink refuses a second link to a
+// listed peer and leaves the listed link open, and that removing the refused
+// link leaves the peer listed, routed and pinned, and the listed link's label
+// listed, also when both links have the same label, as links to one peer
+// derive it from the peer's IP.
+func TestAddLinkKeepsListedLink(t *testing.T) {
+	t.Parallel()
+
+	peer := netip.MustParseAddr("fd00::1")
+	for _, test := range []struct {
+		name       string
+		addedLabel m.SwitchLabel
+	}{
+		{"other label", 2},
+		{"same label", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+			p := New(i, nil)
+			listed := testLink(t, p, peer, 1, false)
+			added := testLink(t, p, peer, test.addedLabel, true)
+			err := p.AddLink(listed)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = p.AddLink(added)
+			if !errors.Is(err, ErrAlreadyLinked) {
+				t.Fatalf("got %v, want %v", err, ErrAlreadyLinked)
+			}
+			if listed.IsClosing() {
+				t.Fatal("listed link closed")
+			}
+
+			p.RemoveLink(added)
+			if p.GetLink(peer) != Link(listed) || p.GetLinkByLabel(1) != Link(listed) {
+				t.Fatal("listed link not listed")
+			}
+			if test.addedLabel != 1 && p.GetLinkByLabel(test.addedLabel) != nil {
+				t.Fatal("refused link's label listed")
+			}
+			if _, routed := i.RoutingTable().LookupNearest(peer); !routed {
+				t.Fatal("peer not routed")
+			}
+			if !i.State().ReplayInfo(peer).Pinned {
+				t.Fatal("peer not pinned")
+			}
+		})
+	}
+}
+
+// TestStartHandshake checks that a router is reserved for one handshake at a
+// time until endHandshake releases it, and that a router with a listed link is
+// refused with an error that names it.
+func TestStartHandshake(t *testing.T) {
+	t.Parallel()
+
+	p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	router := netip.MustParseAddr("fd00::1")
+
+	err := p.startHandshake(router)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.handshakeInProgress(router) {
+		t.Fatal("reserved router not in progress")
+	}
+	err = p.startHandshake(router)
+	if !errors.Is(err, ErrHandshakeInProgress) {
+		t.Fatalf("second handshake: got %v, want %v", err, ErrHandshakeInProgress)
+	}
+
+	p.endHandshake(router)
+	if p.handshakeInProgress(router) {
+		t.Fatal("released router in progress")
+	}
+
+	err = p.AddLink(testLink(t, p, router, 1, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.startHandshake(router)
+	var linked *alreadyLinkedError
+	if !errors.As(err, &linked) || linked.router != router || !errors.Is(err, ErrAlreadyLinked) {
+		t.Fatalf("handshake with linked router: got %v, want %v naming %s", err, ErrAlreadyLinked, router)
+	}
+	if p.handshakeInProgress(router) {
+		t.Fatal("refused handshake reserved the router")
+	}
+}
+
+// TestHandshakeGate checks that a router is reserved only once its response
+// at step 2 proved that it takes part in the handshake, so that a relayed
+// peering request reserves nothing; that frames of a second handshake with a
+// reserved router are refused, at step 1 and step 2, before their signature is
+// checked, so that they leave the router's replay time alone, which the next
+// frames of the handshake in progress are checked against; and that a
+// response from a linked router is refused only after its signature is
+// checked, so that the refusal names an authenticated router, and before the
+// server's key exchange, so that it leaves the session keys alone.
+func TestHandshakeGate(t *testing.T) {
+	t.Parallel()
+
+	iA := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	iB := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	pA := New(iA, nil)
+	pB := New(iB, nil)
+	routerB := iB.Identity().IP
+
+	// newHandshake has both routers create a peering request, A as server.
+	// Requests are dated to the millisecond, so wait first: each one is then
+	// newer than the last frame.
+	type handshake struct {
+		a, b               *peeringRequestState
+		requestA, requestB frame.Frame
+	}
+	newHandshake := func() handshake {
+		t.Helper()
+
+		time.Sleep(2 * time.Millisecond)
+		var h handshake
+		var err error
+		h.a, h.requestA, err = pA.createPeeringRequest(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.b, h.requestB, err = pB.createPeeringRequest(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	// step1 runs step 1 on both routers and returns B's response, which A
+	// handles at step 2.
+	step1 := func(h handshake) frame.Frame {
+		t.Helper()
+
+		response, err := h.b.handle(h.requestA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.a.handle(h.requestB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+
+	// B answers both handshakes after sending both requests, so that A
+	// checks B's frames in the order that B dated them.
+	first, second := newHandshake(), newHandshake()
+	firstResponse, secondResponse := step1(first), step1(second)
+	if pA.handshakeInProgress(routerB) {
+		t.Fatal("peering request reserved the router")
+	}
+
+	_, err := first.a.handle(firstResponse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pA.handshakeInProgress(routerB) {
+		t.Fatal("peering response did not reserve the router")
+	}
+	latest := iA.State().ReplayInfo(routerB).Latest
+
+	_, err = second.a.handle(secondResponse)
+	if !errors.Is(err, ErrHandshakeInProgress) {
+		t.Fatalf("second handshake at step 2: got %v, want %v", err, ErrHandshakeInProgress)
+	}
+	third := newHandshake()
+	_, err = third.a.handle(third.requestB)
+	if !errors.Is(err, ErrHandshakeInProgress) {
+		t.Fatalf("third handshake at step 1: got %v, want %v", err, ErrHandshakeInProgress)
+	}
+	if got := iA.State().ReplayInfo(routerB).Latest; !got.Equal(latest) {
+		t.Fatalf("refused frames moved the replay time from %v to %v", latest, got)
+	}
+
+	first.a.endHandshake()
+	err = pA.AddLink(testLink(t, pA, routerB, 1, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := newHandshake()
+	forgedResponse := step1(forged)
+	forgedResponse.SetSequenceTime(forgedResponse.SequenceTime().Add(time.Millisecond))
+	_, err = forged.a.handle(forgedResponse)
+	if err == nil || errors.Is(err, ErrAlreadyLinked) {
+		t.Fatalf("forged response from linked router: got %v, want a signature error", err)
+	}
+	last := newHandshake()
+	lastResponse := step1(last)
+	keys := sessionKeys(iA, routerB)
+	_, err = last.a.handle(lastResponse)
+	var linked *alreadyLinkedError
+	if !errors.As(err, &linked) || linked.router != routerB {
+		t.Fatalf("response from linked router: got %v, want %v naming %s", err, ErrAlreadyLinked, routerB)
+	}
+	if !bytes.Equal(sessionKeys(iA, routerB), keys) {
+		t.Fatal("refused response changed the session keys")
+	}
+}
+
+// sessionKeys returns a copy of the keys of the local router's session with
+// router, which the first handshake set.
+func sessionKeys(local instance, router netip.Addr) []byte {
+	keys := &state.EncryptionSessionTestHelper{EncryptionSession: local.State().GetSession(router).Encryption()}
+	return slices.Concat(keys.InKey(), keys.OutKey())
+}
+
+// TestSetupReleasesRouter checks that a link setup releases the router that
+// its handshake reserved, both when the setup succeeds and when it fails
+// after the reservation, so that the router is not refused as in progress
+// from then on. In the failing setup, the listening router requires the
+// universe's secret and the dialling one, which has none, reserves at step 2
+// before the listening one refuses its response.
+func TestSetupReleasesRouter(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		secret1 string
+	}{
+		{"succeeds", ""},
+		{"fails", "secret"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			const universe = "shared"
+			i1, i2, p1, p2 := pipePeerings(t,
+				config.MakeTestConfig(config.Store{Router: config.Router{Universe: universe, UniverseSecret: test.secret1}}),
+				config.MakeTestConfig(config.Store{Router: config.Router{Universe: universe}}),
+			)
+			_, err := dialPipe(p2)
+			if (err != nil) != (test.secret1 != "") {
+				t.Fatalf("setup error: %v", err)
+			}
+
+			if p2.handshakeInProgress(i1.Identity().IP) {
+				t.Fatal("dialling router still reserved")
+			}
+			waitFor(t, "the listening router's release", func() bool {
+				return !p1.handshakeInProgress(i2.Identity().IP)
+			})
+		})
+	}
+}
+
+// TestCheckConnectRecordsLinkedRouter checks that a dial refused because the
+// router at the peering URL already linked to this one records the URL as
+// connected to that router, so that the connect manager does not dial it, and
+// log the refusal, every minute; and that the refused dial drops the key
+// exchange that it started, so that its private key does not stay in the
+// router's session.
+func TestCheckConnectRecordsLinkedRouter(t *testing.T) {
+	t.Parallel()
+
+	const peeringURL = "pipe://127.0.0.1:1"
+	i1, i2, p1, p2 := pipePeerings(t,
+		config.MakeTestConfig(config.Store{Router: config.Router{Connect: []string{peeringURL}}}),
+		config.MakeTestConfig(config.Store{}),
+	)
+	_, err := dialPipe(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the link", func() bool { return p1.GetLink(i2.Identity().IP) != nil })
+	// Peering requests are dated a millisecond back; wait, so that the next
+	// one is newer than the last frame of the handshake.
+	time.Sleep(5 * time.Millisecond)
+
+	connected := make(map[string]netip.Addr)
+	err = p1.mgr.Do("check connect", func(w *mgr.WorkerCtx) error {
+		p1.checkConnect(w, connected)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := connected[peeringURL]; got != i2.Identity().IP {
+		t.Fatalf("URL recorded as connected to %v, want %v", got, i2.Identity().IP)
+	}
+	session := &state.EncryptionSessionTestHelper{EncryptionSession: i1.State().GetSession(i2.Identity().IP).Encryption()}
+	if session.ClientKeyExchangePending() {
+		t.Fatal("refused dial left its key exchange in the session")
+	}
+}
+
+// TestSplicedServersReserveNothing checks that a response that a router sent
+// as server, which an attacker that dialled two routers relays between them,
+// reserves nothing, as it carries no client key exchange: the attacker cannot
+// make the routers refuse each other's handshakes as in progress.
+func TestSplicedServersReserveNothing(t *testing.T) {
+	t.Parallel()
+
+	pA := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	iB := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	pB := New(iB, nil)
+
+	// Both routers answer the attacker's connection as server.
+	stateA, requestA, err := pA.createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateB, requestB, err := pB.createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stateA.handle(requestB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseB, err := stateB.handle(requestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = stateA.handle(responseB)
+	if err == nil {
+		t.Fatal("response without a key exchange accepted")
+	}
+	if pA.handshakeInProgress(iB.Identity().IP) {
+		t.Fatal("spliced response reserved the router")
+	}
+}
+
+// TestSetupErrorLevel checks that a setup refused because the router is
+// linked, or because a handshake with it is in progress, is logged at Debug,
+// as it is normal when two routers dial each other, and any other failure at
+// Warn.
+func TestSetupErrorLevel(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		err  error
+		want slog.Level
+	}{
+		{fmt.Errorf("peering step 1: %w", &alreadyLinkedError{router: netip.MustParseAddr("fd00::1")}), slog.LevelDebug},
+		{fmt.Errorf("peering step 1: %w", ErrHandshakeInProgress), slog.LevelDebug},
+		{ErrAlreadyLinked, slog.LevelDebug},
+		{errors.New("universe mismatch"), slog.LevelWarn},
+	} {
+		if got := setupErrorLevel(test.err); got != test.want {
+			t.Errorf("%v: got %v, want %v", test.err, got, test.want)
+		}
+	}
+}
+
+// TestSetupTimesOut checks that a setup whose remote stops answering after
+// the handshake reserved its router fails at the setup deadline, releases the
+// router and drops the key exchange that it completed as server at step 2, so
+// that a remote that vanished mid-handshake neither locks its router out of
+// every later handshake nor leaves the exchange's keys in the router's
+// session.
+func TestSetupTimesOut(t *testing.T) {
+	t.Parallel()
+
+	i1 := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	i2 := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p1 := New(i1, nil)
+	// Leave the setup time for step 2, also under the race detector.
+	p1.setupTimeout = time.Second
+	p2 := New(i2, nil)
+	conn1, conn2 := net.Pipe()
+	t.Cleanup(func() {
+		_ = conn1.Close()
+		_ = conn2.Close()
+	})
+	link1 := newLinkBase(conn1, nil, false, p1)
+	link2 := newLinkBase(conn2, nil, true, p2)
+
+	// The remote sends its peering request, answers the request that it
+	// reads at step 1, so that the setup reserves the remote's router at
+	// step 2, and then stops answering. Its reads and writes run apart, as a
+	// pipe has no buffer. It reads the setup's request, its response and
+	// then its ack, which shows that step 2 ran.
+	remote, request, err := p2.createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := make(chan frame.Frame, 4)
+	go func() {
+		defer close(in)
+		for {
+			f, err := link2.readFrame(i2.FrameBuilder())
+			if err != nil {
+				return
+			}
+			in <- f
+		}
+	}()
+	out := make(chan frame.Frame, 2)
+	go func() {
+		for f := range out {
+			err := link2.writeFrame(f)
+			if err != nil {
+				return
+			}
+		}
+	}()
+	out <- request
+	acked := make(chan struct{})
+	go func() {
+		defer close(out)
+		f, ok := <-in
+		if !ok {
+			return
+		}
+		response, err := remote.handle(f)
+		if err == nil {
+			out <- response
+		}
+		frames := 1
+		for range in {
+			frames++
+			if frames == 3 {
+				close(acked)
+			}
+		}
+	}()
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := link1.handleSetupMessages(false)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("got %v, want %v", err, os.ErrDeadlineExceeded)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("setup without answers did not time out")
+	}
+	select {
+	case <-acked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("setup timed out before step 2")
+	}
+	if p1.handshakeInProgress(i2.Identity().IP) {
+		t.Fatal("router still reserved after the setup timed out")
+	}
+	routerSession := i1.State().GetSession(i2.Identity().IP)
+	if routerSession == nil {
+		t.Fatal("no session with the remote's router")
+	}
+	session := &state.EncryptionSessionTestHelper{EncryptionSession: routerSession.Encryption()}
+	if session.CompletedKeyExchangeKept() {
+		t.Fatal("server kept its completed key exchange after the setup timed out")
+	}
+}
+
+// errLiftRefused is the error of a deadlineConn that refuses to lift its
+// deadline.
+var errLiftRefused = errors.New("lifting the deadline refused")
+
+// deadlineConn records the deadline that SetDeadline set last. If refuseLift
+// is set, it refuses to lift the deadline, as a closed connection does.
+type deadlineConn struct {
+	net.Conn
+
+	refuseLift bool
+	set        bool
+	deadline   time.Time
+}
+
+func (c *deadlineConn) SetDeadline(deadline time.Time) error {
+	if c.refuseLift && deadline.IsZero() {
+		return errLiftRefused
+	}
+	c.set, c.deadline = true, deadline
+	return c.Conn.SetDeadline(deadline)
+}
+
+// pipeSetup runs the setup of a link between p1, as server, and p2, as
+// client, over two pipes that a copy connects, as the pipe protocol does, so
+// that both sides can send their request first. If refuseLift is set, the
+// client's connection refuses to lift the setup deadline. It returns both
+// connections, which only the setups used, and the error of each setup.
+func pipeSetup(t *testing.T, p1, p2 *Peering, refuseLift bool) (server, client *deadlineConn, serverErr, clientErr error) {
+	t.Helper()
+
+	c, a := net.Pipe()
+	b, s := net.Pipe()
+	go copyPipe(a, b)
+	go copyPipe(b, a)
+	server = &deadlineConn{Conn: s}
+	client = &deadlineConn{Conn: c, refuseLift: refuseLift}
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = client.Close()
+	})
+
+	serverResult := make(chan error, 1)
+	go func() {
+		_, err := newLinkBase(server, nil, false, p1).handleSetupMessages(false)
+		serverResult <- err
+	}()
+	_, clientErr = newLinkBase(client, nil, true, p2).handleSetupMessages(true)
+	return server, client, <-serverResult, clientErr
+}
+
+// TestSetupLiftsDeadline checks that a setup that succeeds lifts the deadline
+// that bounded it, on both sides, so that the deadline bounds the setup and
+// not the link.
+func TestSetupLiftsDeadline(t *testing.T) {
+	t.Parallel()
+
+	p1 := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	p2 := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	server, client, serverErr, clientErr := pipeSetup(t, p1, p2, false)
+	if serverErr != nil || clientErr != nil {
+		t.Fatalf("setup failed: server: %v, client: %v", serverErr, clientErr)
+	}
+	for _, conn := range []*deadlineConn{server, client} {
+		if !conn.set || !conn.deadline.IsZero() {
+			t.Fatalf("setup left the deadline %v on the connection (set: %v)", conn.deadline, conn.set)
+		}
+	}
+}
+
+// TestSetupDropsCompletedKeyExchange checks that a setup that fails after the
+// client completed its key exchange at step 3, here because lifting the setup
+// deadline fails, drops the exchange, so that its keys do not stay in the
+// router's session.
+func TestSetupDropsCompletedKeyExchange(t *testing.T) {
+	t.Parallel()
+
+	i1 := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	i2 := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	_, _, serverErr, clientErr := pipeSetup(t, New(i1, nil), New(i2, nil), true)
+	if serverErr != nil {
+		t.Fatal(serverErr)
+	}
+	if !errors.Is(clientErr, errLiftRefused) {
+		t.Fatalf("got %v, want %v", clientErr, errLiftRefused)
+	}
+	session := &state.EncryptionSessionTestHelper{EncryptionSession: i2.State().GetSession(i1.Identity().IP).Encryption()}
+	if session.CompletedKeyExchangeKept() {
+		t.Fatal("client kept its completed key exchange after the setup failed")
+	}
+}
+
+// TestServerDropsFailedKeyExchange checks that a server whose key exchange
+// fails after it stored its keys, as the legacy exchange does when the client
+// offers a low-order X25519 point, drops them when the handshake fails, so
+// that they do not stay in the router's session.
+func TestServerDropsFailedKeyExchange(t *testing.T) {
+	t.Parallel()
+
+	iA := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	iB := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	routerA, routerB := iA.Identity().IP, iB.Identity().IP
+	a, requestA, err := New(iA, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, requestB, err := New(iB, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := b.handle(requestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.handle(requestB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// B signs a response that offers the legacy key exchange with an all-zero
+	// key, a low-order point, whose ECDH fails.
+	r := new(peeringResponse)
+	err = cbor.Unmarshal(response.MessageData(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.KeyExchange, r.KeyExchangeType = make([]byte, 32), "ECDH-X25519/BLAKE3"
+	msg, err := cbor.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = response.ReplyTo(routerB, routerA, nil, msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = response.Seal(iB.State().GetSession(routerA))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = a.handle(response)
+	if err == nil {
+		t.Fatal("low-order key exchange accepted")
+	}
+	// The failure comes after the reservation, at the key exchange.
+	if !a.peering.handshakeInProgress(routerB) {
+		t.Fatalf("handshake failed before the key exchange: %v", err)
+	}
+	a.cancelKeyExchange()
+	a.endHandshake()
+	session := &state.EncryptionSessionTestHelper{EncryptionSession: iA.State().GetSession(routerB).Encryption()}
+	if session.CompletedKeyExchangeKept() {
+		t.Fatal("server kept the keys of its failed key exchange")
+	}
+}
 
 // TestCopyLinksLocksLinks checks that copying the link list, as Stop does,
 // takes the lock that AddLink and RemoveLink write the list under: a copy that

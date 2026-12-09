@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
@@ -14,6 +15,9 @@ import (
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/tun"
 )
+
+// defaultSetupTimeout bounds a link's setup; see handleSetupMessages.
+const defaultSetupTimeout = 30 * time.Second
 
 // Peering is a peering manager.
 type Peering struct {
@@ -24,7 +28,11 @@ type Peering struct {
 
 	links        map[netip.Addr]Link
 	linksByLabel map[m.SwitchLabel]Link
+	handshakes   map[netip.Addr]struct{} // Routers with a handshake in progress; see startHandshake.
 	linksLock    sync.RWMutex
+
+	// setupTimeout is defaultSetupTimeout, or shorter in tests.
+	setupTimeout time.Duration
 
 	listeners     map[string]Listener
 	listenersLock sync.RWMutex
@@ -57,6 +65,8 @@ func New(instance instance, frameHandler chan frame.Frame) *Peering {
 		triggerPeering: make(chan struct{}, 1),
 		links:          make(map[netip.Addr]Link),
 		linksByLabel:   make(map[m.SwitchLabel]Link),
+		handshakes:     make(map[netip.Addr]struct{}),
+		setupTimeout:   defaultSetupTimeout,
 		listeners:      make(map[string]Listener),
 		protocols:      make(map[string]Protocol),
 	}
@@ -147,10 +157,18 @@ func (p *Peering) GetLinks() []Link {
 	return list
 }
 
-// AddLink adds the link to the peering list.
+// AddLink adds the link to the peering list. It returns ErrAlreadyLinked,
+// and leaves the listed link alone, if another link to the same peer is
+// listed: a router keeps one link per peer. startHandshake already refuses a
+// handshake with a listed peer, so this guards that rule rather than
+// enforcing it.
 func (p *Peering) AddLink(link Link) error {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()
+
+	if listed := p.links[link.Peer()]; listed != nil && listed != link {
+		return ErrAlreadyLinked
+	}
 
 	_, err := p.instance.RoutingTable().AddRoute(m.RoutingTableEntry{
 		DstIP:   link.Peer(),
@@ -167,14 +185,57 @@ func (p *Peering) AddLink(link Link) error {
 	return nil
 }
 
+// handshakeInProgress returns whether a handshake with the router is in
+// progress; see startHandshake.
+func (p *Peering) handshakeInProgress(router netip.Addr) bool {
+	p.linksLock.RLock()
+	defer p.linksLock.RUnlock()
+
+	_, ok := p.handshakes[router]
+	return ok
+}
+
+// startHandshake reserves the router for one handshake, until endHandshake
+// releases it. Two handshakes with one router, as when two routers dial each
+// other at the same time, would share the key exchange of the router's
+// session and could end with session keys that differ between the two
+// routers. startHandshake returns ErrHandshakeInProgress while another
+// handshake with the router runs, and an error that wraps ErrAlreadyLinked
+// and names the router while a link to it is listed. Call it only once the
+// router has signed this connection's challenge, opposite this router, so
+// that relaying the router's frames reserves it only for an attacker that one
+// of the two routers dialled, which could relay a link between them as well.
+func (p *Peering) startHandshake(router netip.Addr) error {
+	p.linksLock.Lock()
+	defer p.linksLock.Unlock()
+
+	if p.links[router] != nil {
+		return &alreadyLinkedError{router: router}
+	}
+	if _, ok := p.handshakes[router]; ok {
+		return ErrHandshakeInProgress
+	}
+	p.handshakes[router] = struct{}{}
+	return nil
+}
+
+// endHandshake releases the router that startHandshake reserved.
+func (p *Peering) endHandshake(router netip.Addr) {
+	p.linksLock.Lock()
+	defer p.linksLock.Unlock()
+
+	delete(p.handshakes, router)
+}
+
 // RemoveLink removes the link from the peering list.
 // The link is not closed by this function!
 func (p *Peering) RemoveLink(link Link) {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()
 
-	// A second link to the same peer replaces the first in the lists, so that
-	// removing the first must leave the peer, its route and its pin alone.
+	// Only the listed link removes its peer: a link that AddLink refused,
+	// or whose setup failed after its peer was known, leaves the peer, its
+	// route, its pin and a label that it shares with the listed link alone.
 	if p.links[link.Peer()] == link {
 		delete(p.links, link.Peer())
 		p.instance.RoutingTable().RemoveNextHop(link.Peer())
