@@ -45,21 +45,12 @@ func generate(cmd *cobra.Command, args []string) error {
 		}
 		geoMark = geoIPMark
 		usedGeoIP = true
-
-		// Log result.
-		fmt.Fprintf(os.Stderr, "Got country code from geoip: %s\n\n", geoMark)
 	}
 
 	// Get country prefix.
-	prefix, err := m.GetCountryPrefix(geoMark)
+	prefix, err := countryPrefix(os.Stderr, geoMark, usedGeoIP)
 	if err != nil {
-		if usedGeoIP {
-			return fmt.Errorf("country code from geoip is invalid (%q), please set as argument", geoMark)
-		}
-		if geoMark == "US" {
-			return errors.New("invalid country code: in case of the US, please specify the state like US-DC")
-		}
-		return fmt.Errorf("invalid country code %q: %w", geoMark, err)
+		return err
 	}
 
 	// Generate address.
@@ -76,6 +67,28 @@ func generate(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println(string(data)) // CLI output.
 	return nil
+}
+
+// countryPrefix returns the prefix of the country code geoMark, which comes
+// from the geoip service if fromGeoIP is set, or else from the user. It prints
+// a code from the geoip service to w only after GetCountryPrefix has accepted
+// it, as the service could send escape sequences, which no known code holds.
+func countryPrefix(w io.Writer, geoMark string, fromGeoIP bool) (netip.Prefix, error) {
+	prefix, err := m.GetCountryPrefix(geoMark)
+	if err != nil {
+		if fromGeoIP {
+			return netip.Prefix{}, fmt.Errorf("country code from geoip is invalid (%q), please set as argument", geoMark)
+		}
+		if geoMark == "US" {
+			return netip.Prefix{}, errors.New("invalid country code: in case of the US, please specify the state like US-DC")
+		}
+		return netip.Prefix{}, fmt.Errorf("invalid country code %q: %w", geoMark, err)
+	}
+	if fromGeoIP {
+		// Only informs the user: a failed write must not stop the command.
+		_, _ = fmt.Fprintf(w, "Got country code from geoip: %s\n\n", geoMark)
+	}
+	return prefix, nil
 }
 
 func makeDefaultConfig(id *m.Address) config.Store {
