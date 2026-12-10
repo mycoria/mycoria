@@ -688,7 +688,7 @@ func testSignedPing(t *testing.T, from *Router, dst netip.Addr) frame.Frame {
 		t.Fatal(err)
 	}
 	f.SetSequenceTime(time.Now())
-	err = f.Sign(id.PrivateKey)
+	err = f.Sign(id.KeyPair)
 	if err != nil {
 		t.Fatal(err)
 	}

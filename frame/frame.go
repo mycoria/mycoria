@@ -1,11 +1,11 @@
 package frame
 
 import (
-	"crypto/ed25519"
 	"errors"
 	"net/netip"
 	"time"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/state"
 )
 
@@ -107,7 +107,7 @@ type Frame interface {
 	Unseal(s *state.Session) error
 	// Verify checks the signature of a frame of a signed message type with
 	// the key, without the replay checks of Unseal, which need a session.
-	Verify(key ed25519.PublicKey) error
+	Verify(key crop.KeyPair) error
 
 	// Received From Link
 

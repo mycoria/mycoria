@@ -12,6 +12,7 @@ import (
 
 	"github.com/fxamacker/cbor/v2"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
@@ -167,7 +168,15 @@ func TestRefusalReason(t *testing.T) {
 func getTestInstance(t *testing.T, c *config.Config) instance {
 	t.Helper()
 
-	id, _, err := m.GeneratePrivacyAddress(context.Background())
+	return getTestInstanceOfType(t, c, m.AddressKeyToolID)
+}
+
+// getTestInstanceOfType returns a test instance whose identity is of the key
+// pair type kpType.
+func getTestInstanceOfType(t *testing.T, c *config.Config, kpType crop.KeyPairType) instance {
+	t.Helper()
+
+	id, _, err := m.GeneratePrivacyAddressOfType(context.Background(), kpType)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,5 +353,72 @@ func TestPeeringRequestWithBadSignature(t *testing.T) {
 	}
 	if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
 		t.Fatal("router of a request with a bad signature got into the table")
+	}
+}
+
+// TestPeeringWithPostQuantumIdentities checks that routers with identities of
+// the ClassicV1 and the LiteV1 key pair type peer with each other, whichever
+// dials, and take each other into their tables with the key pair type of the
+// other's identity, so that routers with post-quantum identities can peer
+// with every router.
+func TestPeeringWithPostQuantumIdentities(t *testing.T) {
+	t.Parallel()
+
+	classic, lite := m.AddressKeyToolID, crop.KeyPairTypeMLDSA65Ed25519
+	for _, tt := range []struct {
+		name   string
+		dialer crop.KeyPairType
+		other  crop.KeyPairType
+	}{
+		{name: "LiteV1 dials ClassicV1", dialer: lite, other: classic},
+		{name: "ClassicV1 dials LiteV1", dialer: classic, other: lite},
+		{name: "LiteV1 dials LiteV1", dialer: lite, other: lite},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			newPeering := func(kpType crop.KeyPairType) *Peering {
+				return New(getTestInstanceOfType(t, config.MakeTestConfig(config.Store{
+					Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
+				}), kpType), nil)
+			}
+			dialer, other := newPeering(tt.dialer), newPeering(tt.other)
+			stateD, msgFromD, err := dialer.createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateO, msgFromO, err := other.createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for msgFromD != nil || msgFromO != nil {
+				newMsgFromD, err := stateD.handle(msgFromO)
+				if err != nil {
+					t.Fatal(err)
+				}
+				newMsgFromO, err := stateO.handle(msgFromD)
+				if err != nil {
+					t.Fatal(err)
+				}
+				msgFromD, msgFromO = newMsgFromD, newMsgFromO
+			}
+			for _, s := range []*peeringRequestState{stateD, stateO} {
+				_, err := s.finalize()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, pair := range []struct{ router, peer *Peering }{{dialer, other}, {other, dialer}} {
+				peer := pair.peer.instance.Identity()
+				session := pair.router.instance.State().GetSession(peer.IP)
+				if session == nil {
+					t.Fatalf("%s not in the table", peer.Type)
+				}
+				if session.Address().Type != peer.Type {
+					t.Fatalf("peer taken with key type %s, want %s", session.Address().Type, peer.Type)
+				}
+			}
+		})
 	}
 }

@@ -85,9 +85,13 @@ func newKnownSession(tb testing.TB, suite string, from, to netip.Addr) *state.En
 	return s
 }
 
-// testKey returns a fixed Ed25519 key.
-func testKey() ed25519.PrivateKey {
-	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x01}, ed25519.SeedSize))
+// testKey returns a fixed Ed25519 key pair.
+func testKey() crop.KeyPair {
+	kp, err := crop.MakeEd25519KeyPair(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x01}, ed25519.SeedSize)), nil)
+	if err != nil {
+		panic(err)
+	}
+	return kp
 }
 
 // TestFrameV2KnownAnswers pins the layout of frame v2: a signed frame, and a
@@ -317,18 +321,18 @@ func TestFrameV2FailedSealKeepsFrame(t *testing.T) {
 
 	signed := newTestFrame(t, b, RouterPing)
 	before = bytes.Clone(signed.data)
-	err = signed.Sign(make(ed25519.PrivateKey, ed25519.PrivateKeySize))
+	err = signed.Sign(testKey().ToPublic())
 	if err == nil {
-		t.Fatal("signed with an invalid key")
+		t.Fatal("signed with a public key")
 	}
 	if !bytes.Equal(signed.data, before) || !bytes.Equal(signed.AppendixData(), testAppendix) {
 		t.Fatal("a failed signature changed the frame")
 	}
 }
 
-// TestVerifyKeySize checks that verification fails, instead of panicking,
-// with a key that is not an Ed25519 public key.
-func TestVerifyKeySize(t *testing.T) {
+// TestVerifyWrongKey checks that verification fails, instead of panicking,
+// without a key, and with a key of another type than the signature's.
+func TestVerifyWrongKey(t *testing.T) {
 	t.Parallel()
 
 	f := newTestFrame(t, newTestBuilder(), RouterPing)
@@ -338,7 +342,14 @@ func TestVerifyKeySize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = f.Verify(make(ed25519.PublicKey, 31))
+	if f.Verify(nil) == nil {
+		t.Fatal("verified without a key")
+	}
+	other, err := crop.NewKeyPair(crop.KeyPairTypeMLDSA65Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.Verify(other.ToPublic())
 	if !errors.Is(err, ErrVerificationFailed) {
 		t.Fatalf("got %v, want %v", err, ErrVerificationFailed)
 	}
@@ -541,8 +552,7 @@ func TestFrameV2SignsParsedFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubKey, _ := testKey().Public().(ed25519.PublicKey)
-	err = transfer(t, r).Verify(pubKey)
+	err = transfer(t, r).Verify(testKey().ToPublic())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -665,7 +675,7 @@ func TestCloneWithAppendix(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBuilder()
-	pubKey, _ := testKey().Public().(ed25519.PublicKey)
+	pubKey := testKey().ToPublic()
 	// Size the message so that the frame with the margins fills the
 	// smallest pooled slice.
 	fixed := testOffset + frameV2HeaderSize + len(testSwitchBlock) +
@@ -795,5 +805,96 @@ func TestFrameSizeLimits(t *testing.T) {
 	_, err = b.NewFrameV2(testSrc, testDst, NetworkTraffic, nil, append(packet, 0x60), nil)
 	if err == nil {
 		t.Fatal("built a frame with a message over config.MaxTunMTU")
+	}
+}
+
+// TestSignWithIdentityTypes checks that a frame is signed and verifies with a
+// key of each identity key pair type whose signatures frames carry, and that
+// the parsed frame holds a signature of the type's size, so that routers with
+// post-quantum identities can sign frames, also frames that the signature
+// moves into a larger pooled slice; that a key of another router does not
+// verify the frame; that a key whose signatures vary in length is refused,
+// as its signature cannot cover its length; and that a signature that would
+// take a frame over MaxFrameSize is refused. A refused signature leaves the
+// frame as it was.
+func TestSignWithIdentityTypes(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		keyType crop.KeyPairType
+		ok      bool
+	}{
+		{keyType: crop.KeyPairTypeEd25519, ok: true},
+		{keyType: crop.KeyPairTypeMLDSA65Ed25519, ok: true},
+		{keyType: crop.KeyPairTypeMLDSA87ECDSAP521},
+	} {
+		t.Run(string(tt.keyType), func(t *testing.T) {
+			t.Parallel()
+
+			key, err := crop.NewKeyPair(tt.keyType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, err := crop.NewKeyPair(tt.keyType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := newTestBuilder()
+			f := newTestFrame(t, b, RouterPing)
+			defer f.ReturnToPool()
+			before := bytes.Clone(f.data)
+
+			err = f.Sign(key)
+			if !tt.ok {
+				if err == nil {
+					t.Fatal("signed")
+				}
+				if !bytes.Equal(f.data, before) {
+					t.Fatal("a refused signature changed the frame")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			received := transfer(t, f)
+			defer received.ReturnToPool()
+			size, err := frameSignatureSize(tt.keyType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(received.Signature()) != size {
+				t.Fatalf("signature of %d bytes, want %d", len(received.Signature()), size)
+			}
+			if !bytes.Equal(received.AppendixData(), testAppendix) {
+				t.Fatal("appendix changed")
+			}
+			err = received.Verify(key.ToPublic())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if received.Verify(other.ToPublic()) == nil {
+				t.Fatal("verified with another key")
+			}
+
+			// A frame that fits MaxFrameSize with an Ed25519 signature, but
+			// not with this one.
+			if size == frameV2SigSize {
+				return
+			}
+			fixed := frameV2HeaderSize + frameV2SigLengthSize + frameV2SigSize + len(testData)
+			large, err := b.NewFrameV2(testSrc, testDst, RouterPing, nil, testData, make([]byte, MaxFrameSize-fixed))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer large.ReturnToPool()
+			before = bytes.Clone(large.data)
+			if large.Sign(key) == nil {
+				t.Fatal("signed a frame over MaxFrameSize")
+			}
+			if !bytes.Equal(large.data, before) {
+				t.Fatal("a refused signature changed the frame")
+			}
+		})
 	}
 }

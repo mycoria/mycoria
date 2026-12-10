@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -89,12 +90,15 @@ func (s *Session) Signing() *SigningSession {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Create a new signing session, if it does not exist yet.
+	// Create a new signing session, if it does not exist yet. The key of a
+	// router that the state restored from storage may not load, as storage
+	// keeps routers whose keys crop refuses; the session then verifies nothing.
 	if s.signing == nil {
-		s.signing = NewSigningSession(
-			s.state.instance.Identity().PrivateKey,
-			s.address.PublicKey,
-		)
+		remoteKey, err := s.address.Key()
+		if err != nil {
+			err = fmt.Errorf("load key of %s: %w", s.address.IP, err)
+		}
+		s.signing = NewSigningSession(s.state.instance.Identity().KeyPair, remoteKey, err)
 	}
 
 	return s.signing

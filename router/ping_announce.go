@@ -314,7 +314,7 @@ func (h *AnnouncePingHandler) signingContext(f frame.Frame) []byte {
 	context := make([]byte,
 		16+ // Source IP
 			8+ // Ping Timestamp
-			64) // Ed25519 Signature
+			64) // Frame signature, or its first 64 bytes
 
 	// Copy all context data.
 	copy(context[:16], f.SrcIP().AsSlice())
@@ -381,28 +381,32 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 }
 
 // checkAnnouncePingAttachment checks the signature of the attachment a: with
-// the key of the router in the table, or for a new router, with the key of
-// the attached address, which it verifies first. It adds a new router only
-// after its signature verified, so that an attachment that does not come
-// from the router, which any node can make up from the router's public
+// the key of the router in the table, or, for a new router, with the key of
+// the attached address, after it verified the address. It adds a new router
+// only after its signature verified, so that an attachment that does not
+// come from the router, which any node can make up from the router's public
 // address, changes no state. The signing context binds the attachment to
 // its announcement, whose signed time parsePingMsg checked before, so that
 // an old attachment cannot be replayed in another announcement.
 func (h *AnnouncePingHandler) checkAnnouncePingAttachment(a *AnnouncePingAttachment, signed, sig, context []byte) error {
 	session := h.r.instance.State().GetSession(a.Router.IP)
 	if session != nil {
-		err := session.Address().VerifySigWithContext(signed, sig, context)
+		key, err := session.Signing().RemoteKey()
+		if err != nil {
+			return err
+		}
+		err = m.VerifyWithContext(key, signed, sig, context)
 		if err != nil {
 			return fmt.Errorf("verify: %w", err)
 		}
 		return nil
 	}
 
-	err := a.Router.VerifyAddress()
+	key, err := a.Router.VerifiedKey()
 	if err != nil {
 		return fmt.Errorf("address data invalid: %w", err)
 	}
-	err = a.Router.VerifySigWithContext(signed, sig, context)
+	err = m.VerifyWithContext(key, signed, sig, context)
 	if err != nil {
 		return fmt.Errorf("verify: %w", err)
 	}

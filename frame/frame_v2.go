@@ -37,8 +37,8 @@ import (
 //   - Signed frames: the message
 // --- signed frames only
 // - Signature Length (uint16)
-// - Signature ([]byte) [Ed25519ctx, with the context "mycoria frame v2", of
-//   everything before it]
+// - Signature ([]byte) [of the sender's identity key, with the context
+//   "mycoria frame v2", of everything before it]
 // ----
 // - Message Appendix Data [not authenticated]
 //   - Only for Router Messages for router to tack on their data, which may be signed or encrypted.
@@ -87,8 +87,9 @@ const (
 	// sequence number, tag and AES-256-GCM's nonce (see
 	// crop.SessionCipher.Overhead).
 	frameV2SealRoom = 4 + 16 + 12
-	// frameV2SigSize is the size of the frames' signatures: Ed25519's, the
-	// key type of the routers' identities.
+	// frameV2SigSize is the room that a signed frame reserves for its
+	// signature: Ed25519's, ClassicV1 identities'; Sign moves a frame whose
+	// key makes larger signatures into a larger pooled slice.
 	frameV2SigSize = 64
 	// frameV2SigLengthSize is the size of the signature length.
 	frameV2SigLengthSize = 2

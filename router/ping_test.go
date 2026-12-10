@@ -253,3 +253,37 @@ func TestSealedPingFromUnknownRouterAddsNoRouter(t *testing.T) {
 		t.Fatal("router of a sealed ping got into the table")
 	}
 }
+
+// TestPingFromPostQuantumIdentity checks that a router takes a signed ping
+// from a router that it does not know whose identity is of the LiteV1 key pair
+// type, and verifies the router's later frames with its key, so that routers
+// with post-quantum identities can reach other routers.
+func TestPingFromPostQuantumIdentity(t *testing.T) {
+	t.Parallel()
+
+	id, _, err := m.GeneratePrivacyAddressOfType(context.Background(), crop.KeyPairTypeMLDSA65Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := newTestRouter(t)
+	sender.instance.(*testInstance).identity = id //nolint:forcetypeassert // The test router's instance.
+	receiver := newTestRouter(t)
+
+	f := testSignedPing(t, sender, receiver.instance.Identity().IP)
+	_, _, err = receiver.parsePingMsg(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := receiver.instance.State().GetSession(id.IP)
+	if session == nil || session.Address().Type != id.Type {
+		t.Fatal("router with a post-quantum identity not taken")
+	}
+	key, err := session.Signing().RemoteKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.Verify(key)
+	if err != nil {
+		t.Fatalf("session does not verify the router's frames: %v", err)
+	}
+}

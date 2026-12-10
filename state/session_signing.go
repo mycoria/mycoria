@@ -1,9 +1,10 @@
 package state
 
 import (
-	"crypto/ed25519"
 	"sync"
 	"time"
+
+	"github.com/mycoria/crop"
 )
 
 // DefaultPrecision is the default precision for time sequences.
@@ -11,31 +12,39 @@ const DefaultPrecision = time.Millisecond
 
 // SigningSession holds all necessary information for signing (unreliable) packets.
 type SigningSession struct {
-	routerPrivKey ed25519.PrivateKey
-	remotePubKey  ed25519.PublicKey
+	routerKey    crop.KeyPair
+	remoteKey    crop.KeyPair
+	remoteKeyErr error
 
 	// seqHandler hands out the sequence times of the signed frames that this
 	// router sends; the replay check checks those that it receives.
 	seqHandler *TimeSequenceHandler
 }
 
-// NewSigningSession returns a new signing session.
-func NewSigningSession(routerPrivKey ed25519.PrivateKey, remotePubKey ed25519.PublicKey) *SigningSession {
+// NewSigningSession returns a new signing session with the router's private
+// key pair and the remote router's public key, which it shares, or the error
+// that loading the remote key gave, which RemoteKey returns.
+func NewSigningSession(routerKey, remoteKey crop.KeyPair, remoteKeyErr error) *SigningSession {
 	return &SigningSession{
-		routerPrivKey: routerPrivKey,
-		remotePubKey:  remotePubKey,
-		seqHandler:    NewTimeSequenceHandler(0),
+		routerKey:    routerKey,
+		remoteKey:    remoteKey,
+		remoteKeyErr: remoteKeyErr,
+		seqHandler:   NewTimeSequenceHandler(0),
 	}
 }
 
-// RouterPrivKey returns the private key of the router.
-func (s *SigningSession) RouterPrivKey() ed25519.PrivateKey {
-	return s.routerPrivKey
+// RouterKey returns the private key pair of the router.
+func (s *SigningSession) RouterKey() crop.KeyPair {
+	return s.routerKey
 }
 
-// RemotePubKey returns the public key of the remote peer.
-func (s *SigningSession) RemotePubKey() ed25519.PublicKey {
-	return s.remotePubKey
+// RemoteKey returns the public key of the remote router, or the error that
+// loading it gave.
+func (s *SigningSession) RemoteKey() (crop.KeyPair, error) {
+	if s.remoteKeyErr != nil {
+		return nil, s.remoteKeyErr
+	}
+	return s.remoteKey, nil
 }
 
 // Seq returns the sequence handler.

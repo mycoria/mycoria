@@ -120,7 +120,7 @@ func testAnnouncement(t *testing.T, receiver *Router, origin *m.Address, forward
 		t.Fatal(err)
 	}
 	f.SetSequenceTime(time.Now())
-	err = f.Sign(origin.PrivateKey)
+	err = f.Sign(origin.KeyPair)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestAnnouncementWithBadHopSignature(t *testing.T) {
 			signer := hop
 			if tt.otherID {
 				other := newID()
-				signer = &m.Address{PublicAddress: other.PublicAddress, PrivateKey: other.PrivateKey}
+				signer = &m.Address{PublicAddress: other.PublicAddress, KeyPair: other.KeyPair}
 				signer.IP = hop.IP
 			}
 			f, body := testAnnouncement(t, receiver, origin, []*m.Address{signer})

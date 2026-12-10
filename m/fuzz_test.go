@@ -16,9 +16,9 @@ func FuzzVerifyAddressKey(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	f.Add(addr.IP.AsSlice(), string(addr.Hash), string(addr.Type), []byte(addr.PublicKey), addr.Easing)
-	f.Add(addr.IP.AsSlice(), "unknown-hash", string(addr.Type), []byte(addr.PublicKey), uint64(0))
-	f.Add(addr.IP.AsSlice(), string(addr.Hash), string(make([]byte, 300)), []byte(addr.PublicKey), uint64(1))
+	f.Add(addr.IP.AsSlice(), string(addr.Hash), string(addr.Type), addr.PublicKey, addr.Easing)
+	f.Add(addr.IP.AsSlice(), "unknown-hash", string(addr.Type), addr.PublicKey, uint64(0))
+	f.Add(addr.IP.AsSlice(), string(addr.Hash), string(make([]byte, 300)), addr.PublicKey, uint64(1))
 
 	f.Fuzz(func(t *testing.T, ip []byte, hash, keyType string, key []byte, easing uint64) {
 		addr, ok := netip.AddrFromSlice(ip)

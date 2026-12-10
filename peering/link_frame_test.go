@@ -244,7 +244,10 @@ func TestLinkCarriesLargestFrame(t *testing.T) {
 	inst := getTestInstance(t, config.MakeTestConfig(config.Store{}))
 	p := New(inst, nil)
 	b := inst.FrameBuilder()
-	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+	key, err := crop.MakeEd25519KeyPair(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, suite := range []string{m.LegacySuite, liteV1, solidV1} {
 		c1, c2 := net.Pipe()
 		from := newLinkBase(c1, nil, true, p)

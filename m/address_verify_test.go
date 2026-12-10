@@ -3,6 +3,7 @@ package m
 import (
 	"bytes"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -10,12 +11,14 @@ import (
 )
 
 // TestVerifyAddressKeyRejects checks that VerifyAddressKey rejects the address
-// fields that other nodes can send, before it hashes them: a hash that crop
-// does not know, on which hashing panics; a key type that is not the one
-// addresses are made from, or one too long for the digest's length field; and
-// a key of the wrong size, on which signature verification panics. Where an
-// address can be derived from the fields, the test derives it, so that only
-// these checks can reject it, not a digest that does not match.
+// fields that other nodes can send: a hash that crop does not know, on which
+// hashing panics; a key type that is not a suite's identity key pair type,
+// also one that differs only in case, which crop would load, or one too long
+// for the digest's length field; a key that crop does not load for its type,
+// one of the wrong size or of another type; and an Ed25519 key of small
+// order, for which anyone can make signatures that verify. Where an address
+// can be derived from the fields, the test derives it, so that only these
+// checks can reject it, not a digest that does not match.
 func TestVerifyAddressKeyRejects(t *testing.T) {
 	t.Parallel()
 
@@ -23,7 +26,7 @@ func TestVerifyAddressKeyRejects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := []byte(addr.PublicKey)
+	key := addr.PublicKey
 
 	tests := []struct {
 		name    string
@@ -33,6 +36,9 @@ func TestVerifyAddressKeyRejects(t *testing.T) {
 	}{
 		{name: "unknown hash", hash: "unknown", keyType: addr.Type, key: key},
 		{name: "other key type", hash: addr.Hash, keyType: crop.KeyPairTypeMLDSA65Ed25519, key: key},
+		{name: "unsupported key type", hash: addr.Hash, keyType: "X25519", key: key},
+		{name: "key type in lower case", hash: addr.Hash, keyType: "ed25519", key: key},
+		{name: "small-order key", hash: addr.Hash, keyType: addr.Type, key: smallOrderKey},
 		{name: "key type too long", hash: addr.Hash, keyType: crop.KeyPairType(strings.Repeat("a", 300)), key: key},
 		{name: "short key", hash: addr.Hash, keyType: addr.Type, key: key[:31]},
 		{name: "long key", hash: addr.Hash, keyType: addr.Type, key: append(bytes.Clone(key), 0)},
@@ -63,9 +69,18 @@ func TestVerifyAddressKeyRejects(t *testing.T) {
 	}
 }
 
-// TestVerifySigKeySize checks that signature verification fails, instead of
-// panicking, for a stored public key that is not an Ed25519 key.
-func TestVerifySigKeySize(t *testing.T) {
+// smallOrderKey is the Ed25519 public key of the identity point, of small
+// order: the signature of the base point and a scalar of one verifies for
+// every message under it with Go's ed25519 package.
+var smallOrderKey = append([]byte{1}, make([]byte, 31)...)
+
+// TestVerifySigRejectsKeys checks that signature verification fails, instead
+// of panicking or verifying, for a public key that crop does not load: one of
+// the wrong size, and one of small order, under which a signature that anyone
+// can make verifies with Go's ed25519 package; and for a key type that is not
+// a suite's identity key pair type, also one that differs only in case,
+// which crop would load.
+func TestVerifySigRejectsKeys(t *testing.T) {
 	t.Parallel()
 
 	addr, _, err := GeneratePrivacyAddress(t.Context())
@@ -77,15 +92,104 @@ func TestVerifySigKeySize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// R is the base point, S is one.
+	universal := append([]byte{0x58}, bytes.Repeat([]byte{0x66}, 31)...)
+	universal = append(universal, append([]byte{1}, make([]byte, 31)...)...)
 
-	pub := addr.PublicAddress
-	pub.PublicKey = pub.PublicKey[:31]
-	if pub.VerifySig(data, addr.Sign(data)) {
-		t.Fatal("signature verified with a short key")
+	for _, tt := range []struct {
+		name    string
+		keyType crop.KeyPairType
+		key     []byte
+		sig     []byte
+	}{
+		{name: "short key", keyType: addr.Type, key: addr.PublicKey[:31], sig: sig},
+		{name: "small-order key", keyType: addr.Type, key: smallOrderKey, sig: universal},
+		{name: "key type in lower case", keyType: "ed25519", key: addr.PublicKey, sig: sig},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			pub := addr.PublicAddress
+			pub.Type = tt.keyType
+			pub.PublicKey = tt.key
+			if pub.VerifySigWithContext(data, tt.sig, []byte("context")) == nil {
+				t.Fatal("signature verified")
+			}
+		})
 	}
-	err = pub.VerifySigWithContext(data, sig, []byte("context"))
-	if !errors.Is(err, errInvalidPublicKeySize) {
-		t.Fatalf("got %v, want %v", err, errInvalidPublicKeySize)
+}
+
+// TestAddressKeyTypes checks that an address of each suite's identity key pair
+// type is generated, verifies, signs with a context, and survives storage,
+// so that routers can have post-quantum identities; and that a signature does
+// not verify for another context, nor with another address's key.
+func TestAddressKeyTypes(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range DefaultEncryptionSuites() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			suite, ok := GetSuite(name)
+			if !ok {
+				t.Fatalf("suite %s unknown", name)
+			}
+			addr, _, err := GeneratePrivacyAddressOfType(t.Context(), suite.KeyPairType())
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, _, err := GeneratePrivacyAddressOfType(t.Context(), suite.KeyPairType())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if addr.Type != suite.KeyPairType() || addr.VerifyAddress() != nil || addr.verifyPrivateKey() != nil {
+				t.Fatal("generated address does not verify")
+			}
+
+			stored, err := addr.Store()
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := AddressFromStorage(stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.IP != addr.IP || !bytes.Equal(loaded.PublicKey, addr.PublicKey) {
+				t.Fatal("stored address changed")
+			}
+
+			data, ctx := []byte("data"), []byte("context")
+			sig, err := loaded.SignWithContext(data, ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = addr.VerifySigWithContext(data, sig, ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if addr.VerifySigWithContext(data, sig, []byte("other context")) == nil {
+				t.Fatal("signature verified for another context")
+			}
+			if other.VerifySigWithContext(data, sig, ctx) == nil {
+				t.Fatal("signature verified with another key")
+			}
+
+			// A stored address whose private key belongs to another address.
+			otherStored, err := other.Store()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored.PrivateKey = otherStored.PrivateKey
+			_, err = AddressFromStorage(stored)
+			if err == nil {
+				t.Fatal("address loaded with another private key")
+			}
+		})
+	}
+
+	_, _, err := GeneratePrivacyAddressOfType(t.Context(), "X25519")
+	if err == nil {
+		t.Fatal("generated an address of an unsupported key type")
 	}
 }
 
@@ -133,5 +237,39 @@ func TestBuildBlocksTooLarge(t *testing.T) {
 		if (err == nil) != tt.ok {
 			t.Errorf("%d hops: got %v, want ok %v", tt.hops, err, tt.ok)
 		}
+	}
+}
+
+// TestNilKeyPair checks that storing an address without a key pair, and
+// making an address from a nil key pair, fail rather than panic, so that a
+// caller that dropped the error of a failed load gets an error.
+func TestNilKeyPair(t *testing.T) {
+	t.Parallel()
+
+	ip := netip.MustParseAddr("fd00::1")
+	for _, tt := range []struct {
+		name string
+		call func() error
+	}{
+		{name: "store", call: func() error {
+			_, err := (&Address{}).Store()
+			return err
+		}},
+		{name: "address", call: func() error {
+			_, err := AddressFromKeyPair(nil, ip, AddressDigestAlg, 0)
+			return err
+		}},
+		{name: "public address", call: func() error {
+			_, err := PublicAddressFromKeyPair(nil, ip, AddressDigestAlg, 0)
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if tt.call() == nil {
+				t.Fatal("nil key pair accepted")
+			}
+		})
 	}
 }

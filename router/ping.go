@@ -1,7 +1,6 @@
 package router
 
 import (
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -53,14 +52,14 @@ var pingTypeRegex = regexp.MustCompile(`^[a-z0-9\.]+$`)
 // opens only under keys from a key exchange that the sender signed, so its
 // receiver knows the sender already.
 type PingHeader struct {
-	PingID    uint64            `cbor:"i,omitempty" json:"i,omitempty"`
-	PingType  string            `cbor:"t,omitempty" json:"t,omitempty"`
-	PingCode  uint8             `cbor:"c,omitempty" json:"c,omitempty"`
-	FollowUp  bool              `cbor:"f,omitempty" json:"f,omitempty"`
-	AddrHash  crop.Hash         `cbor:"h,omitempty" json:"h,omitempty"`
-	KeyType   crop.KeyPairType  `cbor:"a,omitempty" json:"a,omitempty"`
-	PublicKey ed25519.PublicKey `cbor:"k,omitempty" json:"k,omitempty"`
-	Easing    uint64            `cbor:"e,omitempty" json:"e,omitempty"`
+	PingID    uint64           `cbor:"i,omitempty" json:"i,omitempty"`
+	PingType  string           `cbor:"t,omitempty" json:"t,omitempty"`
+	PingCode  uint8            `cbor:"c,omitempty" json:"c,omitempty"`
+	FollowUp  bool             `cbor:"f,omitempty" json:"f,omitempty"`
+	AddrHash  crop.Hash        `cbor:"h,omitempty" json:"h,omitempty"`
+	KeyType   crop.KeyPairType `cbor:"a,omitempty" json:"a,omitempty"`
+	PublicKey []byte           `cbor:"k,omitempty" json:"k,omitempty"`
+	Easing    uint64           `cbor:"e,omitempty" json:"e,omitempty"`
 }
 
 // PingHandler handles ping messages of a type.
@@ -207,7 +206,7 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 	default:
 		// Destination router is not known, sign raw.
 		f.SetSequenceTime(time.Now().Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
-		err := f.Sign(r.instance.Identity().PrivateKey)
+		err := f.Sign(r.instance.Identity().KeyPair)
 		if err != nil {
 			return fmt.Errorf("sign frame: %w", err)
 		}
@@ -339,7 +338,8 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 		PublicKey: hdr.PublicKey,
 		Easing:    hdr.Easing,
 	}
-	if err := addr.VerifyAddress(); err != nil {
+	key, err := addr.VerifiedKey()
+	if err != nil {
 		return nil, fmt.Errorf("ping header address data invalid: %w", err)
 	}
 	// Check the ping's signature with the address's key before adding the
@@ -349,7 +349,7 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 	// hello to the router is pending. Unseal checks the signature again,
 	// with the session, along with the signed time: a replay of an old ping
 	// of the router still adds the router, and only then fails.
-	err = f.Verify(addr.PublicKey)
+	err = f.Verify(key)
 	if err != nil {
 		return nil, fmt.Errorf("verify ping from new router: %w", err)
 	}

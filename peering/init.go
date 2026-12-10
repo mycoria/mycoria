@@ -215,7 +215,7 @@ func (p *Peering) createPeeringRequest(client bool) (*peeringRequestState, frame
 	}
 	f.SetTTL(1)
 	f.SetSequenceTime(time.Now().Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
-	err = f.Sign(p.instance.Identity().PrivateKey)
+	err = f.Sign(p.instance.Identity().KeyPair)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sign frame: %w", err)
 	}
@@ -286,7 +286,8 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 
 	// Check address integrity.
 	remoteAddr := &r.Address
-	if err := remoteAddr.VerifyAddress(); err != nil {
+	remoteKey, err := remoteAddr.VerifiedKey()
+	if err != nil {
 		return nil, fmt.Errorf("verify address: %w", err)
 	}
 
@@ -307,7 +308,7 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 		// address, changes no state. Unseal checks it again, with the
 		// session, along with the signed time: a replay of an old request of
 		// the router still adds the router, and only then fails.
-		err = in.Verify(remoteAddr.PublicKey)
+		err = in.Verify(remoteKey)
 		if err != nil {
 			return nil, fmt.Errorf("integrity violated: %w", err)
 		}

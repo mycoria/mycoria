@@ -60,7 +60,10 @@ func generate(cmd *cobra.Command, args []string) error {
 	}
 
 	// Output default config.
-	c := makeDefaultConfig(addr)
+	c, err := makeDefaultConfig(addr)
+	if err != nil {
+		return err
+	}
 	data, err := yaml.Marshal(c)
 	if err != nil {
 		return fmt.Errorf("failed to marshal config: %w", err)
@@ -91,7 +94,12 @@ func countryPrefix(w io.Writer, geoMark string, fromGeoIP bool) (netip.Prefix, e
 	return prefix, nil
 }
 
-func makeDefaultConfig(id *m.Address) config.Store {
+func makeDefaultConfig(id *m.Address) (config.Store, error) {
+	stored, err := id.Store()
+	if err != nil {
+		return config.Store{}, fmt.Errorf("store address: %w", err)
+	}
+
 	// Find state path.
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -117,7 +125,7 @@ func makeDefaultConfig(id *m.Address) config.Store {
 
 	return config.Store{
 		Router: config.Router{
-			Address:     id.Store(),
+			Address:     stored,
 			Listen:      []string{"tcp:47369"},
 			IANA:        iana,
 			AutoConnect: true,
@@ -131,7 +139,7 @@ func makeDefaultConfig(id *m.Address) config.Store {
 			URL:    "icmp6:",
 			Public: true,
 		}},
-	}
+	}, nil
 }
 
 type reallyFreeGeoIPResponse struct {

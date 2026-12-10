@@ -1,6 +1,8 @@
 package state
 
 import (
+	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -31,5 +33,23 @@ func TestTimeSequenceNext(t *testing.T) {
 	sh.out = time.Now().Add(time.Hour)
 	if d := time.Since(sh.Next()).Abs(); d > time.Second {
 		t.Fatalf("time after a time an hour ahead is %s from the clock", d)
+	}
+}
+
+// TestSigningSessionKeyError checks that the signing session of a router
+// whose key does not load, as one restored from storage can, gives the load
+// error for its key, rather than a key, so that its frames fail to verify for
+// a reason that names the router.
+func TestSigningSessionKeyError(t *testing.T) {
+	t.Parallel()
+
+	st := newTestTable(t, 10, netip.Addr{})
+	s := addHeld(t, st, testIP(1), time.Time{})
+	key, err := s.Signing().RemoteKey()
+	if err == nil || key != nil {
+		t.Fatal("router without a key gave a key")
+	}
+	if !strings.Contains(err.Error(), testIP(1).String()) {
+		t.Fatalf("error %q does not name the router", err)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"crypto/ed25519"
 	"net/netip"
 	"testing"
+
+	"github.com/mycoria/crop"
 )
 
 // FuzzParseFrame feeds ParseFrame the bytes that a link reads from a peer.
@@ -15,8 +17,11 @@ func FuzzParseFrame(f *testing.F) {
 	b := NewFrameBuilder()
 	src := netip.MustParseAddr("fd00::1")
 	dst := netip.MustParseAddr("fd00::2")
-	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
-	pubKey, _ := key.Public().(ed25519.PublicKey)
+	key, err := crop.MakeEd25519KeyPair(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), nil)
+	if err != nil {
+		f.Fatal(err)
+	}
+	pubKey := key.ToPublic()
 	sealer := newKnownSession(f, "LiteV1", src, dst)
 	opener := newKnownSession(f, "LiteV1", dst, src)
 	for _, msgType := range []MessageType{RouterPing, NetworkTraffic} {
