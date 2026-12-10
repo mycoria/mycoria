@@ -67,10 +67,10 @@ type Router struct { //nolint:maligned
 
 	// Suite selects the default suite: the one whose key exchange the router
 	// offers to set up encryption with other routers, except with routers
-	// whose identity is of "ClassicV1", or unknown, which may run a release
-	// that knows no other suite and get ClassicV1. It is "SolidV1" if not set; "LiteV1" suits
-	// light devices, and "ClassicV1" networks whose routers have not all
-	// updated yet. Routers accept every suite, whichever they selected.
+	// whose identity is of "ClassicV1", or unknown, which get ClassicV1. It is
+	// "SolidV1" if not set; "LiteV1" suits light devices, and "ClassicV1" is
+	// the classic suite, which is not post-quantum. Routers accept every
+	// suite, whichever they selected.
 	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
 
 	// NetworkSize is how many routers the router keeps state of, in memory

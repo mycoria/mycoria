@@ -20,8 +20,7 @@ var testData = []byte("The quick brown fox jumps over the lazy dog. ")
 
 // TestPeeringInit checks that two routers peer, and that the link encryption
 // they set up works both ways. Both have Ed25519 identities, of the legacy
-// suite, so the client offers that suite rather than the one it selected:
-// either may run a release from before suites.
+// suite, so the client offers that suite rather than the one it selected.
 func TestPeeringInit(t *testing.T) {
 	t.Parallel()
 

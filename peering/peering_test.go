@@ -813,9 +813,8 @@ func TestSetupDropsCompletedKeyExchange(t *testing.T) {
 }
 
 // TestServerDropsFailedKeyExchange checks that a server whose key exchange
-// fails after it stored its keys, as the legacy exchange does when the client
-// offers a low-order X25519 point, drops them when the handshake fails, so
-// that they do not stay in the router's session.
+// fails, as it does when the client offers a low-order X25519 point, keeps no
+// keys of it in the router's session once the handshake failed.
 func TestServerDropsFailedKeyExchange(t *testing.T) {
 	t.Parallel()
 
@@ -839,14 +838,14 @@ func TestServerDropsFailedKeyExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// B signs a response that offers the legacy key exchange with an all-zero
-	// key, a low-order point, whose ECDH fails.
+	// B signs a response that offers LegacySuite's X25519 key exchange with an
+	// all-zero key, a low-order point, whose ECDH fails.
 	r := new(peeringResponse)
 	err = cbor.Unmarshal(response.MessageData(), r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.KeyExchange, r.KeyExchangeType = make([]byte, 32), "ECDH-X25519/BLAKE3"
+	r.KeyExchange, r.KeyExchangeType = make([]byte, 32), m.LegacySuite
 	msg, err := cbor.Marshal(r)
 	if err != nil {
 		t.Fatal(err)

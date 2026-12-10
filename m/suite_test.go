@@ -53,8 +53,8 @@ func TestSuites(t *testing.T) {
 }
 
 // TestOfferSuite checks that a router offers the legacy suite to a peer whose
-// identity is of that suite, or unknown, which may run a release that knows no
-// other, and the selected suite to every other peer.
+// identity is of that suite, or unknown, and the selected suite to every other
+// peer.
 func TestOfferSuite(t *testing.T) {
 	t.Parallel()
 
@@ -76,5 +76,32 @@ func TestOfferSuite(t *testing.T) {
 				t.Fatalf("OfferSuite(%q, LiteV1) = %q, want %q", tt.identity, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestSuitesAllowed checks that crop allows the algorithms of every suite that
+// routers support, which crop's default allow list does only for its
+// post-quantum suites, so that routers can also use LegacySuite.
+func TestSuitesAllowed(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range SuiteNames() {
+		suite, _ := GetSuite(name)
+		_, err := crop.NewKeyExchange(suite.KeyExchangeType())
+		if err != nil {
+			t.Errorf("%s: key exchange: %v", name, err)
+		}
+		_, err = crop.NewKeyMaker(suite.KeyMakerType(), crop.NewSecret(64))
+		if err != nil {
+			t.Errorf("%s: key maker: %v", name, err)
+		}
+		_, err = crop.NewKeyPair(suite.KeyPairType())
+		if err != nil {
+			t.Errorf("%s: key pair: %v", name, err)
+		}
+		_, err = crop.NewChallenge(suite.ChallengeType(), "test", "a", "b")
+		if err != nil {
+			t.Errorf("%s: challenge: %v", name, err)
+		}
 	}
 }

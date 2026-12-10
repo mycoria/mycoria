@@ -16,7 +16,8 @@ import (
 var testFrameAD = []byte("test frame header")
 
 // newLegacySessionPair returns a client and a server session that completed a
-// key exchange of the legacy suite, whose sessions roll their keys over.
+// key exchange of m.LegacySuite. The sessions of every suite roll their keys
+// over alike.
 func newLegacySessionPair(t *testing.T) (client, server *EncryptionSession) {
 	t.Helper()
 
@@ -179,9 +180,9 @@ func TestRolloverBothDirections(t *testing.T) {
 }
 
 // TestRolloverKeyDerivation pins the derivation of the next key of a key
-// period, from a fixed key, as routers from before suites derive it: BLAKE3's
-// key derivation of the key under "mycoria key exch - key rollover ". A change
-// would break the encryption with them after 2³² frames.
+// period, from a fixed key: BLAKE3's key derivation of the key under "mycoria
+// key exch - key rollover ". A change would break the encryption between
+// releases after 2³² frames.
 func TestRolloverKeyDerivation(t *testing.T) {
 	t.Parallel()
 

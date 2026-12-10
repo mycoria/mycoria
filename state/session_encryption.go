@@ -3,8 +3,6 @@ package state
 import (
 	"bytes"
 	"crypto/cipher"
-	"crypto/ecdh"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -20,35 +18,14 @@ import (
 )
 
 const (
-	// legacyKXType is the key exchange type of m.LegacySuite, under which
-	// routers from before suites know it: X25519, with the session keys
-	// derived by BLAKE3. Routers send every other suite's name as its key
-	// exchange type.
-	legacyKXType = "ECDH-X25519/BLAKE3"
-
 	rolloverLowerBound = 0x0000_00FF // 255
 	rolloverUpperBound = 0xFFFF_FF00 // 255 below max
 )
 
-// kxTypeOf returns the key exchange type that routers send each other for a
-// suite.
-func kxTypeOf(suite string) string {
-	if suite == m.LegacySuite {
-		return legacyKXType
-	}
-	return suite
-}
-
 // suiteOfKXType returns the name of the suite of a key exchange type, or an
-// error if routers do not support it. It accepts only the type that kxTypeOf
-// returns, so that a suite has one key exchange type.
+// error if routers do not support it. Routers send each other a suite's name
+// as its key exchange type.
 func suiteOfKXType(kxType string) (string, error) {
-	switch kxType {
-	case legacyKXType:
-		return m.LegacySuite, nil
-	case m.LegacySuite:
-		return "", fmt.Errorf("kx type %q not supported, %s is %q", kxType, m.LegacySuite, legacyKXType)
-	}
 	if _, ok := m.GetSuite(kxType); !ok {
 		return "", fmt.Errorf("kx type %q not supported", kxType)
 	}
@@ -60,15 +37,12 @@ type EncryptionSession struct {
 	lock sync.Mutex
 
 	// Key exchange and keys.
-	suite           string           // Suite whose key exchange set up the session.
-	kxSuite         string           // Suite of the key exchange that a client started.
-	kxClientPrivate *ecdh.PrivateKey // Legacy key exchange of a client, until the server replies.
-	kx              crop.KeyExchange // Key exchange of a client, until the server replies.
-	kxRouterPrivate *ecdh.PrivateKey // Completed legacy key exchange.
-	kxRemotePublic  *ecdh.PublicKey  // Completed legacy key exchange.
-	kxKeyMaker      crop.KeyMaker    // Completed key exchange of a suite other than the legacy one.
-	inKey           []byte
-	outKey          []byte
+	suite      string           // Suite whose key exchange set up the session.
+	kxSuite    string           // Suite of the key exchange that a client started.
+	kx         crop.KeyExchange // Key exchange of a client, until the server replies.
+	kxKeyMaker crop.KeyMaker    // Completed key exchange, until InitCleanup.
+	inKey      []byte
+	outKey     []byte
 
 	// Active ciphers.
 	inCipher  cipher.AEAD
@@ -107,18 +81,6 @@ func (s *EncryptionSession) InitKeyClientStart(suite string) (kxKey []byte, kxTy
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if suite == m.LegacySuite {
-		// Generate new private key.
-		private, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, "", fmt.Errorf("generate key: %w", err)
-		}
-		s.dropClientKeyExchange()
-		s.kxClientPrivate = private
-		s.kxSuite = suite
-		return private.PublicKey().Bytes(), kxTypeOf(suite), nil
-	}
-
 	cropSuite, ok := m.GetSuite(suite)
 	if !ok {
 		return nil, "", fmt.Errorf("suite %q not supported", suite)
@@ -135,14 +97,12 @@ func (s *EncryptionSession) InitKeyClientStart(suite string) (kxKey []byte, kxTy
 	s.dropClientKeyExchange()
 	s.kx = kx
 	s.kxSuite = suite
-	return kxKey, kxTypeOf(suite), nil
+	return kxKey, suite, nil
 }
 
 // InitKeyClientCancel drops a key exchange that the client started and did
 // not complete, so that a hello that failed or got no reply does not keep its
-// key. It burns the key exchange of a crop suite; the X25519 key of the legacy
-// suite it only drops, as Go cannot wipe it. A later reply then fails to
-// complete.
+// key. It burns the key exchange, so that a later reply fails to complete.
 func (s *EncryptionSession) InitKeyClientCancel() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -156,7 +116,6 @@ func (s *EncryptionSession) dropClientKeyExchange() {
 		s.kx.Burn()
 		s.kx = nil
 	}
-	s.kxClientPrivate = nil
 	s.kxSuite = ""
 }
 
@@ -175,67 +134,32 @@ func (s *EncryptionSession) InitKeyServer(kxKey []byte, kxType string) (returnKx
 	if err != nil {
 		return nil, "", err
 	}
-	if suite == m.LegacySuite {
-		returnKxKey, err = s.initLegacyKeyServer(kxKey)
-	} else {
-		returnKxKey, err = s.initCropKeyServer(kxKey, suite)
-	}
-	if err != nil {
-		return nil, "", err
-	}
-	s.suite = suite
-	return returnKxKey, kxType, nil
-}
-
-func (s *EncryptionSession) initLegacyKeyServer(kxKey []byte) (returnKxKey []byte, err error) {
-	// Parse given public key.
-	public, err := ecdh.X25519().NewPublicKey(kxKey)
-	if err != nil {
-		return nil, fmt.Errorf("parse remote public key: %w", err)
-	}
-
-	// Generate new private key.
-	private, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("generate key: %w", err)
-	}
-	s.setLegacyKeys(private, public)
-
-	// Make keys and ciphers from new shared secret.
-	if err := s.initFinalize(false, kxSetupContext); err != nil {
-		return nil, fmt.Errorf("finalize keys: %w", err)
-	}
-
-	return s.kxRouterPrivate.PublicKey().Bytes(), nil
-}
-
-func (s *EncryptionSession) initCropKeyServer(kxKey []byte, suite string) (returnKxKey []byte, err error) {
 	cropSuite, _ := m.GetSuite(suite) // Checked by suiteOfKXType.
 
 	// Respond to the client's key exchange.
 	kx, err := crop.NewKeyExchangeResponder(cropSuite.KeyExchangeType())
 	if err != nil {
-		return nil, fmt.Errorf("start key exchange: %w", err)
+		return nil, "", fmt.Errorf("start key exchange: %w", err)
 	}
 	defer kx.Burn()
 	keyMaker, err := kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
 	if err != nil {
-		return nil, fmt.Errorf("complete key exchange: %w", err)
+		return nil, "", fmt.Errorf("complete key exchange: %w", err)
 	}
 	reply, err := kx.ExchangeMsg()
 	if err != nil {
 		keyMaker.Burn()
-		return nil, fmt.Errorf("get exchange message: %w", err)
+		return nil, "", fmt.Errorf("get exchange message: %w", err)
 	}
 	s.setKeyMaker(keyMaker)
 
 	// Make keys and ciphers from the key maker.
 	err = s.initFinalize(false, kxSetupContext)
 	if err != nil {
-		return nil, fmt.Errorf("finalize keys: %w", err)
+		return nil, "", fmt.Errorf("finalize keys: %w", err)
 	}
-
-	return reply, nil
+	s.suite = suite
+	return reply, kxType, nil
 }
 
 // InitKeyClientComplete takes the exchange key of the server to finalize the
@@ -246,51 +170,17 @@ func (s *EncryptionSession) InitKeyClientComplete(kxKey []byte, kxType string) e
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	switch {
-	case s.kxSuite == m.LegacySuite && s.kxClientPrivate != nil:
-	case s.kxSuite != "" && s.kx != nil:
-	default:
+	if s.kxSuite == "" || s.kx == nil {
 		return errors.New("key exchange not started")
 	}
 	suite, err := suiteOfKXType(kxType)
 	if err != nil || suite != s.kxSuite {
 		return fmt.Errorf("server replied with kx type %q to an offer of suite %s", kxType, s.kxSuite)
 	}
-
-	if s.kxSuite == m.LegacySuite {
-		err = s.completeLegacyKeyClient(kxKey)
-	} else {
-		err = s.completeCropKeyClient(kxKey)
-	}
-	if err != nil {
-		return err
-	}
-	// Complete a key exchange once, so that a later reply cannot change the
-	// keys.
-	s.suite, s.kxSuite = s.kxSuite, ""
-	s.kxClientPrivate = nil
-	return nil
-}
-
-func (s *EncryptionSession) completeLegacyKeyClient(kxKey []byte) error {
-	// Parse given public key.
-	public, err := ecdh.X25519().NewPublicKey(kxKey)
-	if err != nil {
-		return fmt.Errorf("parse remote public key: %w", err)
-	}
-	s.setLegacyKeys(s.kxClientPrivate, public)
-
-	// Make keys and ciphers from new shared secret.
-	if err := s.initFinalize(true, kxSetupContext); err != nil {
-		return fmt.Errorf("finalize keys: %w", err)
-	}
-	return nil
-}
-
-func (s *EncryptionSession) completeCropKeyClient(kxKey []byte) error {
 	cropSuite, _ := m.GetSuite(s.kxSuite) // Checked by InitKeyClientStart.
 
-	// Complete the key exchange. It is single-use: burn it either way.
+	// Complete the key exchange. It is single-use: burn it either way, so
+	// that a later reply cannot change the keys.
 	keyMaker, err := s.kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
 	s.kx.Burn()
 	s.kx = nil
@@ -304,28 +194,17 @@ func (s *EncryptionSession) completeCropKeyClient(kxKey []byte) error {
 	if err != nil {
 		return fmt.Errorf("finalize keys: %w", err)
 	}
+	s.suite, s.kxSuite = s.kxSuite, ""
 	return nil
 }
 
-// setLegacyKeys sets the keys of a legacy key exchange, and drops any other.
-func (s *EncryptionSession) setLegacyKeys(private *ecdh.PrivateKey, public *ecdh.PublicKey) {
-	if s.kxKeyMaker != nil {
-		s.kxKeyMaker.Burn()
-		s.kxKeyMaker = nil
-	}
-	s.kxRouterPrivate = private
-	s.kxRemotePublic = public
-}
-
-// setKeyMaker sets the key maker of a completed key exchange of a suite other
-// than the legacy one, and drops any other.
+// setKeyMaker sets the key maker of a completed key exchange, and burns the
+// one before.
 func (s *EncryptionSession) setKeyMaker(keyMaker crop.KeyMaker) {
 	if s.kxKeyMaker != nil {
 		s.kxKeyMaker.Burn()
 	}
 	s.kxKeyMaker = keyMaker
-	s.kxRouterPrivate = nil
-	s.kxRemotePublic = nil
 }
 
 const (
@@ -351,33 +230,16 @@ func (s *EncryptionSession) initFinalize(reverse bool, keyContext string) error 
 
 	// Derive keys: key1 for the frames of the server, key2 for the ones of
 	// the client.
-	var key1, key2 []byte
-	switch {
-	case s.kxKeyMaker != nil:
-		var err error
-		key1, err = s.kxKeyMaker.DeriveKey(sessionKeyContext+keyContext, serverParty, chacha20poly1305.KeySize)
-		if err != nil {
-			return fmt.Errorf("derive server key: %w", err)
-		}
-		key2, err = s.kxKeyMaker.DeriveKey(sessionKeyContext+keyContext, clientParty, chacha20poly1305.KeySize)
-		if err != nil {
-			return fmt.Errorf("derive client key: %w", err)
-		}
-
-	case s.kxRouterPrivate != nil && s.kxRemotePublic != nil:
-		// Compute shared key.
-		sharedKey, err := s.kxRouterPrivate.ECDH(s.kxRemotePublic)
-		if err != nil {
-			return fmt.Errorf("compute shared key: %w", err)
-		}
-
-		keys := make([]byte, chacha20poly1305.KeySize*2)
-		blake3.DeriveKey(kxBaseContext+keyContext, sharedKey, keys)
-		key1 = keys[:chacha20poly1305.KeySize]
-		key2 = keys[chacha20poly1305.KeySize:]
-
-	default:
+	if s.kxKeyMaker == nil {
 		return errors.New("no key exchange keys")
+	}
+	key1, err := s.kxKeyMaker.DeriveKey(sessionKeyContext+keyContext, serverParty, chacha20poly1305.KeySize)
+	if err != nil {
+		return fmt.Errorf("derive server key: %w", err)
+	}
+	key2, err := s.kxKeyMaker.DeriveKey(sessionKeyContext+keyContext, clientParty, chacha20poly1305.KeySize)
+	if err != nil {
+		return fmt.Errorf("derive client key: %w", err)
 	}
 	if len(key1) != chacha20poly1305.KeySize ||
 		len(key2) != chacha20poly1305.KeySize ||
@@ -428,8 +290,6 @@ func (s *EncryptionSession) InitCleanup() {
 		s.kxKeyMaker.Burn()
 		s.kxKeyMaker = nil
 	}
-	s.kxRouterPrivate = nil
-	s.kxRemotePublic = nil
 }
 
 // Suite returns the name of the suite whose key exchange set up the session,
@@ -448,7 +308,7 @@ func (s *EncryptionSession) DeriveSessionFromKX(reverse bool, purpose string) (*
 	defer s.lock.Unlock()
 
 	// Check if we have the keys.
-	if s.suite == "" || (s.kxKeyMaker == nil && (s.kxRemotePublic == nil || s.kxRouterPrivate == nil)) {
+	if s.suite == "" || s.kxKeyMaker == nil {
 		return nil, errors.New("can only derive session if kx keys are present")
 	}
 	// Check if a purpose is given.
@@ -459,17 +319,13 @@ func (s *EncryptionSession) DeriveSessionFromKX(reverse bool, purpose string) (*
 	// Create new session, but share the keys.
 	newS := NewEncryptionSession()
 	newS.suite = s.suite
-	newS.kxRemotePublic = s.kxRemotePublic
-	newS.kxRouterPrivate = s.kxRouterPrivate
 	newS.kxKeyMaker = s.kxKeyMaker
 	// Finalize with different context.
 	if err := newS.initFinalize(reverse, kxExtraContext+purpose); err != nil {
 		return nil, fmt.Errorf("finalize keys: %w", err)
 	}
-	// Drop the shared keys without burning them: they are still this
+	// Drop the shared key maker without burning it: it is still this
 	// session's until its InitCleanup.
-	newS.kxRemotePublic = nil
-	newS.kxRouterPrivate = nil
 	newS.kxKeyMaker = nil
 
 	return newS, nil
@@ -768,7 +624,7 @@ func (h *EncryptionSessionTestHelper) ClientKeyExchangePending() bool {
 	h.lock.Lock()
 	defer h.lock.Unlock()
 
-	return h.kx != nil || h.kxClientPrivate != nil
+	return h.kx != nil
 }
 
 // CompletedKeyExchangeKept returns whether the session keeps the keys of a
@@ -777,5 +633,5 @@ func (h *EncryptionSessionTestHelper) CompletedKeyExchangeKept() bool {
 	h.lock.Lock()
 	defer h.lock.Unlock()
 
-	return h.kxKeyMaker != nil || h.kxRouterPrivate != nil
+	return h.kxKeyMaker != nil
 }

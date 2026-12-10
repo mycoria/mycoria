@@ -3,7 +3,6 @@ package state
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
 	"encoding/hex"
 	"net/netip"
 	"testing"
@@ -58,10 +57,9 @@ func checkSessionKeys(t *testing.T, client, server *EncryptionSession) {
 
 // TestKeyExchangeSuites checks that a client and a server set up encryption
 // with every suite that routers support, with matching keys per direction;
-// that the legacy suite goes by the key exchange type that routers from before
-// suites send and accept, so that they still connect, and every other suite by
-// its name; and that a client completes a key exchange once, so that a later
-// reply cannot change its keys.
+// that every suite goes by its name as its key exchange type; and that a
+// client completes a key exchange once, so that a later reply cannot change
+// its keys.
 func TestKeyExchangeSuites(t *testing.T) {
 	t.Parallel()
 
@@ -74,12 +72,8 @@ func TestKeyExchangeSuites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantType := suite
-			if suite == m.LegacySuite {
-				wantType = "ECDH-X25519/BLAKE3"
-			}
-			if kxType != wantType {
-				t.Fatalf("suite %s has key exchange type %q, want %q", suite, kxType, wantType)
+			if kxType != suite {
+				t.Fatalf("suite %s has key exchange type %q, want its name", suite, kxType)
 			}
 			reply, replyType, err := server.InitKeyServer(kxKey, kxType)
 			if err != nil {
@@ -109,9 +103,9 @@ func TestKeyExchangeSuites(t *testing.T) {
 }
 
 // TestKeyExchangeRefused checks that a server refuses a key exchange of a type
-// that routers do not support, the legacy suite under its name rather than its
-// key exchange type, which would give it two, and an invalid or mismatched
-// exchange key, and that it then sets up no encryption.
+// that routers do not support, such as the type of routers from before suites,
+// and an invalid or mismatched exchange key, and that it then sets up no
+// encryption.
 func TestKeyExchangeRefused(t *testing.T) {
 	t.Parallel()
 
@@ -125,8 +119,8 @@ func TestKeyExchangeRefused(t *testing.T) {
 		{name: "no type", change: func(_ string, kxKey []byte, _ string) ([]byte, string) {
 			return kxKey, ""
 		}},
-		{name: "legacy suite by name", change: func(_ string, kxKey []byte, _ string) ([]byte, string) {
-			return kxKey, m.LegacySuite
+		{name: "type from before suites", change: func(_ string, kxKey []byte, _ string) ([]byte, string) {
+			return kxKey, "ECDH-X25519/BLAKE3"
 		}},
 		{name: "truncated key", change: func(_ string, kxKey []byte, kxType string) ([]byte, string) {
 			return kxKey[:len(kxKey)-1], kxType
@@ -139,7 +133,7 @@ func TestKeyExchangeRefused(t *testing.T) {
 			if suite == other {
 				other = liteV1
 			}
-			return kxKey, kxTypeOf(other)
+			return kxKey, other
 		}},
 	}
 	for _, suite := range m.SuiteNames() {
@@ -174,7 +168,7 @@ func TestKeyExchangeReply(t *testing.T) {
 
 		client := NewEncryptionSession()
 		for _, suite := range m.SuiteNames() {
-			err := client.InitKeyClientComplete(make([]byte, 32), kxTypeOf(suite))
+			err := client.InitKeyClientComplete(make([]byte, 32), suite)
 			if err == nil {
 				t.Fatalf("client completed a key exchange of %s it did not start", suite)
 			}
@@ -197,7 +191,7 @@ func TestKeyExchangeReply(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, other := range []string{"ECDH-X448/BLAKE3", m.LegacySuite, legacyKXType, liteV1, solidV1} {
+			for _, other := range []string{"ECDH-X448/BLAKE3", m.LegacySuite, liteV1, solidV1} {
 				if other == replyType {
 					continue
 				}
@@ -223,7 +217,7 @@ func TestKeyExchangeReply(t *testing.T) {
 func TestInitKeyClientStartUnknownSuite(t *testing.T) {
 	t.Parallel()
 
-	for _, suite := range []string{"", "solidv1", legacyKXType} {
+	for _, suite := range []string{"", "solidv1", "ECDH-X25519/BLAKE3"} {
 		_, _, err := NewEncryptionSession().InitKeyClientStart(suite)
 		if err == nil {
 			t.Fatalf("client started a key exchange of suite %q", suite)
@@ -283,68 +277,37 @@ func TestDeriveSessionFromKX(t *testing.T) {
 }
 
 // TestSessionKeyDerivation pins the session keys derived from the key maker of
-// a key exchange of LiteV1 or SolidV1, from a fixed key maker, so that a
-// change of the key contexts or parties, which would break the encryption
-// between releases, fails.
+// a key exchange, from a fixed key maker of each type that the suites use:
+// BLAKE3 (ClassicV1) and HKDF-SHA512 (LiteV1 and SolidV1), so that a change of
+// the key contexts or parties, which would break the encryption between
+// releases, fails.
 func TestSessionKeyDerivation(t *testing.T) {
 	t.Parallel()
 
-	suite, _ := m.GetSuite(solidV1)
-	keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := NewEncryptionSession()
-	s.kxKeyMaker = keyMaker
-	err = s.initFinalize(false, kxSetupContext)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const (
-		wantServer = "c4aac83f23bd2aaae67bb522e16617ee95d5abaae1fa1f9fcf2d88317e3ab951"
-		wantClient = "54d765a1bfe23ed0406641183407ee06bf9de56f4f4f2cd59162654ebc82525b"
-	)
-	if got := hex.EncodeToString(s.outKey); got != wantServer {
-		t.Errorf("server key %s, want %s", got, wantServer)
-	}
-	if got := hex.EncodeToString(s.inKey); got != wantClient {
-		t.Errorf("client key %s, want %s", got, wantClient)
-	}
-}
-
-// TestLegacyKeyDerivation pins the session keys of the legacy suite's key
-// exchange, from fixed X25519 keys, as routers from before suites derive them:
-// BLAKE3's key derivation of the shared secret under "mycoria key exch -
-// initial setup", whose first 32 bytes encrypt the server's frames and the
-// last 32 the client's. A change would break the encryption with them.
-func TestLegacyKeyDerivation(t *testing.T) {
-	t.Parallel()
-
-	clientKey, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x11}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverKey, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x22}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := NewEncryptionSession()
-	s.setLegacyKeys(clientKey, serverKey.PublicKey())
-	err = s.initFinalize(true, kxSetupContext)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const (
-		wantServer = "b1204a4aabfd796d7f460a043c8222a1d6263952e3c3e1f50babb3e24aa7ccf2"
-		wantClient = "09e309617d86e616af59e1f5d323933c4bcd482cde1595d6c9ec394b115e6400"
-	)
-	if got := hex.EncodeToString(s.inKey); got != wantServer {
-		t.Errorf("server key %s, want %s", got, wantServer)
-	}
-	if got := hex.EncodeToString(s.outKey); got != wantClient {
-		t.Errorf("client key %s, want %s", got, wantClient)
+	for _, tc := range []struct {
+		suite                  string
+		wantServer, wantClient string
+	}{
+		{m.LegacySuite, "a84310a340c3c30c74129c1fe227256d84a755a4a0015a30afa322f831d0c288", "274916e234721d17866c0e2b3ed4543fadcade28455d269b21763d6cdc4bb602"},
+		{solidV1, "c4aac83f23bd2aaae67bb522e16617ee95d5abaae1fa1f9fcf2d88317e3ab951", "54d765a1bfe23ed0406641183407ee06bf9de56f4f4f2cd59162654ebc82525b"},
+	} {
+		suite, _ := m.GetSuite(tc.suite)
+		keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := NewEncryptionSession()
+		s.kxKeyMaker = keyMaker
+		err = s.initFinalize(false, kxSetupContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hex.EncodeToString(s.outKey); got != tc.wantServer {
+			t.Errorf("%s: server key %s, want %s", tc.suite, got, tc.wantServer)
+		}
+		if got := hex.EncodeToString(s.inKey); got != tc.wantClient {
+			t.Errorf("%s: client key %s, want %s", tc.suite, got, tc.wantClient)
+		}
 	}
 }
 
@@ -395,9 +358,8 @@ func TestKeyExchangeSwitchSuites(t *testing.T) {
 
 // TestStateOfferSuite checks that a router offers a stored router the suite
 // that its identity calls for: the legacy suite to one with an Ed25519
-// identity, which may run a release from before suites, and the selected suite
-// to one with an identity of another suite; and that it offers the legacy
-// suite to a router it has not stored, as that may run such a release too.
+// identity, and the selected suite to one with an identity of another suite;
+// and that it offers the legacy suite to a router it has not stored.
 func TestStateOfferSuite(t *testing.T) {
 	t.Parallel()
 
@@ -493,7 +455,7 @@ func TestInitCleanupServer(t *testing.T) {
 			}
 			server.InitCleanup()
 			switch {
-			case server.kxKeyMaker != nil || server.kxRouterPrivate != nil || server.kxRemotePublic != nil:
+			case server.kxKeyMaker != nil:
 				t.Fatal("InitCleanup left key exchange material")
 			case !server.IsSetUp():
 				t.Fatal("InitCleanup removed the session keys")
@@ -527,7 +489,7 @@ func TestInitKeyClientCancel(t *testing.T) {
 				t.Fatal(err)
 			}
 			client.InitKeyClientCancel()
-			if client.kx != nil || client.kxClientPrivate != nil {
+			if client.kx != nil {
 				t.Fatal("canceled key exchange kept its key")
 			}
 			err = client.InitKeyClientComplete(reply, replyType)
@@ -561,7 +523,7 @@ func TestInitKeyClientCompleteDropsClientKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if client.kx != nil || client.kxClientPrivate != nil || client.kxSuite != "" {
+			if client.kx != nil || client.kxSuite != "" {
 				t.Fatal("completed key exchange kept the started one")
 			}
 		})
