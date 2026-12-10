@@ -119,8 +119,9 @@ func TestVerifySigRejectsKeys(t *testing.T) {
 	}
 }
 
-// TestAddressKeyTypes checks that an address of each suite's identity key pair
-// type is generated, verifies, signs with a context, and survives storage,
+// TestAddressKeyTypes checks that a privacy and a routable address of each
+// suite's identity key pair type are generated in their prefixes and verify,
+// and that the privacy address signs with a context and survives storage,
 // so that routers can have post-quantum identities; and that a signature does
 // not verify for another context, nor with another address's key.
 func TestAddressKeyTypes(t *testing.T) {
@@ -138,12 +139,17 @@ func TestAddressKeyTypes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			other, _, err := GeneratePrivacyAddressOfType(t.Context(), suite.KeyPairType())
+			other, _, err := GenerateRoutableAddressOfType(t.Context(), suite.KeyPairType(), []netip.Prefix{BaseNetPrefix}, nil, 0xFFFF)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if addr.Type != suite.KeyPairType() || addr.VerifyAddress() != nil || addr.verifyPrivateKey() != nil {
-				t.Fatal("generated address does not verify")
+			for _, a := range []*Address{addr, other} {
+				if a.Type != suite.KeyPairType() || a.VerifyAddress() != nil || a.verifyPrivateKey() != nil {
+					t.Fatal("generated address does not verify")
+				}
+			}
+			if !PrivacyAddressPrefix.Contains(addr.IP) || !BaseNetPrefix.Contains(other.IP) {
+				t.Fatal("generated address outside its prefix")
 			}
 
 			stored, err := addr.Store()
@@ -189,7 +195,11 @@ func TestAddressKeyTypes(t *testing.T) {
 
 	_, _, err := GeneratePrivacyAddressOfType(t.Context(), "X25519")
 	if err == nil {
-		t.Fatal("generated an address of an unsupported key type")
+		t.Fatal("generated a privacy address of an unsupported key type")
+	}
+	_, _, err = GenerateRoutableAddressOfType(t.Context(), "X25519", []netip.Prefix{ExperimentsPrefix}, nil, 0)
+	if err == nil {
+		t.Fatal("generated a routable address of an unsupported key type")
 	}
 }
 

@@ -150,8 +150,24 @@ func GeneratePrivacyAddressOfType(ctx context.Context, t crop.KeyPairType) (*Add
 	return addr, n, nil
 }
 
-// GenerateRoutableAddress generates a new routable address within the given acceptable prefixes.
+// GenerateRoutableAddress generates a new routable address within the given
+// acceptable prefixes, with a key of the key pair type AddressKeyToolID; see
+// GenerateRoutableAddressOfType.
 func GenerateRoutableAddress(ctx context.Context, acceptablePrefixes, ignorePrefixes []netip.Prefix, maxEasing uint64) (*Address, int, error) {
+	return GenerateRoutableAddressOfType(ctx, AddressKeyToolID, acceptablePrefixes, ignorePrefixes, maxEasing)
+}
+
+// GenerateRoutableAddressOfType generates a new routable address within the
+// given acceptable prefixes, outside the ignored ones, with a key of the key
+// pair type t, which must be the identity key pair type of a suite. It tries
+// up to maxEasing easing values per key before it makes a new key, which
+// makes generation faster, most of all for post-quantum key pair types,
+// whose keys take long to make.
+func GenerateRoutableAddressOfType(ctx context.Context, t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, maxEasing uint64) (*Address, int, error) {
+	if _, ok := SuiteOfKeyPairType(t); !ok {
+		return nil, 0, errUnsupportedKeyType
+	}
+
 	var highestBits int
 	for _, prefix := range acceptablePrefixes {
 		prefixBits := prefix.Bits()
@@ -164,7 +180,7 @@ func GenerateRoutableAddress(ctx context.Context, acceptablePrefixes, ignorePref
 	maxTries := int(math.Pow(2, float64(highestBits))) / 2 * 100
 
 	// Generate in the most adequate way.
-	return generateAddressWithTries(ctx, AddressKeyToolID, acceptablePrefixes, ignorePrefixes, maxTries, maxEasing)
+	return generateAddressWithTries(ctx, t, acceptablePrefixes, ignorePrefixes, maxTries, maxEasing)
 }
 
 func generateAddressWithTries(ctx context.Context, t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, tries int, maxEasing uint64) (*Address, int, error) {
