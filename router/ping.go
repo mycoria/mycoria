@@ -305,7 +305,10 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 	if err := addr.VerifyAddress(); err != nil {
 		return nil, fmt.Errorf("ping header address data invalid: %w", err)
 	}
-	if err := r.instance.State().AddRouter(addr); err != nil {
+	// Admit a router that answers a hello of this router also to a full
+	// router table, so that the local user can reach new routers.
+	err = r.instance.State().AddRouter(addr, r.HelloPing.pending(f.SrcIP()))
+	if err != nil {
 		return nil, fmt.Errorf("add router to state: %w", err)
 	}
 

@@ -72,6 +72,13 @@ type Router struct { //nolint:maligned
 	// light devices, and "ClassicV1" networks whose routers have not all
 	// updated yet. Routers accept every suite, whichever they selected.
 	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
+
+	// NetworkSize is how many routers the router keeps state of, in memory
+	// and in the state file: set it to at least the number of routers in the
+	// network. When it is reached, the router forgets the routers that matter
+	// least, and refuses new ones while all are recent. It is 10,000 if not
+	// set.
+	NetworkSize int `json:"networkSize,omitempty" yaml:"networkSize,omitempty"`
 }
 
 // FriendConfig is a trusted router in the network.

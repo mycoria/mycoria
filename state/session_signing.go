@@ -15,7 +15,7 @@ type SigningSession struct {
 	remotePubKey  ed25519.PublicKey
 
 	// seqHandler hands out the sequence times of the signed frames that this
-	// router sends; the replay table checks those that it receives.
+	// router sends; the replay check checks those that it receives.
 	seqHandler *TimeSequenceHandler
 }
 

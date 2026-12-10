@@ -57,7 +57,10 @@ func (r *Router) setConnState(key connStateKey, entry *connStateEntry) {
 	r.connStates[key] = entry
 }
 
-func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKey, dataLength int) (status connStatus, statusUpdate chan connStatus) {
+// checkPolicy returns the status of the connection that the packet belongs to,
+// deciding it by the policy for the first packet, a channel that reports when
+// the status changes, and whether this router opened the connection.
+func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKey, dataLength int) (status connStatus, statusUpdate chan connStatus, openedHere bool) {
 	// Check if we have seen this connection before.
 	connState, ok := r.getConnState(connKey)
 	if ok {
@@ -70,7 +73,7 @@ func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKe
 			connState.dataOut.Add(uint64(dataLength))
 		}
 		// Return status and status update channel.
-		return connStatus(connState.status.Load()), connState.notify
+		return connStatus(connState.status.Load()), connState.notify, !connState.inbound
 	}
 
 	// If not, set up state record.
@@ -142,7 +145,7 @@ func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKe
 		}
 	}
 
-	return connStatus(connState.status.Load()), connState.notify
+	return connStatus(connState.status.Load()), connState.notify, !connState.inbound
 }
 
 func (r *Router) checkSimilarOutboundStatus(w *mgr.WorkerCtx, connKey connStateKey) (status connStatus) {

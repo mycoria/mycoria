@@ -905,3 +905,62 @@ func TestCopyLinksLocksLinks(t *testing.T) {
 		}
 	}
 }
+
+// dialedLinkStub is the link of a connection that a handshake comes through,
+// before the handshake is done.
+type dialedLinkStub struct {
+	frame.LinkAccessor
+
+	outgoing bool
+}
+
+func (l dialedLinkStub) Peer() netip.Addr { return netip.Addr{} }
+func (l dialedLinkStub) Outgoing() bool   { return l.outgoing }
+
+// TestHandshakeAdmitsDialedPeerToFullTable checks that a full router table
+// admits the router of a handshake on a connection that this router opened,
+// so that a full table does not keep this router from peering, and refuses
+// the router of a connection that the other router opened.
+func TestHandshakeAdmitsDialedPeerToFullTable(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		outgoing bool
+	}{
+		{"dialed here", true},
+		{"dialed there", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			iA := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{NetworkSize: 1}}))
+			iB := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+			held := netip.MustParseAddr("fd00::1")
+			err := iA.State().AddRouter(&m.PublicAddress{IP: held}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			iA.State().GetSession(held).RecordTraffic(false)
+
+			a, _, err := New(iA, nil).createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, requestB, err := New(iB, nil).createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requestB.SetRecvLink(dialedLinkStub{outgoing: test.outgoing})
+			_, err = a.handle(requestB)
+
+			admitted := iA.State().GetSession(iB.Identity().IP) != nil
+			if admitted != test.outgoing {
+				t.Fatalf("router admitted: %v, want %v (err: %v)", admitted, test.outgoing, err)
+			}
+			if !test.outgoing && !errors.Is(err, state.ErrTableFull) {
+				t.Fatalf("got %v, want %v", err, state.ErrTableFull)
+			}
+		})
+	}
+}

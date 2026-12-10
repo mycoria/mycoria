@@ -87,7 +87,7 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		return errors.New("invalid packet: dst IP is internal range")
 	}
 	// Check policy.
-	status, _ := r.checkPolicy(w, true, connStateKey{
+	status, _, openedHere := r.checkPolicy(w, true, connStateKey{
 		localIP:    dst,
 		remoteIP:   src,
 		protocol:   protocol,
@@ -103,6 +103,8 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 
 		return nil
 	}
+
+	session.RecordTraffic(openedHere)
 
 	// Hand frame to tun device.
 	select {

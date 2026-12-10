@@ -39,7 +39,7 @@ const (
 // for a frame dated in the past. Routers can make it warn wrongly: by sending
 // signed frames with wrong times, by delaying the frames that they relay, by
 // replaying old frames of routers without an accepted frame dated within
-// maxTimeSkew (see replayTable.tooOld), or by replaying frames that routers
+// maxTimeSkew (see Session.tooOld), or by replaying frames that routers
 // signed while their clocks were ahead (while those are still dated more than
 // maxTimeSkew ahead). Routers with many identities can keep it from warning.
 // It only warns. It is safe for concurrent use.
@@ -62,7 +62,7 @@ func newClockSkew() *clockSkew {
 }
 
 // observe records the offset of an authenticated signed frame of router,
-// which the replay table accepted, or refused for its time if refused is
+// which the replay check accepted, or refused for its time if refused is
 // set.
 //
 // It returns whether to warn about the router: if its frame was refused, it
@@ -158,12 +158,12 @@ func (c *clockSkew) makeRoom(now time.Time) {
 }
 
 // observeClock records the offset of an authenticated signed frame of
-// router, which the replay table checked with the result err, and warns
+// router, which the replay check checked with the result err, and warns
 // about a router whose frame it refused for its time, and about this
 // router's clock if most routers disagree with it; see clockSkew.observe.
-// Frames that the table refused for other reasons, such as replays, are
+// Frames that the check refused for other reasons, such as replays, are
 // left out, as are old frames that it takes for replays; see
-// replayTable.tooOld.
+// Session.tooOld.
 func (state *State) observeClock(router netip.Addr, seqTime, now time.Time, err error) {
 	refused := errors.Is(err, ErrTooOldFrame) || errors.Is(err, ErrTooNewFrame)
 	if err != nil && !refused {

@@ -18,9 +18,12 @@ type StoredRouter struct {
 	// Offline signifies that the router has announced it is going offline.
 	Offline bool `json:"offline,omitempty" yaml:"offline,omitempty"`
 
-	CreatedAt time.Time  `json:"createdAt,omitempty" yaml:"createdAt,omitempty"`
-	UpdatedAt time.Time  `json:"updatedAt,omitempty" yaml:"updatedAt,omitempty"`
-	UsedAt    *time.Time `json:"usedAt,omitempty"    yaml:"usedAt,omitempty"`
+	CreatedAt time.Time `json:"createdAt,omitzero" yaml:"createdAt,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt,omitzero" yaml:"updatedAt,omitempty"`
+
+	// KeepUntil is until when the state keeps the router at least, also when
+	// it is full; see state.State.
+	KeepUntil time.Time `json:"keepUntil,omitzero" yaml:"keepUntil,omitempty"`
 }
 
 // RouterQuery is a query on the storage.

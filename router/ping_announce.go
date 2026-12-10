@@ -388,7 +388,8 @@ func (h *AnnouncePingHandler) sessionFromAnnouncePingAttachment(a *AnnouncePingA
 	if err := a.Router.VerifyAddress(); err != nil {
 		return nil, fmt.Errorf("announce ping attachment address data invalid: %w", err)
 	}
-	if err := h.r.instance.State().AddRouter(&a.Router); err != nil {
+	err := h.r.instance.State().AddRouter(&a.Router, false)
+	if err != nil {
 		return nil, fmt.Errorf("add router to state: %w", err)
 	}
 

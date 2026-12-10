@@ -206,8 +206,8 @@ func TestStateWarnsAboutClocks(t *testing.T) {
 			cfg := config.MakeTestConfig(config.Store{})
 			st := New(&instanceStub{ConfigStub: cfg}, nil)
 			for i, dated := range test.dated {
-				s := &Session{id: testIP(i), state: st, lastActivity: time.Now()}
-				_ = s.CheckSignedTime(time.Now().Add(dated), nil) // The log tells.
+				s := &Session{id: testIP(i), state: st}
+				_ = s.CheckSignedTime(time.Now().Add(dated)) // The log tells.
 			}
 
 			for _, want := range append(test.want,
@@ -224,17 +224,17 @@ func TestStateWarnsAboutClocks(t *testing.T) {
 
 // TestStateObservesSignedFrameTimes checks that the state records how far an
 // authenticated signed frame is dated from its clock, also when the replay
-// table refuses it for its time, and that the refusal says how far; and that
+// check refuses it for its time, and that the refusal says how far; and that
 // it leaves out an old frame of a router whose recent frame it accepted, which
-// the table takes for a replay, as anyone who kept an old frame of the router
+// the check takes for a replay, as anyone who kept an old frame of the router
 // could otherwise make it blame the router's clock.
 func TestStateObservesSignedFrameTimes(t *testing.T) {
 	t.Parallel()
 
 	cfg := config.MakeTestConfig(config.Store{})
 	st := New(&instanceStub{ConfigStub: cfg}, nil)
-	s := &Session{id: testIP(0), state: st, lastActivity: time.Now()}
-	err := s.CheckSignedTime(time.Now().Add(-maxTimeSkew-time.Minute), nil)
+	s := &Session{id: testIP(0), state: st}
+	err := s.CheckSignedTime(time.Now().Add(-maxTimeSkew - time.Minute))
 	if !errors.Is(err, ErrTooOldFrame) || !strings.Contains(err.Error(), "before this router's clock") {
 		t.Fatalf("got %v, want %v with the offset", err, ErrTooOldFrame)
 	}
@@ -247,12 +247,12 @@ func TestStateObservesSignedFrameTimes(t *testing.T) {
 	// recorded just before.
 	time.Sleep(2 * time.Millisecond)
 	accepted := time.Now()
-	err = s.CheckSignedTime(accepted, nil)
+	err = s.CheckSignedTime(accepted)
 	if err != nil {
 		t.Fatal(err)
 	}
 	recorded := *st.clockSkew.routers[testIP(0)]
-	err = s.CheckSignedTime(accepted.Add(-maxTimeSkew-time.Minute), nil)
+	err = s.CheckSignedTime(accepted.Add(-maxTimeSkew - time.Minute))
 	if !errors.Is(err, ErrDelayedFrame) {
 		t.Fatalf("got %v, want %v", err, ErrDelayedFrame)
 	}

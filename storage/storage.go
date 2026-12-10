@@ -24,16 +24,15 @@ type DatabaseModule interface {
 	Start() error
 	Stop() error
 	Manager() *mgr.Manager
-	Size() int
-	Prune(keep int)
 }
 
-// RouterStorage is an interface to a router storage.
+// RouterStorage keeps the routers across restarts. While the router runs,
+// the state holds them: it loads them at start and saves them at stop.
 type RouterStorage interface {
-	GetRouter(router netip.Addr) (*StoredRouter, error)
-	QueryRouters(query *RouterQuery) error
-	SaveRouter(router *StoredRouter) error
-	DeleteRouter(router netip.Addr) error
+	// LoadRouters returns the stored routers.
+	LoadRouters() []*StoredRouter
+	// SaveRouters replaces the stored routers.
+	SaveRouters(routers []*StoredRouter)
 }
 
 // DomainMappingStorage is an interface to a domain mapping storage.

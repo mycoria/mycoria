@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/storage"
 )
 
 // Sequence Errors.
@@ -25,20 +26,45 @@ var (
 	ErrEncryptionNotSetUp = errors.New("encryption is not set up")
 )
 
-// Session is a logical session with another router.
+// Session is a router's entry in the router table: what this router knows
+// of the router, its keys and its replay state. See AddRouter for when a
+// router gets one and makeRoom for when it loses it.
 type Session struct {
 	id      netip.Addr
 	address *m.PublicAddress
 
-	lastActivity time.Time
+	// What the router announced, as the storage keeps it; guarded by lock.
+	info      *m.RouterInfo
+	universe  string
+	offline   bool
+	createdAt time.Time
+	updatedAt time.Time
 
 	signing    *SigningSession
 	encryption *EncryptionSession
-	mtu        atomic.Int32
+	// keysUsed is when the encryption session was created or its keys were
+	// set up, or when they last sealed or opened a frame; see dropIdleKeys.
+	keysUsed time.Time
+	mtu      atomic.Int32
 
-	// trafficMinute is the last minute, in Unix minutes, in which a sealed
-	// frame from the router opened.
-	trafficMinute atomic.Int64
+	// latest is the latest sequence time accepted from the router; see
+	// checkSignedTime.
+	latest time.Time
+	// evicted is whether the session was evicted from the router table; see
+	// evict.
+	evicted bool
+
+	// keepUntil is until when the router's holds keep it in the table, in
+	// Unix nanoseconds, or zero; see hold. It is atomic, so that makeRoom
+	// reads it without the session's lock.
+	keepUntil atomic.Int64
+	// keysMinute, hereMinute and thereMinute are the last minute, in Unix
+	// minutes, in which the keys sealed or opened a frame, and in which a
+	// packet of a connection opened here or there passed, so that the data
+	// path holds the router once a minute.
+	keysMinute  atomic.Int64
+	hereMinute  atomic.Int64
+	thereMinute atomic.Int64
 
 	lock  sync.Mutex
 	state *State
@@ -70,12 +96,23 @@ func (s *Session) Signing() *SigningSession {
 	return s.signing
 }
 
-// SetEncryptionSession sets the encryption session.
+// SetEncryptionSession sets the encryption session. A session that is set up
+// counts as a use of its keys: it holds the router for keepKeys, after which
+// unused keys are dropped; see dropIdleKeys.
 func (s *Session) SetEncryptionSession(encSession *EncryptionSession) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
+	now := time.Now()
+	keys := encSession != nil && encSession.IsSetUp()
 
+	s.lock.Lock()
 	s.encryption = encSession
+	if keys {
+		s.keysUsed = now
+	}
+	s.lock.Unlock()
+
+	if keys {
+		s.hold(now.Add(keepKeys))
+	}
 }
 
 // Encryption returns the encryption session.
@@ -83,62 +120,64 @@ func (s *Session) Encryption() *EncryptionSession {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Create a new encryption session, if it does not exist yet.
+	// Create a new encryption session, if it does not exist yet. Its creation
+	// counts as a use, so that the cleaner does not drop it during the key
+	// exchange that it is created for.
 	if s.encryption == nil {
 		s.encryption = NewEncryptionSession()
+		s.keysUsed = time.Now()
 	}
 
 	return s.encryption
 }
 
-// RecvLink is the link that a frame came through, as frame.LinkAccessor.
-type RecvLink interface {
-	// Peer returns the IP of the peer at the other end of the link; it is the
-	// zero address until the link's peering handshake is done.
-	Peer() netip.Addr
-	// Outgoing returns whether this router opened the connection.
-	Outgoing() bool
-}
-
 // CheckSignedTime checks the sequence time of a signed frame from the router
-// whose signature verified, against the replay table, and records it if it is
-// accepted. recvLink is the link that the frame came through, or nil. A frame
-// of a peering handshake on a connection that this router opened is admitted
-// past the table's limit, within a headroom of its own, so that a full table
-// does not keep this router from peering. See replayTable.check for the
-// errors it returns. It also records how far the frame is dated from this
-// router's clock, and warns if that is too far; see State.observeClock. It
-// is safe for concurrent use.
-func (s *Session) CheckSignedTime(seqTime time.Time, recvLink RecvLink) error {
-	var (
-		via    netip.Addr
-		dialed bool
-	)
-	if recvLink != nil {
-		via = recvLink.Peer()
-		dialed = !via.IsValid() && recvLink.Outgoing()
-	}
+// whose signature verified, and records it if it is accepted; see
+// checkSignedTime for the errors it returns. It also records how far the frame
+// is dated from this router's clock, and warns if that is too far; see
+// State.observeClock. It is safe for concurrent use.
+func (s *Session) CheckSignedTime(seqTime time.Time) error {
 	now := time.Now()
-	err := s.state.replay.check(s.id, seqTime, via, dialed, now)
+	err := s.checkSignedTime(seqTime, now)
 	s.state.observeClock(s.id, seqTime, now, err)
 	return err
 }
 
-// RecordOpenedFrame records that a sealed frame from the router opened: the
-// first one in each minute adds standing to the router's entry in the replay
-// table, if it has one. The session keeps the minute, so that the data path
-// takes the table's lock once per router and minute. It is safe for
+// RecordKeysUsed records that the keys sealed a frame to the router or
+// opened one from it: the first use in each minute holds the router for
+// keepKeys and keeps the keys from being dropped as unused. It is safe for
 // concurrent use.
-func (s *Session) RecordOpenedFrame() {
-	s.recordOpenedFrame(time.Now())
+func (s *Session) RecordKeysUsed() {
+	s.recordKeysUsed(time.Now())
 }
 
-func (s *Session) recordOpenedFrame(now time.Time) {
+func (s *Session) recordKeysUsed(now time.Time) {
 	minute := now.Unix() / 60
-	if s.trafficMinute.Swap(minute) == minute {
+	if s.keysMinute.Swap(minute) == minute {
 		return
 	}
-	s.state.replay.addTraffic(s.id, now)
+	s.lock.Lock()
+	s.keysUsed = now
+	s.lock.Unlock()
+	s.hold(now.Add(keepKeys))
+}
+
+// RecordTraffic records that a packet of a connection with the router passed
+// the policy, in either direction; openedHere is whether this router opened
+// the connection. The first packet in each minute holds the router for
+// keepOpenedHere or keepOpenedThere. It is safe for concurrent use.
+func (s *Session) RecordTraffic(openedHere bool) {
+	now := time.Now()
+	minute := now.Unix() / 60
+	if openedHere {
+		if s.hereMinute.Swap(minute) != minute {
+			s.hold(now.Add(keepOpenedHere))
+		}
+		return
+	}
+	if s.thereMinute.Swap(minute) != minute {
+		s.hold(now.Add(keepOpenedThere))
+	}
 }
 
 // SetTunMTU sets the reported tun device MTU of that router.
@@ -156,24 +195,67 @@ func (s *Session) TunMTU() int {
 	return int(s.mtu.Load())
 }
 
-// inUse marks the session as in use.
-func (s *Session) inUse() {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	s.lastActivity = time.Now()
+// hold keeps the router in the router table at least until t: a later
+// keepUntil stays, so that one hold does not cut another.
+func (s *Session) hold(t time.Time) {
+	until := t.UnixNano()
+	for {
+		current := s.keepUntil.Load()
+		if current >= until || s.keepUntil.CompareAndSwap(current, until) {
+			return
+		}
+	}
 }
 
-// killable checks if the session may be destroyed.
-func (s *Session) killable() bool {
+// keptUntil returns until when the router's holds keep it, or the zero time.
+func (s *Session) keptUntil() time.Time {
+	until := s.keepUntil.Load()
+	if until == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, until)
+}
+
+// dropIdleKeys drops the encryption session if it was not used for keepKeys
+// since it was created or its keys were set up, so that keys of idle routers
+// do not stay.
+func (s *Session) dropIdleKeys(now time.Time) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Check if the session is old enough to kill.
-	ttl := time.Hour
-	if s.encryption == nil {
-		// If no encryption is set up, clear faster.
-		ttl = time.Minute
+	if s.encryption != nil && now.Sub(s.keysUsed) > keepKeys {
+		s.encryption = nil
 	}
-	return time.Since(s.lastActivity) > ttl
+}
+
+// evict marks the session as evicted from the router table, unless a hold
+// keeps it past now, and returns whether it did. It checks the hold under the
+// session's lock, under which checkSignedTime raises it, and an evicted
+// session refuses signed frames: a frame checked while the router is evicted
+// would otherwise pass the replay check again on the router's next entry.
+func (s *Session) evict(now time.Time) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.keptUntil().After(now) {
+		return false
+	}
+	s.evicted = true
+	return true
+}
+
+// stored returns the router as the storage keeps it.
+func (s *Session) stored() *storage.StoredRouter {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	return &storage.StoredRouter{
+		Address:    s.address,
+		PublicInfo: s.info,
+		Universe:   s.universe,
+		Offline:    s.offline,
+		CreatedAt:  s.createdAt,
+		UpdatedAt:  s.updatedAt,
+		KeepUntil:  s.keptUntil(),
+	}
 }

@@ -111,6 +111,9 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 			return nil, fmt.Errorf("router.suite %q is not supported - use one of: %s", c.Router.Suite, strings.Join(m.SuiteNames(), ", "))
 		}
 	}
+	if c.Router.NetworkSize < 0 {
+		return nil, errors.New("router.networkSize must not be negative")
+	}
 	if !test && c.System.StatePath != "" && !filepath.IsAbs(c.System.StatePath) {
 		return nil, errors.New("system.statePath must be an absolute path")
 	}
@@ -461,6 +464,15 @@ func (c *Config) SelectedSuite() string {
 		return m.DefaultSuite
 	}
 	return c.Router.Suite
+}
+
+// NetworkSize returns how many routers the router keeps state of:
+// router.networkSize, or DefaultNetworkSize if it is not set.
+func (c *Config) NetworkSize() int {
+	if c.Router.NetworkSize == 0 {
+		return DefaultNetworkSize
+	}
+	return c.Router.NetworkSize
 }
 
 // DevMode returns if the development mode is enabled.

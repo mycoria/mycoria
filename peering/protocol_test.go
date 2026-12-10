@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 
 	"golang.org/x/exp/slog"
 
@@ -64,6 +65,7 @@ func TestProtocol(t *testing.T) {
 	}
 
 	// Connect to listener.
+	linked := time.Now()
 	link, err := p2.PeerWith(&m.PeeringURL{Protocol: "pipe"}, netip.IPv4Unspecified())
 	if err != nil {
 		t.Fatal(err)
@@ -92,8 +94,9 @@ func TestProtocol(t *testing.T) {
 	}
 	t.Log("received test message!")
 
-	// Linked peers are pinned in each other's replay table, and their
-	// handshake recorded no link.
+	// Linked peers are pinned in each other's router table, and the keys that
+	// peering set up hold them as long as unused keys stay, as keys set up by
+	// a hello do.
 	for _, view := range []struct {
 		local  instance
 		remote netip.Addr
@@ -102,8 +105,8 @@ func TestProtocol(t *testing.T) {
 		{i2, i1.Identity().IP},
 	} {
 		info := view.local.State().ReplayInfo(view.remote)
-		if !info.Known || !info.Pinned || info.Via.IsValid() {
-			t.Fatalf("replay entry of linked peer: %+v", info)
+		if !info.Known || !info.Pinned || info.KeepUntil.Before(linked.Add(time.Hour)) {
+			t.Fatalf("table entry of linked peer: %+v", info)
 		}
 	}
 
@@ -116,8 +119,12 @@ func TestProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Peers whose links are closed are no longer pinned.
-	if i1.State().ReplayInfo(i2.Identity().IP).Pinned {
+	// Peers whose links are closed are no longer pinned, but held for a week.
+	info := i1.State().ReplayInfo(i2.Identity().IP)
+	if info.Pinned {
 		t.Fatal("peer still pinned after its link closed")
+	}
+	if info.KeepUntil.Before(time.Now().Add(7*24*time.Hour - time.Minute)) {
+		t.Fatalf("former peer held until %v, want a week", info.KeepUntil)
 	}
 }

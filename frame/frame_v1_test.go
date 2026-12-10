@@ -319,11 +319,11 @@ func newTestSessions(t *testing.T) (st *state.State, s1, s2 *state.Session) {
 		IdentityStub: a1,
 		ConfigStub:   config,
 	}, nil)
-	err = state.AddRouter(&a1.PublicAddress)
+	err = state.AddRouter(&a1.PublicAddress, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = state.AddRouter(&a2.PublicAddress)
+	err = state.AddRouter(&a2.PublicAddress, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,25 +399,16 @@ func (stub *instanceStub) State() *state.State {
 	return stub.StateStub
 }
 
-// recvLinkStub is a link that frames come through.
-type recvLinkStub struct {
-	LinkAccessor
-
-	peer netip.Addr
-}
-
-func (l recvLinkStub) Peer() netip.Addr { return l.peer }
-func (l recvLinkStub) Outgoing() bool   { return false }
-
-// TestUnsealFeedsReplayTable checks that unsealing a signed frame records the
-// peer of the link that it came through in the replay table, which the link
-// share needs, and that a sealed frame that opens adds standing there.
-func TestUnsealFeedsReplayTable(t *testing.T) {
+// TestUnsealHoldsRouter checks that unsealing a signed frame records its time
+// for the replay check and holds the router until a replay of the frame is
+// refused as too old, and that sealing a frame to a router and opening one
+// from it hold it longer, as uses of the keys, so that keys used in one
+// direction only are not dropped as unused.
+func TestUnsealHoldsRouter(t *testing.T) {
 	t.Parallel()
 
 	st, s1, s2 := newTestSessions(t)
 	ip := s1.Address().IP
-	peer := netip.MustParseAddr("fd00::1")
 	b := NewFrameBuilder()
 
 	signed, err := b.NewFrameV1(ip, s2.Address().IP, RouterPing, nil, testData, nil)
@@ -428,29 +419,34 @@ func TestUnsealFeedsReplayTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signed.SetRecvLink(recvLinkStub{peer: peer})
 	err = signed.Unseal(s1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	info := st.ReplayInfo(ip)
-	if !info.Known || info.Via != peer {
-		t.Fatalf("replay entry %+v, want one through link %s", info, peer)
+	// The hold is maxTimeSkew plus replayMargin after the frame's time.
+	if !info.Known || !info.Latest.Equal(signed.SequenceTime()) ||
+		info.KeepUntil.Before(info.Latest.Add(16*time.Minute)) {
+		t.Fatalf("table entry %+v, want the frame's time, held 16 minutes beyond it", info)
 	}
 
 	sealed, err := b.NewFrameV1(ip, s2.Address().IP, NetworkTraffic, nil, testData, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	beforeSeal := time.Now()
 	err = sealed.Seal(s2)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if keepUntil := st.ReplayInfo(s2.Address().IP).KeepUntil; keepUntil.Before(beforeSeal.Add(time.Hour)) {
+		t.Fatal("sealing a frame did not hold its destination as long as its keys")
 	}
 	err = sealed.Unseal(s1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if keepUntil := st.ReplayInfo(ip).KeepUntil; !keepUntil.After(info.KeepUntil) {
-		t.Fatal("an opened sealed frame added no standing")
+		t.Fatal("an opened sealed frame did not hold the router longer")
 	}
 }

@@ -411,7 +411,7 @@ func TestStateOfferSuite(t *testing.T) {
 		ConfigStub:   &config.Config{Router: config.Router{Suite: liteV1}},
 	}, nil)
 	for _, addr := range []*m.PublicAddress{&legacy.PublicAddress, other} {
-		err = s.AddRouter(addr)
+		err = s.AddRouter(addr, false)
 		if err != nil {
 			t.Fatal(err)
 		}

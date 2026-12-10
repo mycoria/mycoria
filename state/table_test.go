@@ -1,0 +1,438 @@
+package state
+
+import (
+	"errors"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/storage"
+)
+
+// newTestTable returns a state whose router table holds limit routers and
+// whose config names friend as a friend.
+func newTestTable(t *testing.T, limit int, friend netip.Addr) *State {
+	t.Helper()
+
+	st := New(&instanceStub{ConfigStub: &config.Config{
+		Friends: []config.Friend{{Name: "friend", IP: friend}},
+	}}, nil)
+	st.limit = limit
+	return st
+}
+
+// addHeld adds the router ip to the table, held until until.
+func addHeld(t *testing.T, st *State, ip netip.Addr, until time.Time) *Session {
+	t.Helper()
+
+	err := st.AddRouter(&m.PublicAddress{IP: ip}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := st.GetSession(ip)
+	s.keepUntil.Store(until.UnixNano())
+	return s
+}
+
+// TestTableEvictsLeastHeld checks that a full router table evicts for a new
+// router the one whose holds ran out first, and only one whose holds ran out,
+// so that more important state stays longer; that it refuses the new router
+// while every router is held, so that a router's latest time is not lost while
+// a replay could pass; that it never evicts a pinned router — a configured
+// friend, a peer or a mapped router; and that it admits pinned routers and
+// those added past its limit also when full.
+func TestTableEvictsLeastHeld(t *testing.T) {
+	t.Parallel()
+
+	var (
+		now      = time.Now()
+		friend   = testIP(10)
+		peer     = testIP(11)
+		mapped   = testIP(12)
+		newcomer = testIP(20)
+	)
+	tests := []struct {
+		name      string
+		holds     map[netip.Addr]time.Duration // From now.
+		newcomer  netip.Addr
+		pastLimit bool
+		want      error
+		evicted   []netip.Addr
+	}{
+		{"room", map[netip.Addr]time.Duration{testIP(0): -time.Hour, testIP(1): -time.Hour}, newcomer, false, nil, nil},
+		{"evicts the hold that ran out first", map[netip.Addr]time.Duration{testIP(0): -time.Hour, testIP(1): -2 * time.Hour, testIP(2): time.Hour}, newcomer, false, nil, []netip.Addr{testIP(1)}},
+		{"refuses while all are held", map[netip.Addr]time.Duration{testIP(0): time.Minute, testIP(1): time.Hour, testIP(2): 7 * 24 * time.Hour}, newcomer, false, ErrTableFull, nil},
+		{"admits a pinned router while all are held", map[netip.Addr]time.Duration{testIP(0): time.Minute, testIP(1): time.Hour, testIP(2): time.Hour}, friend, false, nil, nil},
+		{"admits past the limit while all are held", map[netip.Addr]time.Duration{testIP(0): time.Minute, testIP(1): time.Hour, testIP(2): time.Hour}, newcomer, true, nil, nil},
+		{"keeps a configured friend", map[netip.Addr]time.Duration{friend: -2 * time.Hour, testIP(1): -time.Hour, testIP(2): time.Hour}, newcomer, false, nil, []netip.Addr{testIP(1)}},
+		{"keeps a peer", map[netip.Addr]time.Duration{peer: -2 * time.Hour, testIP(1): -time.Hour, testIP(2): time.Hour}, newcomer, false, nil, []netip.Addr{testIP(1)}},
+		{"keeps a mapped router", map[netip.Addr]time.Duration{mapped: -2 * time.Hour, testIP(1): -time.Hour, testIP(2): time.Hour}, newcomer, false, nil, []netip.Addr{testIP(1)}},
+		{"refuses when only pinned ones ran out", map[netip.Addr]time.Duration{friend: -2 * time.Hour, peer: -2 * time.Hour, mapped: -2 * time.Hour}, newcomer, false, ErrTableFull, nil},
+		{"refuses above the limit while too few ran out", map[netip.Addr]time.Duration{testIP(0): -time.Hour, testIP(1): time.Hour, testIP(2): time.Hour, testIP(3): time.Hour, testIP(4): time.Hour}, newcomer, false, ErrTableFull, []netip.Addr{testIP(0)}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			st := newTestTable(t, 3, friend)
+			st.LinkUp(peer)
+			err := st.storage.SaveMapping("mapped.myco", mapped)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for ip, hold := range test.holds {
+				addHeld(t, st, ip, now.Add(hold))
+			}
+
+			err = st.AddRouter(&m.PublicAddress{IP: test.newcomer}, test.pastLimit)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("got %v, want %v", err, test.want)
+			}
+			if added := st.GetSession(test.newcomer) != nil; added != (test.want == nil) {
+				t.Errorf("newcomer added: %v", added)
+			}
+			for ip := range test.holds {
+				evicted := st.GetSession(ip) == nil
+				want := false
+				for _, e := range test.evicted {
+					want = want || e == ip
+				}
+				if evicted != want {
+					t.Errorf("router %s evicted: %v, want %v", ip, evicted, want)
+				}
+			}
+		})
+	}
+}
+
+// TestTableRefusesUntilHoldRunsOut checks that a full router table whose
+// routers are all held refuses new routers until the first hold runs out,
+// without scanning the table again, and then evicts that router; and that it
+// evicts a hundredth of its limit more than it needs, so that a flood of
+// newcomers does not scan it for each.
+func TestTableRefusesUntilHoldRunsOut(t *testing.T) {
+	t.Parallel()
+
+	start := time.Now()
+	st := newTestTable(t, 2, netip.Addr{})
+	addHeld(t, st, testIP(0), start.Add(time.Minute))
+	addHeld(t, st, testIP(1), start.Add(time.Hour))
+
+	st.routersLock.Lock()
+	defer st.routersLock.Unlock()
+	pinned := st.pinnedRouters()
+	if st.makeRoom(start, pinned, 1) {
+		t.Fatal("made room while all routers are held")
+	}
+	if !st.fullUntil.Equal(start.Add(time.Minute)) {
+		t.Fatalf("refuses until %v, want the first hold's end", st.fullUntil)
+	}
+	held := st.routers[testIP(1)].keepUntil.Swap(start.Add(-time.Hour).UnixNano())
+	if st.makeRoom(start.Add(30*time.Second), pinned, 1) {
+		t.Fatal("scanned the table again before the first hold ran out")
+	}
+	st.routers[testIP(1)].keepUntil.Store(held)
+	if st.makeRoom(start.Add(time.Minute).Add(time.Nanosecond), pinned, 1) != true || st.routers[testIP(0)] != nil {
+		t.Fatal("did not evict the router whose hold ran out")
+	}
+
+	// Batches: a hundredth of the limit more.
+	flooded := newTestTable(t, 200, netip.Addr{})
+	for i := range 200 {
+		addHeld(t, flooded, testIP(100+i), start.Add(-time.Hour))
+	}
+	err := flooded.AddRouter(&m.PublicAddress{IP: testIP(0)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(flooded.routers); got != 198 {
+		t.Fatalf("table holds %d routers after a newcomer, want 198", got)
+	}
+}
+
+// TestTableKeepsReplayStateWhileHeld checks that a full router table does not
+// evict a router to admit another while a replay of the router's accepted
+// signed frame could pass, so that the replay is refused.
+func TestTableKeepsReplayStateWhileHeld(t *testing.T) {
+	t.Parallel()
+
+	st := newTestTable(t, 1, netip.Addr{})
+	err := st.AddRouter(&m.PublicAddress{IP: testIP(0)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqTime := time.Now()
+	err = st.GetSession(testIP(0)).CheckSignedTime(seqTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.AddRouter(&m.PublicAddress{IP: testIP(1)}, false)
+	if !errors.Is(err, ErrTableFull) {
+		t.Fatalf("newcomer: got %v, want %v", err, ErrTableFull)
+	}
+	err = st.GetSession(testIP(0)).CheckSignedTime(seqTime)
+	if !errors.Is(err, ErrImmediateDuplicateFrame) {
+		t.Fatalf("replay: got %v, want %v", err, ErrImmediateDuplicateFrame)
+	}
+}
+
+// TestTableHolds checks the time for which each event holds a router: a week
+// for a connection that this router opened and for a former peer, an hour for
+// a connection that the router opened and for keys that were set up, or
+// sealed or opened a frame; and that a shorter hold does not cut a longer
+// one.
+func TestTableHolds(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		event func(st *State, s *Session)
+		want  time.Duration
+	}{
+		{"connection opened here", func(_ *State, s *Session) { s.RecordTraffic(true) }, keepOpenedHere},
+		{"connection opened there", func(_ *State, s *Session) { s.RecordTraffic(false) }, keepOpenedThere},
+		{"former peer", func(st *State, s *Session) { st.LinkUp(s.id); st.LinkDown(s.id) }, keepFormerPeer},
+		{"keys set up", func(_ *State, s *Session) { s.SetEncryptionSession(setUpEncryption(t)) }, keepKeys},
+		{"keys used", func(_ *State, s *Session) { s.RecordKeysUsed() }, keepKeys},
+		{"keys without keys", func(_ *State, s *Session) { s.SetEncryptionSession(NewEncryptionSession()) }, 0},
+		{"shorter after longer", func(_ *State, s *Session) { s.RecordTraffic(true); s.RecordTraffic(false) }, keepOpenedHere},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			st := newTestTable(t, 10, netip.Addr{})
+			before := time.Now()
+			s := addHeld(t, st, testIP(0), before)
+			test.event(st, s)
+			after := time.Now()
+
+			got := s.keptUntil()
+			if got.Before(before.Add(test.want)) || got.After(after.Add(test.want)) {
+				t.Fatalf("held until %v, want %v from now", got, test.want)
+			}
+		})
+	}
+}
+
+// TestCleanDropsIdleKeys checks that cleaning drops encryption sessions that
+// were not used for keepKeys, with keys or without, so that keys of idle
+// routers do not stay; and keeps keys that were set up since, and a session
+// created since, as for a key exchange in progress.
+func TestCleanDropsIdleKeys(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	st := newTestTable(t, 10, netip.Addr{})
+	idle := addHeld(t, st, testIP(0), now)
+	idle.SetEncryptionSession(setUpEncryption(t))
+	idle.keysUsed = now.Add(-keepKeys - time.Second)
+	used := addHeld(t, st, testIP(1), now)
+	used.SetEncryptionSession(setUpEncryption(t))
+	empty := addHeld(t, st, testIP(2), now)
+	empty.Encryption()
+	empty.keysUsed = now.Add(-keepKeys - time.Second)
+	exchanging := addHeld(t, st, testIP(3), now)
+	exchanging.Encryption()
+
+	st.clean(now.Add(keepKeys - time.Minute))
+
+	if idle.encryption != nil || empty.encryption != nil {
+		t.Error("idle keys or idle empty encryption session kept")
+	}
+	if used.encryption == nil || exchanging.encryption == nil {
+		t.Error("keys set up or encryption session created since dropped")
+	}
+}
+
+// TestCleanShrinksTable checks that cleaning evicts routers whose holds ran
+// out while the table holds more than its limit, as it may after routers
+// were admitted past it, also while the table refuses newcomers, and keeps
+// held ones.
+func TestCleanShrinksTable(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	st := newTestTable(t, 2, netip.Addr{})
+	addHeld(t, st, testIP(0), now.Add(-2*time.Hour))
+	addHeld(t, st, testIP(1), now.Add(-time.Hour))
+	addHeld(t, st, testIP(2), now.Add(time.Hour))
+	addHeld(t, st, testIP(3), now.Add(time.Hour))
+	st.fullUntil = now.Add(time.Hour)
+
+	st.clean(now)
+
+	if st.GetSession(testIP(0)) != nil || st.GetSession(testIP(1)) != nil {
+		t.Error("router whose hold ran out kept above the limit")
+	}
+	if st.GetSession(testIP(2)) == nil || st.GetSession(testIP(3)) == nil {
+		t.Error("held router evicted")
+	}
+}
+
+// TestSaveAndLoad checks that the state stores at stop at most its limit of
+// routers, those held longest first, with their holds and router info; and
+// that it loads at most its limit of them, those held longest first, with
+// their holds, so that what is held across a restart stays held, and skips
+// stored routers without an address.
+func TestSaveAndLoad(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().Round(0)
+	info := &m.RouterInfo{Version: "v1.2.3"}
+	st := newTestTable(t, 3, netip.Addr{})
+	addHeld(t, st, testIP(0), now.Add(time.Hour))
+	addHeld(t, st, testIP(1), now.Add(-time.Hour))
+	addHeld(t, st, testIP(2), now.Add(7*24*time.Hour))
+	addHeld(t, st, testIP(3), now.Add(-2*time.Hour))
+	err := st.AddPublicRouterInfo(testIP(2), info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.Stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stored := st.storage.LoadRouters()
+	if len(stored) != 3 {
+		t.Fatalf("stored %d routers, want the limit of 3", len(stored))
+	}
+	byIP := make(map[netip.Addr]*storage.StoredRouter)
+	for _, r := range stored {
+		byIP[r.Address.IP] = r
+	}
+	if byIP[testIP(3)] != nil {
+		t.Error("stored the router whose hold ran out first")
+	}
+	if r := byIP[testIP(2)]; r == nil || !r.KeepUntil.Equal(now.Add(7*24*time.Hour)) || r.PublicInfo != info {
+		t.Errorf("stored %+v, want the hold and router info", r)
+	}
+
+	store := storage.NewMemStorage()
+	store.SaveRouters(append(stored, &storage.StoredRouter{}))
+	loaded := New(&instanceStub{ConfigStub: &config.Config{
+		Router: config.Router{NetworkSize: 2},
+	}}, store)
+	if len(loaded.routers) != 2 || loaded.GetSession(testIP(1)) != nil {
+		t.Fatalf("loaded %d routers, want the two held longest", len(loaded.routers))
+	}
+	if got := loaded.GetSession(testIP(2)).keptUntil(); !got.Equal(now.Add(7 * 24 * time.Hour)) {
+		t.Fatalf("loaded hold %v, want the stored one", got)
+	}
+}
+
+// TestTableConcurrent checks that adding, holding, cleaning and reading
+// routers from many goroutines is safe; run it with the race detector.
+func TestTableConcurrent(t *testing.T) {
+	t.Parallel()
+
+	st := newTestTable(t, 50, netip.Addr{})
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 100 {
+				ip := testIP(i*100 + j)
+				err := st.AddRouter(&m.PublicAddress{IP: ip}, false)
+				if err != nil && !errors.Is(err, ErrTableFull) {
+					t.Error(err)
+				}
+				if s := st.GetSession(ip); s != nil {
+					s.RecordTraffic(j%2 == 0)
+					_ = s.CheckSignedTime(time.Now())
+				}
+				st.ReplayInfo(ip)
+				if j%25 == 0 {
+					st.clean(time.Now())
+					st.LinkUp(ip)
+					st.LinkDown(ip)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	_ = st.QueryRouters(storage.NewRouterQuery(nil, nil, 10))
+}
+
+// setUpEncryption returns an encryption session with keys.
+func setUpEncryption(t *testing.T) *EncryptionSession {
+	t.Helper()
+
+	client := NewEncryptionSession()
+	kxKey, kxType, err := client.InitKeyClientStart(m.DefaultSuite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, replyType, err := NewEncryptionSession().InitKeyServer(kxKey, kxType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.InitKeyClientComplete(reply, replyType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// TestTableEvictsNewRoutersLast checks that a new router is held until it was
+// added, so that a full table evicts the routers whose holds ran out before
+// it first.
+func TestTableEvictsNewRoutersLast(t *testing.T) {
+	t.Parallel()
+
+	st := newTestTable(t, 2, netip.Addr{})
+	addHeld(t, st, testIP(0), time.Now().Add(-time.Hour))
+	for _, ip := range []netip.Addr{testIP(1), testIP(2)} {
+		err := st.AddRouter(&m.PublicAddress{IP: ip}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if st.GetSession(testIP(0)) != nil {
+		t.Error("kept the router whose hold ran out first")
+	}
+	if st.GetSession(testIP(1)) == nil {
+		t.Error("evicted the new router for the next one")
+	}
+}
+
+// TestEvictedRouterRefusesSignedFrames checks that eviction checks a router's
+// hold again under the lock under which a signed frame raises it, and keeps
+// the router if a frame raised it since the table was scanned; and that an
+// evicted entry refuses signed frames, so that a frame checked on it while
+// the router is evicted cannot pass the replay check again on the router's
+// next entry.
+func TestEvictedRouterRefusesSignedFrames(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	st := newTestTable(t, 1, netip.Addr{})
+	s := addHeld(t, st, testIP(0), now.Add(-time.Hour))
+
+	err := s.CheckSignedTime(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.evict(now) {
+		t.Fatal("evicted a router that a signed frame holds")
+	}
+
+	s.keepUntil.Store(now.Add(-time.Hour).UnixNano())
+	err = st.AddRouter(&m.PublicAddress{IP: testIP(1)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.GetSession(testIP(0)) != nil {
+		t.Fatal("kept the router whose hold ran out")
+	}
+	err = s.CheckSignedTime(now.Add(time.Second))
+	if !errors.Is(err, ErrRouterEvicted) {
+		t.Fatalf("got %v, want %v", err, ErrRouterEvicted)
+	}
+}

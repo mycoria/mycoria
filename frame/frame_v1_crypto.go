@@ -56,6 +56,7 @@ func (f *FrameV1) Seal(s *state.Session) error {
 		f.SetSequenceAck(ack)
 		f.SetRecvRate(recvRate)
 		f.encryptFrame(c)
+		s.RecordKeysUsed()
 
 	case MessageClassUnknown:
 		fallthrough
@@ -80,7 +81,7 @@ func (f *FrameV1) Unseal(s *state.Session) error {
 		if err := f.VerifyRaw(s.Signing().RemotePubKey()); err != nil {
 			return fmt.Errorf("verify: %w", err)
 		}
-		return s.CheckSignedTime(f.SequenceTime(), f.RecvLink())
+		return s.CheckSignedTime(f.SequenceTime())
 
 	case MessageClassPriorityEncrypted, MessageClassEncrypted:
 		// Decrypt and authenticate, and check the sequence number.
@@ -94,7 +95,7 @@ func (f *FrameV1) Unseal(s *state.Session) error {
 		if err != nil {
 			return fmt.Errorf("decrypt: %w", err)
 		}
-		s.RecordOpenedFrame()
+		s.RecordKeysUsed()
 		return nil
 
 	case MessageClassUnknown:

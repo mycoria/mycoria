@@ -299,7 +299,12 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// Get session and add router if necessary.
 	session := state.peering.instance.State().GetSession(remoteAddr.IP)
 	if session == nil {
-		if err := state.peering.instance.State().AddRouter(remoteAddr); err != nil {
+		// Admit the peer of a connection that this router opened also to a
+		// full router table, so that a full table does not keep this router
+		// from peering.
+		dialed := in.RecvLink() != nil && in.RecvLink().Outgoing()
+		err := state.peering.instance.State().AddRouter(remoteAddr, dialed)
+		if err != nil {
 			return nil, fmt.Errorf("add router to state: %w", err)
 		}
 		session = state.peering.instance.State().GetSession(remoteAddr.IP)
@@ -574,10 +579,19 @@ func (state *peeringRequestState) cancelKeyExchange() {
 }
 
 func (state *peeringRequestState) finalize() (*state.EncryptionSession, error) {
+	encSession := state.session.Encryption()
 	// Clean up exchange keys when done.
-	defer state.session.Encryption().InitCleanup()
+	defer encSession.InitCleanup()
 	// Derive link layer encryption session.
-	return state.session.Encryption().DeriveSessionFromKX(state.client, "link layer crypt")
+	linkSession, err := encSession.DeriveSessionFromKX(state.client, "link layer crypt")
+	if err != nil {
+		return nil, err
+	}
+	// Set the router's keys again to record that they are set up, which holds
+	// the router and starts the time after which unused keys are dropped; the
+	// key exchange set them up in place.
+	state.session.SetEncryptionSession(encSession)
+	return linkSession, nil
 }
 
 func makeUniverseAuth(universe, secret string, challenge []byte, remoteIP, idIP netip.Addr) []byte {

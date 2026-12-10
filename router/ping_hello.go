@@ -269,6 +269,9 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 		return fmt.Errorf("server key exchange: %w", err)
 	}
 	encSession.InitCleanup()
+	// Set it again to record that the keys are set up, which holds the
+	// router and starts the time after which unused keys are dropped.
+	session.SetEncryptionSession(encSession)
 	if request.MTU > 0 {
 		session.SetTunMTU(request.MTU)
 	}

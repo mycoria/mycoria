@@ -203,12 +203,20 @@ func TestHelloResponseFailureCancels(t *testing.T) {
 func newTestRouter(t *testing.T) *Router {
 	t.Helper()
 
+	return newTestRouterWithConfig(t, &config.Config{})
+}
+
+// newTestRouterWithConfig returns a router with the given config, which has
+// a new identity and no tun device, peering or switch.
+func newTestRouterWithConfig(t *testing.T, cfg *config.Config) *Router {
+	t.Helper()
+
 	id, _, err := m.GeneratePrivacyAddress(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	inst := &testInstance{
-		config:       &config.Config{},
+		config:       cfg,
 		identity:     id,
 		frameBuilder: frame.NewFrameBuilder(),
 	}
@@ -225,11 +233,11 @@ func newTestRouter(t *testing.T) *Router {
 func introduceTestRouters(t *testing.T, a, b *Router) {
 	t.Helper()
 
-	err := a.instance.State().AddRouter(&b.instance.Identity().PublicAddress)
+	err := a.instance.State().AddRouter(&b.instance.Identity().PublicAddress, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = b.instance.State().AddRouter(&a.instance.Identity().PublicAddress)
+	err = b.instance.State().AddRouter(&a.instance.Identity().PublicAddress, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +275,7 @@ type testInstance struct {
 	identity     *m.Address
 	frameBuilder *frame.Builder
 	state        *state.State
+	tunDevice    *tun.Device
 }
 
 var _ instance = &testInstance{}
@@ -278,7 +287,7 @@ func (i *testInstance) FrameBuilder() *frame.Builder { return i.frameBuilder }
 func (i *testInstance) State() *state.State          { return i.state }
 func (i *testInstance) NetStack() *netstack.NetStack { return nil }
 func (i *testInstance) API() *httpapi.API            { return nil }
-func (i *testInstance) TunDevice() *tun.Device       { return nil }
+func (i *testInstance) TunDevice() *tun.Device       { return i.tunDevice }
 func (i *testInstance) Switch() *switchr.Switch      { return nil }
 func (i *testInstance) Peering() *peering.Peering    { return nil }
 
@@ -602,5 +611,128 @@ func TestHelloTimeout(t *testing.T) {
 	client.HelloPing.activeLock.Unlock()
 	if wait > 10*time.Second {
 		t.Errorf("lost response refuses new hellos for %s, want at most 10s", wait)
+	}
+}
+
+// TestHelloResponderPassesFullTable checks that a full router table admits a
+// router whose ping answers a hello of this router, so that the local user can
+// reach new routers while the table is full, and refuses a router whose ping
+// answers none.
+func TestHelloResponderPassesFullTable(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		pending bool
+	}{
+		{"answers a hello", true},
+		{"answers none", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := newTestRouterWithConfig(t, &config.Config{
+				Router: config.Router{NetworkSize: 1},
+			})
+			server := newTestRouter(t)
+			serverIP := server.instance.Identity().IP
+			held := netip.MustParseAddr("fd00::1")
+			err := client.instance.State().AddRouter(&m.PublicAddress{IP: held}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.instance.State().GetSession(held).RecordTraffic(false)
+			if test.pending {
+				client.HelloPing.setActive(serverIP, &helloPingState{
+					notify:  make(chan struct{}),
+					expires: time.Now().Add(helloTimeout),
+				})
+			}
+
+			_, _, err = client.parsePingMsg(testSignedPing(t, server, client.instance.Identity().IP))
+
+			admitted := client.instance.State().GetSession(serverIP) != nil
+			if admitted != test.pending {
+				t.Fatalf("router admitted: %v, want %v (err: %v)", admitted, test.pending, err)
+			}
+			if !test.pending && !errors.Is(err, state.ErrTableFull) {
+				t.Fatalf("got %v, want %v", err, state.ErrTableFull)
+			}
+		})
+	}
+}
+
+// testSignedPing returns a hello response from the router from to dst, signed
+// as a router that dst does not know signs it.
+func testSignedPing(t *testing.T, from *Router, dst netip.Addr) frame.Frame {
+	t.Helper()
+
+	id := from.instance.Identity()
+	hdrData, err := cbor.Marshal(&PingHeader{
+		PingID:    newPingID(),
+		PingType:  helloPingType,
+		FollowUp:  true,
+		AddrHash:  id.Hash,
+		KeyType:   id.Type,
+		PublicKey: id.PublicKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hdrData) > 0xFF {
+		t.Fatalf("ping header too big: %d bytes", len(hdrData))
+	}
+	data := append([]byte{1, uint8(len(hdrData))}, hdrData...) //nolint:gosec // Checked above.
+	f, err := frame.NewFrameBuilder().NewFrameV1(id.IP, dst, frame.RouterPing, nil, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetTTL(0)
+	f.SetSequenceTime(time.Now())
+	err = f.SignRaw(id.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetTTL(32)
+	return f
+}
+
+// TestHelloHoldsBothRouters checks that a hello holds the other router on
+// both sides for as long as unused keys stay, also on the server, whose keys
+// the key exchange sets up in place; without the hold, the server would drop
+// the new keys at its next clean.
+func TestHelloHoldsBothRouters(t *testing.T) {
+	t.Parallel()
+
+	client, server := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, client, server)
+	clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
+	w := testWorker(t)
+	server.HelloPing.send = func(opts sendPingOpts) error {
+		return client.HelloPing.handlePingHelloResponse(
+			w, testPingFrame(t, serverIP, clientIP, opts.pingData),
+			&PingHeader{PingID: opts.pingID, FollowUp: true}, opts.pingData,
+		)
+	}
+	client.HelloPing.send = func(opts sendPingOpts) error {
+		return server.HelloPing.handlePingHelloRequest(
+			w, testPingFrame(t, clientIP, serverIP, opts.pingData),
+			&PingHeader{PingID: opts.pingID}, opts.pingData,
+		)
+	}
+
+	before := time.Now()
+	_, err := client.HelloPing.Send(serverIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, held := range map[string]time.Time{
+		"server on the client": client.instance.State().ReplayInfo(serverIP).KeepUntil,
+		"client on the server": server.instance.State().ReplayInfo(clientIP).KeepUntil,
+	} {
+		if held.Before(before.Add(time.Hour)) {
+			t.Errorf("%s held until %v from now, want an hour", name, held.Sub(before))
+		}
 	}
 }

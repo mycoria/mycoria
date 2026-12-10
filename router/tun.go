@@ -117,7 +117,7 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 		localPort:  srcPort,
 		remotePort: dstPort,
 	}
-	status, statusUpdate := r.checkPolicy(w, false, key, len(packetData))
+	status, statusUpdate, openedHere := r.checkPolicy(w, false, key, len(packetData))
 	// Check for similar status to reduce network clutter.
 	// Also, error pings are heavily rate limited.
 	// This ensure more reliable and stable network response.
@@ -252,6 +252,7 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 		f.ReturnToPool()
 		return
 	}
+	session.RecordTraffic(openedHere)
 }
 
 func (r *Router) respondWithError(to netip.Addr, packetData []byte, status connStatus) error {
