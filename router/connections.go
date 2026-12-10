@@ -33,6 +33,11 @@ type connStateEntry struct {
 
 type connStatus uint32
 
+// errorStatusTime is how recently another connection to the same router must
+// have been seen for the status that an error ping set on it to carry over to
+// a new connection.
+const errorStatusTime = 10 * time.Second
+
 const (
 	connStatusUnknown connStatus = iota
 	connStatusAllowed
@@ -157,7 +162,7 @@ func (r *Router) checkSimilarOutboundStatus(w *mgr.WorkerCtx, connKey connStateK
 	r.connStatesLock.RLock()
 	defer r.connStatesLock.RUnlock()
 
-	mustBeNewerThan := time.Now().Add(-errorRecvCooldown).Unix()
+	mustBeNewerThan := time.Now().Add(-errorStatusTime).Unix()
 stateSearch:
 	for key, state := range r.connStates {
 		switch {

@@ -119,7 +119,7 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 	}
 	status, statusUpdate, openedHere := r.checkPolicy(w, false, key, len(packetData))
 	// Check for similar status to reduce network clutter.
-	// Also, error pings are heavily rate limited.
+	// Also, error pings are rate limited.
 	// This ensure more reliable and stable network response.
 	if similarStatus := r.checkSimilarOutboundStatus(w, key); similarStatus != connStatusUnknown {
 		status = similarStatus

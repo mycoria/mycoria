@@ -392,6 +392,7 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 			introduceTestRouters(t, client, server)
 			clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
 			w := testWorker(t)
+			sentErrors := recordErrors(client)
 
 			// The server answers the hello and sets up its keys; the
 			// response is still under way unless the hello is answered.
@@ -419,8 +420,7 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 			case responseErr != nil:
 				t.Fatal(responseErr)
 			case test.answered:
-				// The client lost the keys, such as through a "no encryption
-				// keys" error, while the hello's cooldown runs.
+				// The client lost the keys while the hello's cooldown runs.
 				err = client.instance.State().SetEncryptionSession(serverIP, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -443,16 +443,11 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// The client has no route, so an error ping fails to send, but
-			// the error ping handler records that it tried.
 			err = client.handleIncomingTraffic(w, f)
 			if test.pending && err != nil {
 				t.Fatal(err)
 			}
-			errState := client.ErrorPing.getOrCreateState(serverIP)
-			errState.Lock()
-			_, sentNoKeys := errState.sent[pingCodeErrorNoEncryptionKeys]
-			errState.Unlock()
+			sentNoKeys := sentErrors(serverIP, pingCodeErrorNoEncryptionKeys) > 0
 			if sentNoKeys == test.pending {
 				t.Errorf("answered with \"no encryption keys\": %v, want %v", sentNoKeys, !test.pending)
 			}
@@ -516,6 +511,7 @@ func TestTrafficDuringHelloResponse(t *testing.T) {
 	introduceTestRouters(t, client, server)
 	clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
 	w := testWorker(t)
+	sentErrors := recordErrors(client)
 
 	var responseErr error
 	server.HelloPing.send = func(opts sendPingOpts) error {
@@ -579,11 +575,7 @@ func TestTrafficDuringHelloResponse(t *testing.T) {
 		}
 	}
 
-	errState := client.ErrorPing.getOrCreateState(serverIP)
-	errState.Lock()
-	_, sentNoKeys := errState.sent[pingCodeErrorNoEncryptionKeys]
-	errState.Unlock()
-	if sentNoKeys {
+	if sentErrors(serverIP, pingCodeErrorNoEncryptionKeys) > 0 {
 		t.Error("answered frames sealed with the hello's new keys with \"no encryption keys\"")
 	}
 }

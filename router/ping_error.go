@@ -3,10 +3,9 @@ package router
 import (
 	"fmt"
 	"net/netip"
-	"sync"
-	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"golang.org/x/time/rate"
 
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
@@ -14,39 +13,45 @@ import (
 )
 
 const (
-	errorPingType     = "error"
-	errorSendCooldown = 10 * time.Second
-	errorRecvCooldown = 10 * time.Second
-	errorCleanup      = 10 * time.Minute
+	errorPingType = "error"
+
+	// errorsToKnownPerSecond is how many error pings per second this router
+	// sends to routers in its router table, and errorsToUnknownPerSecond to
+	// other sources, each also in a burst. Errors answer frames, whose source
+	// is not authenticated, so the budgets bound what answering costs,
+	// whatever the frames claim: the signing, and the traffic that frames with
+	// a made-up source could reflect at others. Sources that are not in the
+	// table have a budget of their own, so that frames with made-up sources
+	// do not use up the one of the routers in the table.
+	errorsToKnownPerSecond   = 100
+	errorsToUnknownPerSecond = 10
 )
 
-// ErrorPingHandler handles announce pings.
+// ErrorPingHandler handles error pings. It takes the errors that it receives
+// without a limit per router, as they come signed and taking one again only
+// repeats its effect; it ignores only "no encryption keys" errors during a
+// hello, see Handle. It sends errors out of two budgets; see
+// errorsToKnownPerSecond.
 type ErrorPingHandler struct {
 	r *Router
+	// send sends a ping; a test can replace it.
+	send func(sendPingOpts) error
 
-	routerStates     map[netip.Addr]*routerErrorState
-	routerStatesLock sync.Mutex
+	toKnown   *rate.Limiter
+	toUnknown *rate.Limiter
 }
 
 type errCode uint8
 
-// routerErrorState is router error state.
-type routerErrorState struct {
-	sync.Mutex
-
-	sent map[errCode]time.Time
-	rcvd map[errCode]time.Time
-
-	lastActivity time.Time
-}
-
 var _ PingHandler = &ErrorPingHandler{}
 
-// NewErrorPingHandler returns a new announce ping handler.
+// NewErrorPingHandler returns a new error ping handler.
 func NewErrorPingHandler(r *Router) *ErrorPingHandler {
 	return &ErrorPingHandler{
-		r:            r,
-		routerStates: make(map[netip.Addr]*routerErrorState),
+		r:         r,
+		send:      r.sendPingMsg,
+		toKnown:   rate.NewLimiter(errorsToKnownPerSecond, errorsToKnownPerSecond),
+		toUnknown: rate.NewLimiter(errorsToUnknownPerSecond, errorsToUnknownPerSecond),
 	}
 }
 
@@ -55,74 +60,23 @@ func (h *ErrorPingHandler) Type() string {
 	return errorPingType
 }
 
-func (h *ErrorPingHandler) getOrCreateState(remote netip.Addr) *routerErrorState {
-	h.routerStatesLock.Lock()
-	defer h.routerStatesLock.Unlock()
-
-	// Check if we already have a state.
-	state, ok := h.routerStates[remote]
-	if ok {
-		// Update last activity and return.
-		state.lastActivity = time.Now()
-		return state
-	}
-
-	// Create new state, save and return.
-	state = &routerErrorState{
-		sent:         make(map[errCode]time.Time),
-		rcvd:         make(map[errCode]time.Time),
-		lastActivity: time.Now(),
-	}
-	h.routerStates[remote] = state
-	return state
-}
-
-func (h *ErrorPingHandler) maySend(errCode errCode, remote netip.Addr) bool {
-	state := h.getOrCreateState(remote)
-	state.Lock()
-	defer state.Unlock()
-
-	// Check if we have a record for this error.
-	lastSent, ok := state.sent[errCode]
-	if ok && time.Since(lastSent) < errorSendCooldown {
-		// If within cooldown, don't send again.
+// maySend returns whether the budget for errors to the router to has room,
+// and takes an error from it if so: the budget of the routers in the router
+// table, or the one of other sources. It refuses internal addresses, which no
+// router owns: pings to the router address go to every peer, so errors to
+// frames that claim it as their source would multiply.
+func (h *ErrorPingHandler) maySend(to netip.Addr) bool {
+	if m.InternalPrefix.Contains(to) {
 		return false
 	}
-
-	// If not sent or outside of cooldown, update timestamp and allow sending.
-	state.sent[errCode] = time.Now()
-	return true
-}
-
-func (h *ErrorPingHandler) mayRecv(errCode errCode, remote netip.Addr) bool {
-	state := h.getOrCreateState(remote)
-	state.Lock()
-	defer state.Unlock()
-
-	// Check if we have a record for this error.
-	lastRcvd, ok := state.rcvd[errCode]
-	if ok && time.Since(lastRcvd) < errorRecvCooldown {
-		// If within cooldown, don't receive again.
-		return false
+	if h.r.instance.State().GetSession(to) != nil {
+		return h.toKnown.Allow()
 	}
-
-	// If not received or outside of cooldown, update timestamp and allow sending.
-	state.rcvd[errCode] = time.Now()
-	return true
+	return h.toUnknown.Allow()
 }
 
 // Clean cleans any internal state of the ping handler.
 func (h *ErrorPingHandler) Clean(w *mgr.WorkerCtx) error {
-	h.routerStatesLock.Lock()
-	defer h.routerStatesLock.Unlock()
-
-	deleteOlderThan := time.Now().Add(-errorCleanup)
-	for remote, state := range h.routerStates {
-		if state.lastActivity.Before(deleteOlderThan) {
-			delete(h.routerStates, remote)
-		}
-	}
-
 	return nil
 }
 
@@ -194,11 +148,10 @@ func (h *ErrorPingHandler) SendRejected(to netip.Addr, dstIP netip.Addr, protoco
 	})
 }
 
-// Send sends a hello message to the given destination.
+// sendError sends an error ping to the given router, if its budget has room;
+// see maySend.
 func (h *ErrorPingHandler) sendError(to netip.Addr, msgType frame.MessageType, errCode errCode, data any) error {
-	// Check if we may send.
-	if !h.maySend(errCode, to) {
-		// Ignore.
+	if !h.maySend(to) {
 		return nil
 	}
 
@@ -209,7 +162,7 @@ func (h *ErrorPingHandler) sendError(to netip.Addr, msgType frame.MessageType, e
 	}
 
 	// Send error.
-	err = h.r.sendPingMsg(sendPingOpts{
+	err = h.send(sendPingOpts{
 		dst:      to,
 		msgType:  msgType,
 		pingType: errorPingType,
@@ -232,12 +185,6 @@ func (h *ErrorPingHandler) sendError(to netip.Addr, msgType frame.MessageType, e
 
 // Handle handles incoming ping frames.
 func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHeader, data []byte) error {
-	// Check if we may receive.
-	if !h.mayRecv(errCode(hdr.PingCode), f.SrcIP()) {
-		// Ignore.
-		return nil
-	}
-
 	// Handle depending on error code.
 	switch errCode(hdr.PingCode) {
 	case pingCodeErrorGeneric:
@@ -262,6 +209,16 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 		)
 
 	case pingCodeErrorNoEncryptionKeys:
+		// While a hello to the router is active, pending or just done, the
+		// error is about the keys that it replaces: a delayed one must not
+		// drop the keys that the hello sets up.
+		if h.r.HelloPing.getActive(f.SrcIP()) != nil {
+			w.Debug(
+				"ignoring no encryption keys error during hello",
+				"router", f.SrcIP(),
+			)
+			return nil
+		}
 		// Removing the encryption setting will trigger the next packet to that
 		// router to setup up new encryption keys.
 		// Error is only returned when router has no session.
