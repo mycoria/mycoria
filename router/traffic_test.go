@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
+
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/state"
@@ -324,6 +326,79 @@ func TestBadPacketReturnsFrameOnce(t *testing.T) {
 				}
 			}()
 			f.ReturnToPool()
+		})
+	}
+}
+
+// TestRejectsOnlyValidPackets checks that a router that does not handle
+// traffic rejects a packet only once it passed the integrity check, with an
+// error that names this router as the destination, as receivers require, and
+// that an invalid packet gets no error.
+func TestRejectsOnlyValidPackets(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name  string
+		valid bool
+	}{
+		{"valid", true},
+		{"for another destination", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			introduceTestRouters(t, sender, receiver)
+			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
+			client, server := testKeys(t)
+			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
+			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
+			receiver.handleTraffic.Store(false)
+			var sent []sendPingOpts
+			receiver.ErrorPing.send = func(opts sendPingOpts) error {
+				sent = append(sent, opts)
+				return nil
+			}
+
+			packetDst := receiverIP
+			if !test.valid {
+				packetDst = netip.MustParseAddr("fd00::1")
+			}
+			packet := make([]byte, 44)
+			packet[6] = 17
+			copy(packet[8:24], senderIP.AsSlice())
+			copy(packet[24:40], packetDst.AsSlice())
+			m.PutUint16(packet[42:44], 53)
+			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(sender.instance.State().GetSession(receiverIP))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = receiver.handleIncomingTraffic(testWorker(t), f)
+			if !test.valid {
+				if err == nil || len(sent) != 0 {
+					t.Fatalf("invalid packet: err %v, sent %+v, want an error and no error ping", err, sent)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sent) != 1 || sent[0].dst != senderIP || errCode(sent[0].pingCode) != pingCodeErrorRejected {
+				t.Fatalf("sent %+v, want one \"rejected\" error to the sender", sent)
+			}
+			msg := &accessDeniedMsg{}
+			err = cbor.Unmarshal(sent[0].pingData, msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if msg.DstIP != receiverIP || msg.Protocol != 17 || msg.DstPort != 53 {
+				t.Fatalf("rejected %+v, want this router's IP and the packet's port", msg)
+			}
 		})
 	}
 }

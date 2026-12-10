@@ -180,3 +180,32 @@ func TestNoKeysErrorIgnoredDuringHello(t *testing.T) {
 		})
 	}
 }
+
+// TestDeniedErrorOnlyFromDestination checks that an "access denied" or
+// "rejected" error marks this router's connections to a destination only if
+// the destination itself sends it, so that another router cannot cut this
+// router off from it.
+func TestDeniedErrorOnlyFromDestination(t *testing.T) {
+	t.Parallel()
+
+	for _, code := range []errCode{pingCodeErrorAccessDenied, pingCodeErrorRejected} {
+		r := newTestRouter(t)
+		dst := netip.MustParseAddr("fd00::1")
+		other := netip.MustParseAddr("fd00::2")
+		entry, _ := testConn(r, dst, 1000, connStatusAllowed)
+		data, err := cbor.Marshal(&accessDeniedMsg{DstIP: dst, Protocol: 6, DstPort: 443})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hdr := &PingHeader{PingType: errorPingType, PingCode: uint8(code)}
+
+		err = r.ErrorPing.Handle(testWorker(t), testPingFrame(t, other, r.instance.Identity().IP, data), hdr, data)
+		if err == nil || connStatus(entry.status.Load()) != connStatusAllowed {
+			t.Errorf("%s: took the error about a destination from another router (err: %v)", code, err)
+		}
+		err = r.ErrorPing.Handle(testWorker(t), testPingFrame(t, dst, r.instance.Identity().IP, data), hdr, data)
+		if err != nil || connStatus(entry.status.Load()) == connStatusAllowed {
+			t.Errorf("%s: did not take the error from the destination (err: %v)", code, err)
+		}
+	}
+}

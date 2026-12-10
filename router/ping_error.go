@@ -235,6 +235,12 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 		if err != nil {
 			return fmt.Errorf("unmarshal: %w", err)
 		}
+		// Only the destination itself may say that it denied or rejected a
+		// connection: any other router could otherwise cut this router off
+		// from it.
+		if msg.DstIP != f.SrcIP() {
+			return fmt.Errorf("%s error about %s from another router", errCode(hdr.PingCode), msg.DstIP)
+		}
 		if errCode(hdr.PingCode) == pingCodeErrorAccessDenied {
 			h.r.markConnectionDst(connStatusDenied, msg.DstIP, msg.Protocol, msg.DstPort)
 			w.Debug(

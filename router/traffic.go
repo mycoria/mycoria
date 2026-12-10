@@ -68,14 +68,6 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		dstPort = m.GetUint16(packetData[42:44])
 	}
 
-	// Check if handling is enabled or
-	if !r.handleTraffic.Load() {
-		if err := r.ErrorPing.SendRejected(src, dst, protocol, dstPort); err != nil {
-			return fmt.Errorf("send rejected ping: %w", err)
-		}
-		return nil
-	}
-
 	// Check integrity. The frame handler returns the frame to the pool when
 	// this returns an error.
 	switch {
@@ -87,6 +79,17 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 
 	case m.InternalPrefix.Contains(f.DstIP()):
 		return errors.New("invalid packet: dst IP is internal range")
+	}
+
+	// Check if handling is enabled. Reject only after the integrity check,
+	// so that the error names this router as the destination, as receivers
+	// require.
+	if !r.handleTraffic.Load() {
+		err := r.ErrorPing.SendRejected(src, dst, protocol, dstPort)
+		if err != nil {
+			return fmt.Errorf("send rejected ping: %w", err)
+		}
+		return nil
 	}
 	// Check policy.
 	status, _, openedHere := r.checkPolicy(w, true, connStateKey{
