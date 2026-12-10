@@ -674,21 +674,15 @@ func testSignedPing(t *testing.T, from *Router, dst netip.Addr) frame.Frame {
 	t.Helper()
 
 	id := from.instance.Identity()
-	hdrData, err := cbor.Marshal(&PingHeader{
-		PingID:    newPingID(),
-		PingType:  helloPingType,
-		FollowUp:  true,
-		AddrHash:  id.Hash,
-		KeyType:   id.Type,
-		PublicKey: id.PublicKey,
+	data, err := from.pingMessage(sendPingOpts{
+		msgType:  frame.RouterPing,
+		pingID:   newPingID(),
+		pingType: helloPingType,
+		followUp: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hdrData) > 0xFF {
-		t.Fatalf("ping header too big: %d bytes", len(hdrData))
-	}
-	data := append([]byte{1, uint8(len(hdrData))}, hdrData...) //nolint:gosec // Checked above.
 	f, err := frame.NewFrameBuilder().NewFrameV2(id.IP, dst, frame.RouterPing, nil, data, nil)
 	if err != nil {
 		t.Fatal(err)

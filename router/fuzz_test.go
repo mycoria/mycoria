@@ -2,6 +2,7 @@ package router
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/fxamacker/cbor/v2"
@@ -27,6 +28,7 @@ func FuzzPingMessages(f *testing.F) {
 		AddrHash:  addr.Hash,
 		KeyType:   addr.Type,
 		PublicKey: addr.PublicKey,
+		Easing:    1,
 	})
 	if err != nil {
 		f.Fatal(err)
@@ -35,11 +37,14 @@ func FuzzPingMessages(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	if len(hdr) > 0xFF {
+	if len(hdr) > maxPingHeaderSize {
 		f.Fatalf("ping header of %d bytes", len(hdr))
 	}
-	f.Add(addr.IP.AsSlice(), append(append([]byte{1, byte(len(hdr))}, hdr...), body...)) //nolint:gosec // The length is checked above.
-	f.Add(addr.IP.AsSlice(), []byte{1, 200, 0xa0})
+	fixed := []byte{pingVersion, 0, 0, 0}
+	m.PutUint16(fixed[2:], uint16(len(hdr))) //nolint:gosec // The length is checked above.
+	f.Add(addr.IP.AsSlice(), slices.Concat(fixed, hdr, body))
+	f.Add(addr.IP.AsSlice(), []byte{pingVersion, 0, 0, 200, 0xa0})
+	f.Add(addr.IP.AsSlice(), []byte{pingVersion, 0, 0x10, 0x01, 0xa0})
 
 	b := frame.NewFrameBuilder()
 	f.Fuzz(func(t *testing.T, srcIP, msg []byte) {
@@ -57,7 +62,7 @@ func FuzzPingMessages(f *testing.F) {
 		if err != nil {
 			return
 		}
-		pubAddr := m.PublicAddress{IP: src, Hash: hdr.AddrHash, Type: hdr.KeyType, PublicKey: hdr.PublicKey}
+		pubAddr := m.PublicAddress{IP: src, Hash: hdr.AddrHash, Type: hdr.KeyType, PublicKey: hdr.PublicKey, Easing: hdr.Easing}
 		_ = pubAddr.VerifyAddress()
 
 		body := fr.MessageData()[offset:]

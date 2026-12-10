@@ -20,11 +20,25 @@ import (
 	"github.com/mycoria/mycoria/state"
 )
 
-// Ping Msg Format V1:
-// - Version (uint8)
-// - Length of PingHeader (uint8)
-// - PingHeader ([]byte)
-// - PingBody ([]byte)
+// Ping message format, version 2:
+// - Version (uint8): 2
+// - Reserved (uint8): zero; receivers ignore it
+// - Header Length (uint16): at most maxPingHeaderSize
+// - Header ([]byte): PingHeader, CBOR
+// - Body ([]byte): CBOR, per ping type
+
+const (
+	// pingVersion is the version of the ping messages that routers send and
+	// take.
+	pingVersion = 2
+	// pingFixedSize is the size of a ping message's version, reserved byte
+	// and header length.
+	pingFixedSize = 4
+	// maxPingHeaderSize is the size of the largest ping header that a router
+	// decodes: a signed ping's header holds the sender's public key, which
+	// takes up to 2.7 KB with a post-quantum identity.
+	maxPingHeaderSize = 4096
+)
 
 // Errors.
 var (
@@ -33,7 +47,11 @@ var (
 
 var pingTypeRegex = regexp.MustCompile(`^[a-z0-9\.]+$`)
 
-// PingHeader is the header used for every ping message.
+// PingHeader is the header used for every ping message. Only signed pings
+// carry the sender's address (AddrHash, KeyType, PublicKey and Easing), from
+// which a router that does not know the sender verifies it: a sealed ping
+// opens only under keys from a key exchange that the sender signed, so its
+// receiver knows the sender already.
 type PingHeader struct {
 	PingID    uint64            `cbor:"i,omitempty" json:"i,omitempty"`
 	PingType  string            `cbor:"t,omitempty" json:"t,omitempty"`
@@ -42,6 +60,7 @@ type PingHeader struct {
 	AddrHash  crop.Hash         `cbor:"h,omitempty" json:"h,omitempty"`
 	KeyType   crop.KeyPairType  `cbor:"a,omitempty" json:"a,omitempty"`
 	PublicKey ed25519.PublicKey `cbor:"k,omitempty" json:"k,omitempty"`
+	Easing    uint64            `cbor:"e,omitempty" json:"e,omitempty"`
 }
 
 // PingHandler handles ping messages of a type.
@@ -150,31 +169,11 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 		opts.pingID = newPingID()
 	}
 
-	// Build and marshal header.
-	hdr := PingHeader{
-		PingID:    opts.pingID,
-		PingType:  opts.pingType,
-		PingCode:  opts.pingCode,
-		FollowUp:  opts.followUp,
-		AddrHash:  r.instance.Identity().Hash,
-		KeyType:   r.instance.Identity().Type,
-		PublicKey: r.instance.Identity().PublicKey,
-	}
-	hdrData, err := cbor.Marshal(&hdr)
-	if err != nil {
-		return fmt.Errorf("marshal ping header: %w", err)
-	}
-	if len(hdrData) > 0xFF {
-		return fmt.Errorf("ping header too big: %d bytes", len(hdrData))
-	}
-
 	// Build complete frame data.
-	requiredSize := 2 + len(hdrData) + len(opts.pingData)
-	frameData := make([]byte, requiredSize)
-	frameData[0] = 1
-	frameData[1] = uint8(len(hdrData))
-	copy(frameData[2:], hdrData)
-	copy(frameData[2+len(hdrData):], opts.pingData)
+	frameData, err := r.pingMessage(opts)
+	if err != nil {
+		return err
+	}
 
 	// Make frame.
 	dst := opts.dst
@@ -251,6 +250,38 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 	return nil
 }
 
+// pingMessage returns the ping message of opts: its header, with this
+// router's address in a signed ping only, and its ping data.
+func (r *Router) pingMessage(opts sendPingOpts) ([]byte, error) {
+	hdr := PingHeader{
+		PingID:   opts.pingID,
+		PingType: opts.pingType,
+		PingCode: opts.pingCode,
+		FollowUp: opts.followUp,
+	}
+	if !opts.msgType.IsEncrypted() {
+		id := r.instance.Identity()
+		hdr.AddrHash = id.Hash
+		hdr.KeyType = id.Type
+		hdr.PublicKey = id.PublicKey
+		hdr.Easing = id.Easing
+	}
+	hdrData, err := cbor.Marshal(&hdr)
+	if err != nil {
+		return nil, fmt.Errorf("marshal ping header: %w", err)
+	}
+	if len(hdrData) > maxPingHeaderSize {
+		return nil, fmt.Errorf("ping header too big: %d bytes", len(hdrData))
+	}
+
+	msg := make([]byte, pingFixedSize+len(hdrData)+len(opts.pingData))
+	msg[0] = pingVersion
+	m.PutUint16(msg[2:4], uint16(len(hdrData))) //nolint:gosec // Checked above.
+	copy(msg[pingFixedSize:], hdrData)
+	copy(msg[pingFixedSize+len(hdrData):], opts.pingData)
+	return msg, nil
+}
+
 func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err error) {
 	// Get (or create) session.
 	session := r.instance.State().GetSession(f.SrcIP())
@@ -300,6 +331,7 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 		Hash:      hdr.AddrHash,
 		Type:      hdr.KeyType,
 		PublicKey: hdr.PublicKey,
+		Easing:    hdr.Easing,
 	}
 	if err := addr.VerifyAddress(); err != nil {
 		return nil, fmt.Errorf("ping header address data invalid: %w", err)
@@ -319,17 +351,27 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 	return session, nil
 }
 
+// parsePingHeader returns the header of a ping message and the offset of its
+// body. It checks the lengths, which come from the sender, before it decodes
+// anything, and decodes no header over maxPingHeaderSize, so that a ping
+// cannot make a router decode a header of up to a frame's message.
 func parsePingHeader(f frame.Frame) (hdr *PingHeader, dataOffset int, err error) {
 	// Get header data.
 	data := f.MessageData()
-	if len(data) < 3 {
+	if len(data) < pingFixedSize {
 		return nil, 0, errors.New("not enough data")
 	}
-	hdrLen := int(data[1])
-	if len(data) < 2+hdrLen {
+	if data[0] != pingVersion {
+		return nil, 0, fmt.Errorf("unsupported ping version %d", data[0])
+	}
+	hdrLen := int(m.GetUint16(data[2:4]))
+	if hdrLen > maxPingHeaderSize {
+		return nil, 0, fmt.Errorf("ping header of %d bytes, at most %d", hdrLen, maxPingHeaderSize)
+	}
+	if len(data) < pingFixedSize+hdrLen {
 		return nil, 0, errors.New("not enough data")
 	}
-	hdrData := data[2 : hdrLen+2]
+	hdrData := data[pingFixedSize : pingFixedSize+hdrLen]
 
 	// Parse header.
 	hdr = &PingHeader{}
@@ -342,7 +384,7 @@ func parsePingHeader(f frame.Frame) (hdr *PingHeader, dataOffset int, err error)
 		return nil, 0, errors.New("invalid ping type")
 	}
 
-	return hdr, hdrLen + 2, nil
+	return hdr, pingFixedSize + hdrLen, nil
 }
 
 func newPingID() uint64 {
