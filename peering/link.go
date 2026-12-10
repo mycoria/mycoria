@@ -590,13 +590,18 @@ func (link *LinkBase) readLengthAndData(b *frame.Builder) ([]byte, error) {
 	// Check the length before using it, as it comes from the peer: a length
 	// shorter than itself would panic the plain frame's parsing, and one of
 	// just itself holds no frame. A link frame that leaves less than
-	// FrameOverhead free in the largest pooled slice is not read: its bytes
-	// would take long to skip, so the link closes.
+	// FrameOverhead free in the largest pooled slice, or before the link's
+	// keys are set up one over maxSetupLength, is not read: its bytes would
+	// take long to skip, so the link closes.
 	length := m.GetUint32(lengthBytes[:])
 	if length <= linkLengthSize {
 		return nil, fmt.Errorf("invalid data length of %d", length)
 	}
-	if length > frame.MaxPooledSliceSize-FrameOverhead {
+	limit := uint32(frame.MaxPooledSliceSize - FrameOverhead)
+	if link.encSession == nil {
+		limit = maxSetupLength
+	}
+	if length > limit {
 		return nil, fmt.Errorf("%w: link frame of %d bytes is too big", ErrNetworkReadError, length)
 	}
 	dataLen := int(length)

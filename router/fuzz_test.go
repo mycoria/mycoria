@@ -44,12 +44,12 @@ func FuzzPingMessages(f *testing.F) {
 	b := frame.NewFrameBuilder()
 	f.Fuzz(func(t *testing.T, srcIP, msg []byte) {
 		src, ok := netip.AddrFromSlice(srcIP)
-		if !ok || len(msg) == 0 || len(msg) > 10000 {
-			return // Not a frame that a builder makes.
+		if !ok {
+			return
 		}
 		fr, err := b.NewFrameV2(src, m.RouterAddress, frame.RouterPing, nil, msg, nil)
 		if err != nil {
-			t.Fatal(err)
+			return // Not a frame that a builder makes.
 		}
 		defer fr.ReturnToPool()
 

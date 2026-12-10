@@ -77,8 +77,9 @@ type FrameV2 struct {
 const (
 	frameV2HeaderSize = 48
 
-	frameV2MessageLimit  = 10000
-	frameV2AppendixLimit = 10000
+	// frameV2MessageLimit is the most message data that a frame takes: what
+	// the 16-bit message length holds once sealing added frameV2SealRoom.
+	frameV2MessageLimit = 0xFFFF - frameV2SealRoom
 
 	frameV2SwitchBlockIndex = 48
 
@@ -154,8 +155,6 @@ func (f *FrameV2) initFrame(
 		return errors.New("message data may not be empty")
 	case len(message) > frameV2MessageLimit:
 		return errors.New("message data too big")
-	case len(appendix) > frameV2AppendixLimit:
-		return errors.New("appendix data too big")
 	}
 
 	// Determine sizes.
@@ -164,8 +163,11 @@ func (f *FrameV2) initFrame(
 	if class == MessageClassSigned {
 		authRoom = frameV2SigLengthSize + frameV2SigSize
 	}
-	requiredSize := offset + frameV2HeaderSize + len(switchBlock) +
-		len(message) + authRoom + len(appendix) + overhead
+	frameSize := frameV2HeaderSize + len(switchBlock) + len(message) + authRoom + len(appendix)
+	if frameSize > MaxFrameSize {
+		return fmt.Errorf("frame of %d bytes exceeds %d", frameSize, MaxFrameSize)
+	}
+	requiredSize := offset + frameSize + overhead
 
 	// Get new pooled slice if not big enough.
 	if len(f.pooledSlice) < requiredSize {
@@ -242,8 +244,13 @@ func (f *FrameV2) initFrame(
 // the message class decides the layout.
 func (b *Builder) ParseFrameV2(data, pooledSlice []byte, dataOffset int) (*FrameV2, error) {
 	// Check the length before reading the header, which comes from the peer.
+	// A frame over MaxFrameSize is refused, as no router builds one: a
+	// router could not forward it.
 	if len(data) < frameV2HeaderSize {
 		return nil, ErrInsufficientFrameData
+	}
+	if len(data) > MaxFrameSize {
+		return nil, fmt.Errorf("%w: frame of %d bytes exceeds %d", ErrIncorrectLength, len(data), MaxFrameSize)
 	}
 	class := MessageType(data[4]).Class()
 	if class == MessageClassUnknown {
@@ -463,18 +470,18 @@ func (f *FrameV2) Clone() Frame {
 // place of its own. The copy gets a pooled slice sized for the new appendix
 // and the builder's margins, whatever slice the frame is in, so that the
 // copy can be sent on a link: a copy in a slice of the frame's size, with the
-// appendix grown into its margins, would fail to send. The frame is left as
-// it is.
+// appendix grown into its margins, would fail to send. It fails for a copy
+// over MaxFrameSize. The frame is left as it is.
 func (f *FrameV2) CloneWithAppendix(appendix []byte) (Frame, error) {
-	switch {
-	case f.appendixIndex <= 0:
+	if f.appendixIndex <= 0 {
 		return nil, errors.New("frame is not initialized")
-	case len(appendix) > frameV2AppendixLimit:
-		return nil, errors.New("appendix data too big")
+	}
+	size := f.appendixIndex + len(appendix)
+	if size > MaxFrameSize {
+		return nil, fmt.Errorf("frame of %d bytes exceeds %d", size, MaxFrameSize)
 	}
 
 	offset, overhead := f.builder.FrameMargins()
-	size := f.appendixIndex + len(appendix)
 	ps := f.builder.GetPooledSlice(offset + size + overhead)
 	if ps == nil {
 		return nil, errors.New("frame too big for slice")

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -713,18 +714,86 @@ func TestCloneWithAppendix(t *testing.T) {
 }
 
 // TestCloneWithAppendixRefuses checks that a frame is not copied with an
-// appendix over the limit, nor before it is laid out.
+// appendix that takes the copy over MaxFrameSize, which no router may parse,
+// nor before it is laid out; and that a copy of MaxFrameSize can be sent.
 func TestCloneWithAppendixRefuses(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBuilder()
 	f := newTestFrame(t, b, RouterPing)
-	_, err := f.CloneWithAppendix(make([]byte, frameV2AppendixLimit+1))
+	room := MaxFrameSize - f.appendixIndex
+	_, err := f.CloneWithAppendix(make([]byte, room+1))
 	if err == nil {
-		t.Fatal("copied a frame with an appendix over the limit")
+		t.Fatal("copied a frame over MaxFrameSize")
+	}
+	c, err := f.CloneWithAppendix(make([]byte, room))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.FrameDataWithMargins(testOffset, testOverhead)
+	if err != nil {
+		t.Fatalf("copy of MaxFrameSize cannot be sent: %v", err)
 	}
 	_, err = (&FrameV2{builder: b}).CloneWithAppendix(testAppendix)
 	if err == nil {
 		t.Fatal("copied a frame that is not laid out")
+	}
+}
+
+// TestFrameSizeLimits checks that a frame of MaxFrameSize is built, sent and
+// parsed, and that a larger one is neither built nor parsed, so that no
+// router takes a frame that it could not forward; and that a sealed frame
+// with a message of config.MaxTunMTU, the largest packet of a tun device, is
+// built and sealed with every suite, and a larger message refused, so that
+// the config's bound on the MTU and the frame's on the message agree.
+func TestFrameSizeLimits(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+	fixed := frameV2HeaderSize + frameV2SigLengthSize + frameV2SigSize + len(testData)
+	largest, err := b.NewFrameV2(testSrc, testDst, RouterPing, nil, testData, make([]byte, MaxFrameSize-fixed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = largest.Sign(testKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(largest.data) != MaxFrameSize {
+		t.Fatalf("frame of %d bytes, want %d", len(largest.data), MaxFrameSize)
+	}
+	transfer(t, largest).ReturnToPool()
+	_, err = b.NewFrameV2(testSrc, testDst, RouterPing, nil, testData, make([]byte, MaxFrameSize-fixed+1))
+	if err == nil {
+		t.Fatal("built a frame over MaxFrameSize")
+	}
+
+	data, err := largest.FrameDataWithMargins(0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := append(slices.Clone(data), 0)
+	_, err = b.ParseFrameV2(over, nil, 0)
+	if !errors.Is(err, ErrIncorrectLength) {
+		t.Fatalf("parsed a frame over MaxFrameSize: %v", err)
+	}
+	largest.ReturnToPool()
+
+	packet := bytes.Repeat([]byte{0x60}, config.MaxTunMTU)
+	for _, suite := range []string{m.LegacySuite, "LiteV1", "SolidV1"} {
+		f, err := b.NewFrameV2(testSrc, testDst, NetworkTraffic, testSwitchBlock, packet, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", suite, err)
+		}
+		err = f.seal(newKnownSession(t, suite, testSrc, testDst), false)
+		if err != nil {
+			t.Fatalf("%s: seal the largest packet: %v", suite, err)
+		}
+		transfer(t, f).ReturnToPool()
+		f.ReturnToPool()
+	}
+	_, err = b.NewFrameV2(testSrc, testDst, NetworkTraffic, nil, append(packet, 0x60), nil)
+	if err == nil {
+		t.Fatal("built a frame with a message over config.MaxTunMTU")
 	}
 }

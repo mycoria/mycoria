@@ -13,6 +13,7 @@ type Builder struct {
 	fiveKBytePool      sync.Pool
 	nineKBytePool      sync.Pool
 	sixtyFiveKBytePool sync.Pool
+	maxFrameBytePool   sync.Pool
 
 	framePool sync.Pool
 
@@ -22,16 +23,24 @@ type Builder struct {
 }
 
 const (
-	fiveHByteSize      = 500 + 100
-	fifteenHByteSize   = 1500 + 100
-	fiveKByteSize      = 5000 + 100
-	nineKByteSize      = 9500 + 100
-	sixtyFiveKByteSize = 65535 + 40 + 100 // Max IPv6 packet size + IPv6 header
+	fiveHByteSize    = 500 + 100
+	fifteenHByteSize = 1500 + 100
+	fiveKByteSize    = 5000 + 100
+	nineKByteSize    = 9500 + 100
+	// sixtyFiveKByteSize holds a sealed frame with the largest message and
+	// switch block, with the largest margins.
+	sixtyFiveKByteSize = frameV2HeaderSize + 0xFF + 0xFFFF + 2*maxFrameMargin
+	// maxFrameByteSize holds the largest frame, with the largest margins.
+	maxFrameByteSize = MaxFrameSize + 2*maxFrameMargin
 )
+
+// maxFrameMargin is the largest margin, before or after a frame, that
+// SetFrameMargins sets.
+const maxFrameMargin = 100
 
 // MaxPooledSliceSize is the size of the largest pooled slices: GetPooledSlice
 // returns nil for a larger size.
-const MaxPooledSliceSize = sixtyFiveKByteSize
+const MaxPooledSliceSize = maxFrameByteSize
 
 // NewFrameBuilder returns a new frame builder.
 func NewFrameBuilder() *Builder {
@@ -50,6 +59,9 @@ func NewFrameBuilder() *Builder {
 		},
 		sixtyFiveKBytePool: sync.Pool{
 			New: func() any { return make([]byte, sixtyFiveKByteSize) },
+		},
+		maxFrameBytePool: sync.Pool{
+			New: func() any { return make([]byte, maxFrameByteSize) },
 		},
 	}
 	// Set pools with self-reference.
@@ -73,6 +85,8 @@ func (b *Builder) GetPooledSlice(minSize int) (pooledSlice []byte) {
 		return b.nineKBytePool.Get().([]byte) //nolint:forcetypeassert
 	case minSize <= sixtyFiveKByteSize:
 		return b.sixtyFiveKBytePool.Get().([]byte) //nolint:forcetypeassert
+	case minSize <= maxFrameByteSize:
+		return b.maxFrameBytePool.Get().([]byte) //nolint:forcetypeassert
 	default:
 		// Required min size cannot be satisfied.
 		return nil
@@ -100,6 +114,8 @@ func (b *Builder) ReturnPooledSlice(pooledSlice []byte) {
 		b.nineKBytePool.Put(pooledSlice) //nolint:staticcheck
 	case sixtyFiveKByteSize:
 		b.sixtyFiveKBytePool.Put(pooledSlice) //nolint:staticcheck
+	case maxFrameByteSize:
+		b.maxFrameBytePool.Put(pooledSlice) //nolint:staticcheck
 	default:
 		// Provided slice does not match any pools.
 	}
@@ -111,12 +127,12 @@ func (b *Builder) FrameMargins() (offset, overhead int) {
 }
 
 // SetFrameMargins sets new required margins for new frames.
-// Values must be between 0 and 100 (inclusive).
+// Values must be between 0 and maxFrameMargin (inclusive).
 func (b *Builder) SetFrameMargins(offset, overhead int) {
-	if offset >= 0 && offset <= 100 {
+	if offset >= 0 && offset <= maxFrameMargin {
 		b.offset.Store(int32(offset))
 	}
-	if overhead >= 0 && overhead <= 100 {
+	if overhead >= 0 && overhead <= maxFrameMargin {
 		b.overhead.Store(int32(overhead))
 	}
 }

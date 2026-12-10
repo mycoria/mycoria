@@ -104,6 +104,9 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 		return nil, fmt.Errorf("system.tunName %q is invalid - it may only contain A-z and 0-9", c.System.TunName)
 	}
 	if c.System.TunMTU != 0 {
+		if c.System.TunMTU < MinTunMTU || c.System.TunMTU > MaxTunMTU {
+			return nil, fmt.Errorf("system.tunMTU %d is invalid - it must be from %d to %d", c.System.TunMTU, MinTunMTU, MaxTunMTU)
+		}
 		c.SetTunMTU(c.System.TunMTU)
 	}
 	err := checkSuites("router.encryptionSuites", c.Router.EncryptionSuites)

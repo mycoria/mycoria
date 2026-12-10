@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"slices"
 	"testing"
 
@@ -121,5 +122,36 @@ func TestNetworkSize(t *testing.T) {
 	_, err := Store{Router: Router{NetworkSize: -1}}.parse(true)
 	if err == nil {
 		t.Error("negative router.networkSize accepted")
+	}
+}
+
+// TestTunMTUBounds checks that the config refuses a tun MTU below IPv6's
+// minimum, which a tun device of IPv6 packets cannot use, or above
+// MaxTunMTU, whose largest packets no frame holds, and takes one between
+// them; and that no MTU set means DefaultTunMTU.
+func TestTunMTUBounds(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		mtu  int
+		want int
+	}{
+		{mtu: 0, want: DefaultTunMTU},
+		{mtu: MinTunMTU, want: MinTunMTU},
+		{mtu: MaxTunMTU, want: MaxTunMTU},
+		{mtu: MinTunMTU - 1},
+		{mtu: MaxTunMTU + 1},
+		{mtu: -1},
+		{mtu: math.MaxInt},
+	} {
+		c, err := Store{System: System{TunMTU: tt.mtu}}.parse(true)
+		switch {
+		case tt.want == 0 && err == nil:
+			t.Errorf("MTU %d: taken", tt.mtu)
+		case tt.want != 0 && err != nil:
+			t.Errorf("MTU %d: %v", tt.mtu, err)
+		case tt.want != 0 && c.TunMTU() != tt.want:
+			t.Errorf("MTU %d: got %d, want %d", tt.mtu, c.TunMTU(), tt.want)
+		}
 	}
 }

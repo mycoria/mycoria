@@ -11,6 +11,14 @@ import (
 const (
 	// V2 is frame version 2.
 	V2 = 2
+
+	// MaxFrameSize is the most bytes that a frame takes, from its header to
+	// the end of its appendix: room for an announcement with 16 hop
+	// attachments of routers with post-quantum identities, of up to about
+	// 7.6 KB each. A link seals a frame as one crop session message, which
+	// holds at most 2¹⁸ - 16 bytes, with the link frame's 12-byte header as
+	// additional data.
+	MaxFrameSize = 1<<18 - 16 - 12
 )
 
 // Errors.

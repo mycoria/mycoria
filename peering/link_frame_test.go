@@ -2,6 +2,7 @@ package peering
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -233,6 +234,61 @@ func TestLinkForwardsBetweenCiphers(t *testing.T) {
 	}
 }
 
+// TestLinkCarriesLargestFrame checks that a link of every suite carries a
+// frame of frame.MaxFrameSize, which takes the most that crop seals in one
+// message with the link frame's header, so that a router can send every frame
+// that it may build or forward.
+func TestLinkCarriesLargestFrame(t *testing.T) {
+	t.Parallel()
+
+	inst := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(inst, nil)
+	b := inst.FrameBuilder()
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+	for _, suite := range []string{m.LegacySuite, liteV1, solidV1} {
+		c1, c2 := net.Pipe()
+		from := newLinkBase(c1, nil, true, p)
+		to := newLinkBase(c2, nil, false, p)
+		from.encSession, to.encSession = newTestLinkSessions(t, suite)
+
+		message := []byte("largest")
+		f, err := b.NewFrameV2(testRouterA, testRouterB, frame.RouterPing, nil, message, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Sign(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := f.FrameDataWithMargins(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendix := bytes.Repeat([]byte{0x55}, frame.MaxFrameSize-len(data))
+		largest, err := f.CloneWithAppendix(appendix)
+		if err != nil {
+			t.Fatalf("%s: %v", suite, err)
+		}
+		errs := make(chan error, 1)
+		go func() { errs <- from.writeFrame(largest) }()
+		received, err := to.readFrame(b)
+		if err != nil {
+			t.Fatalf("%s: read: %v", suite, err)
+		}
+		err = <-errs
+		if err != nil {
+			t.Fatalf("%s: write: %v", suite, err)
+		}
+		if !bytes.Equal(received.AppendixData(), appendix) {
+			t.Fatalf("%s: received frame differs", suite)
+		}
+		received.ReturnToPool()
+		f.ReturnToPool()
+		_ = c1.Close()
+		_ = c2.Close()
+	}
+}
+
 // TestLinkCloseBurnsKeys checks that a link burns its keys when it closes, so
 // that the keys of a closed link do not stay usable.
 func TestLinkCloseBurnsKeys(t *testing.T) {
@@ -254,9 +310,11 @@ func TestLinkCloseBurnsKeys(t *testing.T) {
 // starts with, which comes from the peer before anything is authenticated: a
 // length that holds no frame is refused, as the plain frame's parsing would
 // slice past a shorter one; a link frame that fills the largest pooled slice
-// but for FrameOverhead is read in full, with room for FrameOverhead after it;
+// but for FrameOverhead is read in full, with room for FrameOverhead after it,
 // and a longer one closes the link, as no pooled slice holds it with that
-// room.
+// room; and before the link's keys are set up, a link frame over
+// maxSetupLength closes the link, so that a connection that never
+// authenticates cannot make the router hold a slice for the largest frame.
 func TestReadLinkFrameLength(t *testing.T) {
 	t.Parallel()
 
@@ -265,6 +323,7 @@ func TestReadLinkFrameLength(t *testing.T) {
 	largest := uint32(frame.MaxPooledSliceSize - FrameOverhead)
 	for _, tt := range []struct {
 		length   uint32
+		keys     bool
 		wantRead bool
 		wantErr  error
 	}{
@@ -272,31 +331,44 @@ func TestReadLinkFrameLength(t *testing.T) {
 		{length: linkLengthSize - 1},
 		{length: linkLengthSize},
 		{length: linkLengthSize + 1, wantRead: true},
-		{length: largest, wantRead: true},
-		{length: largest + 1, wantErr: ErrNetworkReadError},
-		{length: ^uint32(0), wantErr: ErrNetworkReadError},
+		{length: maxSetupLength, wantRead: true},
+		{length: maxSetupLength + 1, wantErr: ErrNetworkReadError},
+		{length: maxSetupLength + 1, keys: true, wantRead: true},
+		{length: largest, keys: true, wantRead: true},
+		{length: largest + 1, keys: true, wantErr: ErrNetworkReadError},
+		{length: ^uint32(0), keys: true, wantErr: ErrNetworkReadError},
 	} {
 		c1, c2 := net.Pipe()
 		link := newLinkBase(c1, nil, false, p)
-		sent := make([]byte, linkLengthSize)
-		if tt.wantRead {
-			sent = bytes.Repeat([]byte{0x55}, int(tt.length))
+		if tt.keys {
+			link.encSession, _ = newTestLinkSessions(t, solidV1)
 		}
+		// Send the whole link frame where it fits a pooled slice, so that a
+		// link frame read past a bound shows as read rather than as a
+		// reader waiting for more; then close, so that no reader waits.
+		size := linkLengthSize
+		if tt.length > linkLengthSize && tt.length <= largest+1 {
+			size = int(tt.length)
+		}
+		sent := bytes.Repeat([]byte{0x55}, size)
 		m.PutUint32(sent, tt.length)
-		go func() { _, _ = c2.Write(sent) }()
+		go func() {
+			_, _ = c2.Write(sent)
+			_ = c2.Close()
+		}()
 
 		data, err := link.readLengthAndData(inst.FrameBuilder())
 		_ = c1.Close()
 		_ = c2.Close()
 		switch {
 		case tt.wantRead && err != nil:
-			t.Fatalf("length %d: %s", tt.length, err)
+			t.Fatalf("length %d, keys %v: %s", tt.length, tt.keys, err)
 		case tt.wantRead && (!bytes.Equal(data, sent) || cap(data) < len(data)+FrameOverhead):
-			t.Fatalf("length %d: read %d bytes with room for %d", tt.length, len(data), cap(data)-len(data))
+			t.Fatalf("length %d, keys %v: read %d bytes with room for %d", tt.length, tt.keys, len(data), cap(data)-len(data))
 		case !tt.wantRead && err == nil:
-			t.Fatalf("length %d: read", tt.length)
+			t.Fatalf("length %d, keys %v: read", tt.length, tt.keys)
 		case tt.wantErr != nil && !errors.Is(err, tt.wantErr):
-			t.Fatalf("length %d: got %v, want %v", tt.length, err, tt.wantErr)
+			t.Fatalf("length %d, keys %v: got %v, want %v", tt.length, tt.keys, err, tt.wantErr)
 		}
 	}
 }
@@ -305,7 +377,7 @@ func TestReadLinkFrameLength(t *testing.T) {
 // pooled slice that it read a link frame into, which clears it, on every
 // error: a read that breaks off, a link frame that does not open, and a frame
 // that does not parse, opened or plain. Otherwise every invalid link frame
-// that a peer sends costs a new slice of up to 64 KiB, and the plaintext of
+// that a peer sends costs a new slice of up to 256 KiB, and the plaintext of
 // one that opened stays in memory until the garbage collector frees it.
 func TestReadFrameReturnsPooledSlice(t *testing.T) {
 	t.Parallel()

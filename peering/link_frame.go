@@ -51,6 +51,12 @@ const (
 	// plainFrameOffset is the offset of a frame in a link frame that is not
 	// encrypted.
 	plainFrameOffset = linkLengthSize
+	// maxSetupLength is the longest link frame that a link reads before its
+	// keys are set up, so that a connection that never authenticates cannot
+	// make the router hold a slice for the largest frame. The setup messages
+	// stay well under it, also with a post-quantum identity and 16 key
+	// exchange offers of post-quantum suites.
+	maxSetupLength = 1 << 16
 )
 
 var (

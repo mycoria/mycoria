@@ -18,6 +18,12 @@ import (
 const (
 	announcePingType = "announce"
 	announceInterval = 5 * time.Minute
+
+	// maxAnnounceHops is the most routers that forward an announcement, each
+	// adding a hop attachment: it bounds the signatures that a router checks
+	// per announcement, and keeps an announcement of routers with
+	// post-quantum identities within frame.MaxFrameSize.
+	maxAnnounceHops = 16
 )
 
 var errAnnouncementIsLooping = errors.New("announcement is looping")
@@ -206,6 +212,12 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingH
 		return nil
 	}
 
+	// Never forward an announcement that the next router would refuse, as
+	// this router's attachment takes it over maxAnnounceHops.
+	if len(hops) >= maxAnnounceHops {
+		return nil
+	}
+
 	// Select peers to forward to.
 	var forwardTo []peering.Link
 	if f.DstIP() == m.RouterAddress {
@@ -325,15 +337,9 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 	hops := make([]m.SwitchHop, 0, 10) // TODO: Can we estimate this better?
 	apx := f.AppendixData()
 	signingContext := h.signingContext(f)
-	for i := 1; i <= 100; i++ {
-		// Check if there is data left.
-		if len(apx) == 0 {
-			break
-		}
-
-		// Stop at some point.
-		if i == 100 {
-			return nil, nil, errors.New("max recursion of 100 reached")
+	for i := 1; len(apx) > 0; i++ {
+		if i > maxAnnounceHops {
+			return nil, nil, fmt.Errorf("announcement with more than %d hops", maxAnnounceHops)
 		}
 
 		// Check size of appendix data.
