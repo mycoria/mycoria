@@ -188,19 +188,27 @@ func (r *Router) frameHandler(w *mgr.WorkerCtx) error {
 	for {
 		select {
 		case f := <-r.input:
-			if err := r.handleFrame(w, f); err != nil {
-				w.Debug(
-					"failed to handle frame",
-					"router", f.SrcIP(),
-					"dst", f.DstIP(),
-					"msgtype", f.MessageType(),
-					"err", err,
-				)
-				f.ReturnToPool()
-			}
+			r.handleFrameOrDrop(w, f)
 		case <-w.Done():
 			return nil
 		}
+	}
+}
+
+// handleFrameOrDrop handles the frame, and returns it to the pool if that
+// fails: handlers return a frame to the pool themselves only when they handle
+// it without an error.
+func (r *Router) handleFrameOrDrop(w *mgr.WorkerCtx, f frame.Frame) {
+	err := r.handleFrame(w, f)
+	if err != nil {
+		w.Debug(
+			"failed to handle frame",
+			"router", f.SrcIP(),
+			"dst", f.DstIP(),
+			"msgtype", f.MessageType(),
+			"err", err,
+		)
+		f.ReturnToPool()
 	}
 }
 

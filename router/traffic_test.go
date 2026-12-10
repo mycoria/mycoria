@@ -1,6 +1,7 @@
 package router
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -239,5 +240,90 @@ func TestUnknownSenderAddedSinceGetsNoError(t *testing.T) {
 	}
 	if len(sent) != 0 {
 		t.Fatalf("answered a router that has an entry: %+v", sent)
+	}
+}
+
+// TestBadPacketReturnsFrameOnce checks that a packet that fails the checks of
+// incoming traffic is returned to the frame pool once, by the frame handler,
+// so that a router cannot make the frame handler panic with such packets.
+func TestBadPacketReturnsFrameOnce(t *testing.T) {
+	t.Parallel()
+
+	other := netip.MustParseAddr("fd00::1")
+	for _, test := range []struct {
+		name string
+		// src and dst are the packet's, if not the routers'.
+		src, dst  netip.Addr
+		denied    bool
+		errorFail bool
+	}{
+		{"src does not match", other, netip.Addr{}, false, false},
+		{"dst does not match", netip.Addr{}, other, false, false},
+		{"denied and the error fails to send", netip.Addr{}, netip.Addr{}, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			introduceTestRouters(t, sender, receiver)
+			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
+			client, server := testKeys(t)
+			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
+			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
+			receiver.ErrorPing.send = func(sendPingOpts) error {
+				if test.errorFail {
+					return errors.New("send failed")
+				}
+				return nil
+			}
+			if test.denied {
+				entry := &connStateEntry{inbound: true, notify: make(chan connStatus)}
+				entry.status.Store(uint32(connStatusDenied))
+				receiver.setConnState(connStateKey{
+					localIP:    receiverIP,
+					remoteIP:   senderIP,
+					protocol:   17,
+					localPort:  53,
+					remotePort: 1000,
+				}, entry)
+			}
+
+			src, dst := senderIP, receiverIP
+			if test.src.IsValid() {
+				src = test.src
+			}
+			if test.dst.IsValid() {
+				dst = test.dst
+			}
+			packet := make([]byte, 44)
+			packet[6] = 17
+			copy(packet[8:24], src.AsSlice())
+			copy(packet[24:40], dst.AsSlice())
+			m.PutUint16(packet[40:42], 1000)
+			m.PutUint16(packet[42:44], 53)
+			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(sender.instance.State().GetSession(receiverIP))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						t.Fatalf("frame handler panicked: %v", p)
+					}
+				}()
+				receiver.handleFrameOrDrop(testWorker(t), f)
+			}()
+			defer func() {
+				if recover() == nil {
+					t.Fatal("frame handler did not return the frame to the pool")
+				}
+			}()
+			f.ReturnToPool()
+		})
 	}
 }

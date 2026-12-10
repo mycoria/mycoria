@@ -76,18 +76,16 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		return nil
 	}
 
-	// Check integrity.
+	// Check integrity. The frame handler returns the frame to the pool when
+	// this returns an error.
 	switch {
 	case src != f.SrcIP():
-		f.ReturnToPool()
 		return errors.New("invalid packet: src IPs do not match")
 
 	case dst != f.DstIP():
-		f.ReturnToPool()
 		return errors.New("invalid packet: dst IPs do not match")
 
 	case m.InternalPrefix.Contains(f.DstIP()):
-		f.ReturnToPool()
 		return errors.New("invalid packet: dst IP is internal range")
 	}
 	// Check policy.
@@ -100,11 +98,11 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 	}, len(packetData))
 	if status != connStatusAllowed {
 		// Packet may not be received.
-		f.ReturnToPool()
-		if err := r.ErrorPing.SendAccessDenied(src, dst, protocol, dstPort); err != nil {
+		err := r.ErrorPing.SendAccessDenied(src, dst, protocol, dstPort)
+		if err != nil {
 			return fmt.Errorf("send access denied ping: %w", err)
 		}
-
+		f.ReturnToPool()
 		return nil
 	}
 
