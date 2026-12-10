@@ -140,3 +140,104 @@ func testKeys(t *testing.T) (client, server *state.EncryptionSession) {
 	}
 	return client, server
 }
+
+// TestUnknownSenderGetsNoKeysError checks that a sealed frame from a router
+// that this router does not know is answered with a signed "no encryption
+// keys" error, which a router without keys for this router can verify, so
+// that a router that this router forgot, as after a restart, drops the keys
+// that it would otherwise use as long as it sends; and that it is not
+// answered while a hello to that router is pending, whose response sets up
+// the keys.
+func TestUnknownSenderGetsNoKeysError(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		pending bool
+	}{
+		{"unknown", false},
+		{"unknown with a hello pending", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
+			err := sender.instance.State().AddRouter(&receiver.instance.Identity().PublicAddress, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, _ := testKeys(t)
+			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
+			if test.pending {
+				receiver.HelloPing.setActive(senderIP, &helloPingState{
+					notify:  make(chan struct{}),
+					expires: time.Now().Add(helloTimeout),
+				})
+			}
+			var sent []sendPingOpts
+			receiver.ErrorPing.send = func(opts sendPingOpts) error {
+				sent = append(sent, opts)
+				return nil
+			}
+			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, make([]byte, 44), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(sender.instance.State().GetSession(receiverIP))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = receiver.handleIncomingTraffic(testWorker(t), f)
+			if err == nil {
+				t.Fatal("accepted a frame from an unknown router")
+			}
+			if test.pending {
+				if len(sent) != 0 {
+					t.Fatalf("answered while a hello is pending: %+v", sent)
+				}
+				return
+			}
+			if len(sent) != 1 || sent[0].dst != senderIP || sent[0].msgType != frame.RouterPing ||
+				errCode(sent[0].pingCode) != pingCodeErrorNoEncryptionKeys {
+				t.Fatalf("sent %+v, want one signed \"no encryption keys\" error to the sender", sent)
+			}
+			err = sender.ErrorPing.Handle(testWorker(t),
+				testPingFrame(t, receiverIP, senderIP, sent[0].pingData),
+				&PingHeader{PingType: errorPingType, PingCode: sent[0].pingCode}, sent[0].pingData,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sender.instance.State().GetSession(receiverIP).Encryption().IsSetUp() {
+				t.Fatal("the sender kept its keys for the router that forgot it")
+			}
+		})
+	}
+}
+
+// TestUnknownSenderAddedSinceGetsNoError checks that answerUnknownSender sends
+// no "no encryption keys" error to a router that has an entry by the time it
+// answers, as when a hello response from the router was handled after its
+// frame found no entry, so that the router keeps the keys that the response
+// set up.
+func TestUnknownSenderAddedSinceGetsNoError(t *testing.T) {
+	t.Parallel()
+
+	sender, receiver := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, sender, receiver)
+	var sent []sendPingOpts
+	receiver.ErrorPing.send = func(opts sendPingOpts) error {
+		sent = append(sent, opts)
+		return nil
+	}
+
+	err := receiver.answerUnknownSender(sender.instance.Identity().IP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("answered a router that has an entry: %+v", sent)
+	}
+}

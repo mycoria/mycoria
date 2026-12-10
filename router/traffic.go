@@ -16,6 +16,10 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 	// Get session.
 	session := r.instance.State().GetSession(f.SrcIP())
 	if session == nil {
+		err := r.answerUnknownSender(f.SrcIP())
+		if err != nil {
+			return fmt.Errorf("unknown src router %s: send error ping no encryption keys: %w", f.SrcIP(), err)
+		}
 		return fmt.Errorf("unknown src router: %s", f.SrcIP())
 	}
 
@@ -117,6 +121,20 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		}
 	}
 	return nil
+}
+
+// answerUnknownSender answers a sealed frame from src, which has no entry in
+// the router table, with "no encryption keys". A router that this router
+// forgot, as after a restart, may still send with the keys that they set up
+// before, and never drop them while it sends; the error makes it set up new
+// ones. It sends none while a hello to src is pending, whose response sets
+// them up, and none if src has an entry after the hello: a response handled
+// since added it, and set up the keys that the frame may use.
+func (r *Router) answerUnknownSender(src netip.Addr) error {
+	if r.HelloPing.pending(src) || r.instance.State().GetSession(src) != nil {
+		return nil
+	}
+	return r.ErrorPing.SendNoEncryptionKeys(src)
 }
 
 func (r *Router) cleanConnStatesWorker(w *mgr.WorkerCtx) error {
