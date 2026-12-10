@@ -1,15 +1,21 @@
 package router
 
 import (
-	"context"
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
+	"github.com/mycoria/crop"
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/state"
 )
 
 // TODO: Unit test announce ping. Requires quite some setup to do.
@@ -105,6 +111,43 @@ import (
 // 	return stub.RouterStub.(*Router).Table()
 // }
 
+// identityType is a suite and the key pair type of its identities.
+type identityType struct {
+	suite  string
+	kpType crop.KeyPairType
+}
+
+// identityTypes returns the suites that routers support, sorted by name, with
+// the key pair types of their identities, so that the tests that run every
+// identity key pair type also run those of a suite that is added.
+func identityTypes(t *testing.T) []identityType {
+	t.Helper()
+
+	names := m.SuiteNames()
+	types := make([]identityType, 0, len(names))
+	for _, name := range names {
+		suite, ok := m.GetSuite(name)
+		if !ok {
+			t.Fatalf("suite %s unknown", name)
+		}
+		types = append(types, identityType{suite: name, kpType: suite.KeyPairType()})
+	}
+	return types
+}
+
+// newTestIdentity returns a new identity with a key of the key pair type
+// kpType, and an address in BaseNetPrefix, which takes one key and a few
+// hundred digests to find, so that it is generated fast for every type.
+func newTestIdentity(t *testing.T, kpType crop.KeyPairType) *m.Address {
+	t.Helper()
+
+	id, _, err := m.GenerateRoutableAddressOfType(t.Context(), kpType, []netip.Prefix{m.BaseNetPrefix}, nil, 0xFFFF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 // testAnnouncement returns an announcement from origin with a hop attachment
 // of each of the forwarders, the first one added first, signed as forwarding
 // routers sign them, and its ping body.
@@ -148,40 +191,57 @@ func testAnnouncement(t *testing.T, receiver *Router, origin *m.Address, forward
 // TestAnnouncementHops checks that a router takes an announcement with a hop
 // attachment of each of maxAnnounceHops routers, and adds those routers to
 // its table, and refuses one with more, so that an announcement makes a
-// router check at most maxAnnounceHops attachment signatures.
+// router check at most maxAnnounceHops attachment signatures: from origins
+// with identities of both key pair types that sign frames, with hops of
+// every identity key pair type in turn, so that routers of every suite
+// forward announcements, and with hops of the type with the largest keys and
+// signatures, whose announcements must fit a frame.
 func TestAnnouncementHops(t *testing.T) {
 	t.Parallel()
 
-	newID := func() *m.Address {
-		id, _, err := m.GeneratePrivacyAddress(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return id
+	types := identityTypes(t)
+	every := make([]crop.KeyPairType, 0, len(types))
+	for _, it := range types {
+		every = append(every, it.kpType)
 	}
-	receiver := newTestRouter(t)
-	origin := newID()
-	forwarders := make([]*m.Address, maxAnnounceHops+1)
-	for i := range forwarders {
-		forwarders[i] = newID()
-	}
-	for _, n := range []int{0, 1, maxAnnounceHops, maxAnnounceHops + 1} {
-		f, body := testAnnouncement(t, receiver, origin, forwarders[:n])
-		_, hops, err := receiver.AnnouncePing.parseAnnouncePing(f, body)
-		switch {
-		case n > maxAnnounceHops && err == nil:
-			t.Errorf("%d hops: taken", n)
-		case n <= maxAnnounceHops && err != nil:
-			t.Errorf("%d hops: %v", n, err)
-		case n <= maxAnnounceHops && len(hops) != n:
-			t.Errorf("%d hops: parsed %d", n, len(hops))
-		}
-		for _, id := range forwarders[:min(n, maxAnnounceHops)] {
-			if receiver.instance.State().GetSession(id.IP) == nil {
-				t.Errorf("%d hops: router of a hop not added", n)
+	classic, lite, solid := crop.KeyPairTypeEd25519, crop.KeyPairTypeMLDSA65Ed25519, crop.KeyPairTypeMLDSA87ECDSAP521
+	for _, tt := range []struct {
+		name   string
+		origin crop.KeyPairType
+		hops   []crop.KeyPairType // in turn
+	}{
+		{name: "ClassicV1", origin: classic, hops: []crop.KeyPairType{classic}},
+		{name: "every type", origin: classic, hops: every},
+		{name: "largest", origin: lite, hops: []crop.KeyPairType{solid}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			receiver := newTestRouter(t)
+			origin := newTestIdentity(t, tt.origin)
+			forwarders := make([]*m.Address, maxAnnounceHops+1)
+			for i := range forwarders {
+				forwarders[i] = newTestIdentity(t, tt.hops[i%len(tt.hops)])
 			}
-		}
-		f.ReturnToPool()
+			for _, n := range []int{0, 1, maxAnnounceHops, maxAnnounceHops + 1} {
+				f, body := testAnnouncement(t, receiver, origin, forwarders[:n])
+				_, hops, err := receiver.AnnouncePing.parseAnnouncePing(f, body)
+				switch {
+				case n > maxAnnounceHops && err == nil:
+					t.Errorf("%d hops: taken", n)
+				case n <= maxAnnounceHops && err != nil:
+					t.Errorf("%d hops: %v", n, err)
+				case n <= maxAnnounceHops && len(hops) != n:
+					t.Errorf("%d hops: parsed %d", n, len(hops))
+				}
+				for _, id := range forwarders[:min(n, maxAnnounceHops)] {
+					if receiver.instance.State().GetSession(id.IP) == nil {
+						t.Errorf("%d hops: router of a hop not added", n)
+					}
+				}
+				f.ReturnToPool()
+			}
+		})
 	}
 }
 
@@ -192,58 +252,169 @@ func TestAnnouncementHops(t *testing.T) {
 // as any node can make up such an attachment; for a router in the table, the
 // attachment verifies with the key in the table, so that an attachment that
 // claims the router's IP with another key, and is signed with that key, is
-// refused too.
+// refused too; for hop routers of every identity key pair type.
 func TestAnnouncementWithBadHopSignature(t *testing.T) {
 	t.Parallel()
 
-	newID := func() *m.Address {
-		id, _, err := m.GeneratePrivacyAddress(context.Background())
+	for _, it := range identityTypes(t) {
+		for _, tt := range []struct {
+			name    string
+			known   bool
+			otherID bool
+		}{
+			{name: "unknown router"},
+			{name: "unknown router's IP with another key", otherID: true},
+			{name: "known router", known: true},
+			{name: "known router's IP with another key", known: true, otherID: true},
+		} {
+			t.Run(it.suite+" "+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				testBadHopSignature(t, it.kpType, tt.known, tt.otherID)
+			})
+		}
+	}
+}
+
+// testBadHopSignature checks that an announcement with a hop attachment
+// whose signature does not come from the hop's router, of the key pair type
+// kpType, is refused; see TestAnnouncementWithBadHopSignature.
+func testBadHopSignature(t *testing.T, kpType crop.KeyPairType, known, otherID bool) {
+	t.Helper()
+
+	receiver := newTestRouter(t)
+	origin, hop := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, kpType)
+	if known {
+		err := receiver.instance.State().AddRouter(&hop.PublicAddress, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return id
+	}
+	signer := hop
+	if otherID {
+		other := newTestIdentity(t, kpType)
+		signer = &m.Address{PublicAddress: other.PublicAddress, KeyPair: other.KeyPair}
+		signer.IP = hop.IP
+	}
+	f, body := testAnnouncement(t, receiver, origin, []*m.Address{signer})
+	defer f.ReturnToPool()
+	if !otherID {
+		apx := f.AppendixData()
+		apx[len(apx)-1] ^= 1
+	}
+
+	_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body)
+	if err == nil {
+		t.Fatal("announcement taken")
+	}
+	if !known && receiver.instance.State().GetSession(hop.IP) != nil {
+		t.Fatal("router of a hop with a bad signature got into the table")
+	}
+}
+
+// TestAnnouncementWithRefusedHopIdentity checks that an announcement with a
+// hop of a router whose identity's key pair type the receiver does not
+// accept is refused for its type, before its signature is checked, which a
+// bad signature shows, so that a node cannot make a router verify signatures
+// of key pair types that it refuses, which cost much more than Ed25519's.
+func TestAnnouncementWithRefusedHopIdentity(t *testing.T) {
+	t.Parallel()
+
+	receiver := newTestRouterWithConfig(t, &config.Config{Router: config.Router{IdentitySuites: []string{"ClassicV1"}}})
+	origin, hop := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeMLDSA87ECDSAP521)
+	f, body := testAnnouncement(t, receiver, origin, []*m.Address{hop})
+	defer f.ReturnToPool()
+	apx := f.AppendixData()
+	apx[len(apx)-1] ^= 1
+
+	_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body)
+	if !errors.Is(err, state.ErrIdentityNotAccepted) {
+		t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
+	}
+	if receiver.instance.State().GetSession(hop.IP) != nil {
+		t.Fatal("router of a refused identity got into the table")
+	}
+}
+
+// TestParseAnnounceAttachment checks that a hop attachment is split where its
+// CBOR ends, so that signatures of every length are found whole, and that an
+// attachment without a signature or without valid CBOR is refused.
+func TestParseAnnounceAttachment(t *testing.T) {
+	t.Parallel()
+
+	addr := newTestIdentity(t, crop.KeyPairTypeEd25519)
+	data, err := cbor.Marshal(AnnouncePingAttachment{Router: addr.PublicAddress, Delay: 5})
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, tt := range []struct {
 		name    string
-		known   bool
-		otherID bool
+		apx     []byte
+		sigSize int // 0: refused
 	}{
-		{name: "unknown router"},
-		{name: "unknown router's IP with another key", otherID: true},
-		{name: "known router", known: true},
-		{name: "known router's IP with another key", known: true, otherID: true},
+		{name: "Ed25519 signature", apx: slices.Concat(data, make([]byte, 64)), sigSize: 64},
+		{name: "LiteV1 signature", apx: slices.Concat(data, make([]byte, 3373)), sigSize: 3373},
+		{name: "one byte", apx: slices.Concat(data, []byte{0}), sigSize: 1},
+		{name: "no signature", apx: data},
+		{name: "cut CBOR", apx: data[:len(data)-1]},
+		{name: "not CBOR", apx: []byte{0xff, 0x00, 0x01}},
+		{name: "empty", apx: nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			receiver := newTestRouter(t)
-			origin, hop := newID(), newID()
-			if tt.known {
-				err := receiver.instance.State().AddRouter(&hop.PublicAddress, false)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			signer := hop
-			if tt.otherID {
-				other := newID()
-				signer = &m.Address{PublicAddress: other.PublicAddress, KeyPair: other.KeyPair}
-				signer.IP = hop.IP
-			}
-			f, body := testAnnouncement(t, receiver, origin, []*m.Address{signer})
-			defer f.ReturnToPool()
-			if !tt.otherID {
-				apx := f.AppendixData()
-				apx[len(apx)-1] ^= 1
-			}
-
-			_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body)
-			if err == nil {
-				t.Fatal("announcement taken")
-			}
-			if !tt.known && receiver.instance.State().GetSession(hop.IP) != nil {
-				t.Fatal("router of a hop with a bad signature got into the table")
+			attached, signed, sig, err := parseAnnounceAttachment(tt.apx)
+			switch {
+			case tt.sigSize == 0 && err == nil:
+				t.Fatal("taken")
+			case tt.sigSize == 0:
+			case err != nil:
+				t.Fatal(err)
+			case attached.Router.IP != addr.IP || attached.Delay != 5:
+				t.Fatal("attachment changed")
+			case !bytes.Equal(signed, data) || len(sig) != tt.sigSize:
+				t.Fatalf("split into %d and %d bytes, want %d and %d", len(signed), len(sig), len(data), tt.sigSize)
 			}
 		})
 	}
+}
+
+// TestAnnounceSigningContext checks the signing context of hop attachments
+// against a known answer, so that it cannot change unnoticed, as routers
+// would then refuse each other's attachments; that it covers every byte of a
+// frame signature, also of the post-quantum ones, which are longer than a
+// signing context may be, so that an attachment cannot be moved to another
+// announcement; and that it fits a signing context.
+func TestAnnounceSigningContext(t *testing.T) {
+	t.Parallel()
+
+	src := netip.MustParseAddr("fd00::1")
+	signedAt := time.UnixMilli(1_700_000_000_000)
+	frameSig := bytes.Repeat([]byte{0x22}, 64)
+
+	t.Run("known answer", func(t *testing.T) {
+		t.Parallel()
+
+		const want = "1d6f781de9655cf09955bbda1d78d433fe9efe18a6e7b90e6de01db4300d6dce"
+		if got := hex.EncodeToString(announceSigningContext(src, signedAt, frameSig)); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	})
+	t.Run("whole frame signature", func(t *testing.T) {
+		t.Parallel()
+
+		long := bytes.Repeat([]byte{0x22}, 3373)
+		changed := slices.Clone(long)
+		changed[len(changed)-1] ^= 1
+		if bytes.Equal(announceSigningContext(src, signedAt, long), announceSigningContext(src, signedAt, changed)) {
+			t.Fatal("context ignores the end of the frame signature")
+		}
+	})
+	t.Run("fits", func(t *testing.T) {
+		t.Parallel()
+
+		if n := len(announceSigningContext(src, signedAt, frameSig)); n > 255 {
+			t.Fatalf("context of %d bytes", n)
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"net/netip"
 	"slices"
 	"testing"
@@ -75,11 +76,12 @@ func FuzzPingMessages(f *testing.F) {
 	})
 }
 
-// FuzzAnnounceAttachment feeds the decoder of announcement attachments the
-// appendix of an announcement from any node, without its signature, and
-// checks the hop's address as the announcement handler does before it
-// verifies the signature. Whatever the attachment is, they fail or succeed,
-// but never panic, so that no announcement can stop a router's handlers.
+// FuzzAnnounceAttachment feeds the parser of hop attachments the appendix of
+// an announcement from any node, and the address check that an attachment
+// of an unknown router runs before its signature is checked. Whatever the
+// appendix is, they fail or succeed, but never panic, so that no
+// announcement can stop a router's handlers; and a parsed attachment and its
+// signature are the appendix, split where its CBOR ends.
 func FuzzAnnounceAttachment(f *testing.F) {
 	addr, _, err := m.GeneratePrivacyAddress(f.Context())
 	if err != nil {
@@ -90,11 +92,16 @@ func FuzzAnnounceAttachment(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(data)
+	f.Add(slices.Concat(data, make([]byte, 64)))
+	f.Add(slices.Concat(data, make([]byte, 3373)))
 
-	f.Fuzz(func(t *testing.T, data []byte) {
-		attached := AnnouncePingAttachment{}
-		if cbor.Unmarshal(data, &attached) != nil {
+	f.Fuzz(func(t *testing.T, apx []byte) {
+		attached, signed, sig, err := parseAnnounceAttachment(apx)
+		if err != nil {
 			return
+		}
+		if len(sig) == 0 || !bytes.Equal(slices.Concat(signed, sig), apx) {
+			t.Fatalf("split into %d and %d bytes of %d", len(signed), len(sig), len(apx))
 		}
 		_ = attached.Router.VerifyAddress()
 	})
