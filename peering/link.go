@@ -483,8 +483,13 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 	}
 }
 
+// readFrame reads a link frame and returns the frame in it, which holds the
+// pooled slice that the link frame was read into. On an error, it returns the
+// slice to the pool, which clears it: nothing else holds it, and an invalid
+// link frame must neither cost a new slice nor leave the plaintext of one
+// that opened in memory.
 func (link *LinkBase) readFrame(b *frame.Builder) (frame.Frame, error) {
-	data, err := link.readLengthAndData()
+	data, err := link.readLengthAndData(b)
 	if err != nil {
 		return nil, fmt.Errorf("read frame: %w", err)
 	}
@@ -495,11 +500,13 @@ func (link *LinkBase) readFrame(b *frame.Builder) (frame.Frame, error) {
 		// Unseal linked frame.
 		frameData, err := LinkFrame(data).Unseal(link.encSession)
 		if err != nil {
+			b.ReturnPooledSlice(data)
 			return nil, fmt.Errorf("unseal link frame: %w", err)
 		}
 		// Parse Frame.
 		f, err := b.ParseFrame(frameData, data[:cap(data)], FrameOffset)
 		if err != nil {
+			b.ReturnPooledSlice(data)
 			return nil, fmt.Errorf("parse frame (from link frame): %w", err)
 		}
 		f.SetRecvLink(link)
@@ -509,6 +516,7 @@ func (link *LinkBase) readFrame(b *frame.Builder) (frame.Frame, error) {
 	// Parse Frame directly.
 	f, err := b.ParseFrame(data[plainFrameOffset:], data[:cap(data)], plainFrameOffset)
 	if err != nil {
+		b.ReturnPooledSlice(data)
 		return nil, fmt.Errorf("parse frame: %w", err)
 	}
 	f.SetRecvLink(link)
@@ -548,7 +556,10 @@ func (link *LinkBase) writeFrame(f frame.Frame) error {
 	return nil
 }
 
-func (link *LinkBase) readLengthAndData() ([]byte, error) {
+// readLengthAndData reads a link frame into a pooled slice of b, with room for
+// FrameOverhead after it, and returns it. On an error, it returns the slice to
+// the pool.
+func (link *LinkBase) readLengthAndData(b *frame.Builder) ([]byte, error) {
 	var read int
 	var lengthBytes [linkLengthSize]byte
 
@@ -578,7 +589,7 @@ func (link *LinkBase) readLengthAndData() ([]byte, error) {
 	// Get a pooled slice with room for FrameOverhead more bytes, so that the
 	// frame in the link frame can be forwarded on a link whose cipher puts
 	// more after the frame than this link's.
-	pooledSlice := link.peering.instance.FrameBuilder().GetPooledSlice(dataLen + FrameOverhead)
+	pooledSlice := b.GetPooledSlice(dataLen + FrameOverhead)
 
 	// Copy length bytes.
 	copy(pooledSlice, lengthBytes[:])
@@ -587,6 +598,7 @@ func (link *LinkBase) readLengthAndData() ([]byte, error) {
 	for read < dataLen {
 		n, err := link.conn.Read(pooledSlice[read:dataLen])
 		if err != nil {
+			b.ReturnPooledSlice(pooledSlice)
 			return nil, fmt.Errorf("%w: %w", ErrNetworkReadError, err)
 		}
 		read += n

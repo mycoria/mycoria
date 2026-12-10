@@ -284,7 +284,7 @@ func TestReadLinkFrameLength(t *testing.T) {
 		m.PutUint32(sent, tt.length)
 		go func() { _, _ = c2.Write(sent) }()
 
-		data, err := link.readLengthAndData()
+		data, err := link.readLengthAndData(inst.FrameBuilder())
 		_ = c1.Close()
 		_ = c2.Close()
 		switch {
@@ -296,6 +296,70 @@ func TestReadLinkFrameLength(t *testing.T) {
 			t.Fatalf("length %d: read", tt.length)
 		case tt.wantErr != nil && !errors.Is(err, tt.wantErr):
 			t.Fatalf("length %d: got %v, want %v", tt.length, err, tt.wantErr)
+		}
+	}
+}
+
+// TestReadFrameReturnsPooledSlice checks that the link reader returns the
+// pooled slice that it read a link frame into, which clears it, on every
+// error: a read that breaks off, a link frame that does not open, and a frame
+// that does not parse, opened or plain. Otherwise every invalid link frame
+// that a peer sends costs a new slice of up to 64 KiB, and the plaintext of
+// one that opened stays in memory until the garbage collector frees it.
+func TestReadFrameReturnsPooledSlice(t *testing.T) {
+	t.Parallel()
+
+	inst := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(inst, nil)
+	b := inst.FrameBuilder()
+	client, server := newTestLinkSessions(t, m.LegacySuite)
+	garbage := bytes.Repeat([]byte{0x55}, 100)
+	withLength := func(length int, data []byte) []byte {
+		lf := make([]byte, linkLengthSize, linkLengthSize+len(data))
+		m.PutUint32(lf, uint32(length)) //nolint:gosec // A few bytes.
+		return append(lf, data...)
+	}
+	for _, tt := range []struct {
+		name       string
+		encSession *state.EncryptionSession
+		send       func() []byte
+	}{
+		{"read breaks off", nil, func() []byte { return withLength(200, garbage) }},
+		{"link frame does not open", server, func() []byte {
+			lf := withLength(linkLengthSize+len(garbage), garbage)
+			lf[4] = linkFrameVersion
+			return lf
+		}},
+		{"opened frame does not parse", server, func() []byte { return sealTestLinkFrame(t, client, garbage) }},
+		{"plain frame does not parse", nil, func() []byte { return withLength(linkLengthSize+len(garbage), garbage) }},
+	} {
+		// The pool drops some returned slices under the race detector:
+		// try until the slice that the reader took comes back.
+		returned := false
+		for range 20 {
+			seed := b.GetPooledSlice(len(garbage))
+			b.ReturnPooledSlice(seed)
+			c1, c2 := net.Pipe()
+			link := newLinkBase(c1, nil, false, p)
+			link.encSession = tt.encSession
+			send := tt.send()
+			go func() {
+				_, _ = c2.Write(send)
+				_ = c2.Close()
+			}()
+			_, err := link.readFrame(b)
+			_ = c1.Close()
+			if err == nil {
+				t.Fatalf("%s: read a frame", tt.name)
+			}
+			got := b.GetPooledSlice(len(garbage))
+			if &got[0] == &seed[0] {
+				returned = true
+				break
+			}
+		}
+		if !returned {
+			t.Errorf("%s: pooled slice not returned", tt.name)
 		}
 	}
 }
