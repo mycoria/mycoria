@@ -21,6 +21,9 @@ type PingPongHandler struct {
 
 	active     map[uint64]*pingPongState
 	activeLock sync.Mutex
+
+	// send sends a ping; a test can replace it.
+	send func(sendPingOpts) error
 }
 
 // pingPongState is pong ping state.
@@ -38,6 +41,7 @@ func NewPingPongHandler(r *Router) *PingPongHandler {
 	return &PingPongHandler{
 		r:      r,
 		active: make(map[uint64]*pingPongState),
+		send:   r.sendPingMsg,
 	}
 }
 
@@ -124,7 +128,7 @@ func (h *PingPongHandler) Send(dstIP netip.Addr, peer bool, retryPingID uint64) 
 		pingID = newPingID()
 	}
 	opts := sendPingOpts{
-		msgType:  frame.RouterPing,
+		msgType:  h.pingMessageType(dstIP, retryPingID != 0),
 		pingID:   pingID,
 		pingType: pingPongPingType,
 		pingData: data,
@@ -134,7 +138,7 @@ func (h *PingPongHandler) Send(dstIP netip.Addr, peer bool, retryPingID uint64) 
 	} else {
 		opts.dst = dstIP
 	}
-	err = h.r.sendPingMsg(opts)
+	err = h.send(opts)
 	if err != nil {
 		return nil, 0, fmt.Errorf("send ping: %w", err)
 	}
@@ -142,6 +146,23 @@ func (h *PingPongHandler) Send(dstIP netip.Addr, peer bool, retryPingID uint64) 
 	// Ping is sent, save to state.
 	h.setActive(pingID, pingState)
 	return pingState.notify, pingID, nil
+}
+
+// pingMessageType returns the message type of a ping to the router dstIP:
+// sealed when the router has keys with it, as a sealed ping takes about a
+// hundred bytes and no signature, while a signed one carries the router's
+// key and signature, kilobytes with a post-quantum identity; signed
+// otherwise, and for a retry, as a router that lost the keys drops a sealed
+// ping without an answer, but answers a signed one.
+func (h *PingPongHandler) pingMessageType(dstIP netip.Addr, retry bool) frame.MessageType {
+	if retry {
+		return frame.RouterPing
+	}
+	session := h.r.instance.State().GetSession(dstIP)
+	if session != nil && session.Encryption().IsSetUp() {
+		return frame.RouterCtrl
+	}
+	return frame.RouterPing
 }
 
 // Handle handles incoming ping frames.
@@ -170,9 +191,16 @@ func (h *PingPongHandler) handleRequest(_ *mgr.WorkerCtx, f frame.Frame, hdr *Pi
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	err = h.r.sendPingMsg(sendPingOpts{
+
+	// Answer a sealed ping sealed, and any other signed: the router that
+	// sealed it has keys with this router.
+	msgType := frame.RouterPing
+	if f.MessageType() == frame.RouterCtrl {
+		msgType = frame.RouterCtrl
+	}
+	err = h.send(sendPingOpts{
 		dst:      f.SrcIP(),
-		msgType:  frame.RouterPing,
+		msgType:  msgType,
 		pingID:   hdr.PingID,
 		pingType: pingPongPingType,
 		pingData: data,
