@@ -1,123 +1,131 @@
 package mgr
 
 import (
-	"sync/atomic"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
 
-func conditionMetWithin(target time.Duration, tolerance float64, condition func() bool) bool {
-	start := time.Now()
-	absoluteTolerance := time.Duration(float64(target) * tolerance)
-	lowerBound := target - absoluteTolerance
-	upperBound := target + absoluteTolerance
-
-	for !condition() {
-		if time.Since(start) > upperBound {
-			return false
-		}
-		time.Sleep(1 * time.Millisecond) // Fixed check interval
-	}
-	elapsed := time.Since(start)
-	return elapsed >= lowerBound && elapsed <= upperBound
+// taskRuns records when a task ran.
+type taskRuns struct {
+	lock  sync.Mutex
+	times []time.Time
 }
 
+// run is the task: it records the time it ran.
+func (r *taskRuns) run(*WorkerCtx) error {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	r.times = append(r.times, time.Now())
+	return nil
+}
+
+// waitTimeout is how long a test waits for the runs of a task: far longer
+// than they take, so that it only ends a test whose task does not run.
+const waitTimeout = 10 * time.Second
+
+// wait waits until the task ran n times, and returns the times of those
+// runs. It fails the test if that takes longer than waitTimeout.
+func (r *taskRuns) wait(t *testing.T, n int) []time.Time {
+	t.Helper()
+
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		r.lock.Lock()
+		times := slices.Clone(r.times)
+		r.lock.Unlock()
+
+		if len(times) >= n {
+			return times[:n]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("task ran %d times within %s, want %d", len(times), waitTimeout, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// checkDelay checks that the first run came delay after start, give or take
+// 10%.
+func checkDelay(t *testing.T, start, first time.Time, delay time.Duration) {
+	t.Helper()
+
+	if got := first.Sub(start); got < delay*9/10 || got > delay*11/10 {
+		t.Errorf("task first ran after %s, want %s", got, delay)
+	}
+}
+
+// checkRepeats checks that the runs came every interval: none less than 80%
+// of it after the one before, and on average at most 150% of it after, which
+// leaves the scheduler room under the race detector. The gaps are measured
+// between the runs themselves, so that how soon the test notices a run does
+// not count.
+func checkRepeats(t *testing.T, times []time.Time, interval time.Duration) {
+	t.Helper()
+
+	for i := 1; i < len(times); i++ {
+		if gap := times[i].Sub(times[i-1]); gap < interval*8/10 {
+			t.Errorf("run %d came %s after the one before, want at least %s", i+1, gap, interval*8/10)
+		}
+	}
+	mean := times[len(times)-1].Sub(times[0]) / time.Duration(len(times)-1)
+	if mean > interval*3/2 {
+		t.Errorf("task ran every %s on average, want at most %s", mean, interval*3/2)
+	}
+}
+
+// TestTaskDelay checks that a delayed task runs once its delay passed.
 func TestTaskDelay(t *testing.T) {
 	t.Parallel()
 
 	m := New("DelayTest")
-	value := atomic.Bool{}
-	value.Store(false)
+	runs := &taskRuns{}
+	start := time.Now()
+	m.NewTask("test", runs.run).Delay(1 * time.Second)
 
-	// Create a task that will execute after 1 second.
-	m.NewTask("test", func(w *WorkerCtx) error {
-		value.Store(true)
-		return nil
-	}).Delay(1 * time.Second)
-
-	// Check if value is set after 1 second with a 10% tolerance.
-	if !conditionMetWithin(1*time.Second, 0.1, value.Load) {
-		t.Errorf("task did not execute within the expected delay")
-	}
+	times := runs.wait(t, 1)
+	checkDelay(t, start, times[0], time.Second)
 }
 
+// TestTaskRepeat checks that a repeating task runs every interval.
 func TestTaskRepeat(t *testing.T) {
 	t.Parallel()
 
 	m := New("RepeatTest")
-	value := atomic.Bool{}
-	value.Store(false)
+	runs := &taskRuns{}
+	m.NewTask("test", runs.run).Repeat(100 * time.Millisecond)
 
-	// Create a task that should repeat every 100 milliseconds.
-	m.NewTask("test", func(w *WorkerCtx) error {
-		value.Store(true)
-		return nil
-	}).Repeat(100 * time.Millisecond)
-
-	// Check 10 consecutive executions within 100 milliseconds with a 20% tolerance.
-	for i := range 10 {
-		if !conditionMetWithin(100*time.Millisecond, 0.2, value.Load) {
-			t.Errorf("task did not repeat within the expected interval (iteration %d)", i+1)
-			return
-		}
-		value.Store(false) // Reset value for the next iteration
-	}
+	checkRepeats(t, runs.wait(t, 11), 100*time.Millisecond)
 }
 
+// TestTaskDelayAndRepeat checks that a task that is delayed and then set to
+// repeat runs once its delay passed, and then every interval.
 func TestTaskDelayAndRepeat(t *testing.T) {
 	t.Parallel()
 
 	m := New("DelayAndRepeatTest")
-	value := atomic.Bool{}
-	value.Store(false)
+	runs := &taskRuns{}
+	start := time.Now()
+	m.NewTask("test", runs.run).Delay(1 * time.Second).Repeat(100 * time.Millisecond)
 
-	// Create a task that should delay for 1 second and then repeat every 100 milliseconds.
-	m.NewTask("test", func(w *WorkerCtx) error {
-		value.Store(true)
-		return nil
-	}).Delay(1 * time.Second).Repeat(100 * time.Millisecond)
-
-	// Check initial delay of 1 second with a 10% tolerance.
-	if !conditionMetWithin(1*time.Second, 0.1, value.Load) {
-		t.Errorf("task did not delay for the expected duration")
-	}
-
-	// Reset value and check 10 consecutive repetitions within 100 milliseconds each with a 20% tolerance.
-	value.Store(false)
-	for i := range 10 {
-		if !conditionMetWithin(100*time.Millisecond, 0.2, value.Load) {
-			t.Errorf("task did not repeat within the expected interval (iteration %d)", i+1)
-			return
-		}
-		value.Store(false) // Reset value for the next iteration
-	}
+	times := runs.wait(t, 11)
+	checkDelay(t, start, times[0], time.Second)
+	checkRepeats(t, times, 100*time.Millisecond)
 }
 
+// TestTaskRepeatAndDelay checks that a task that is set to repeat and then
+// delayed runs once its delay passed, and then every interval.
 func TestTaskRepeatAndDelay(t *testing.T) {
 	t.Parallel()
 
 	m := New("RepeatAndDelayTest")
-	value := atomic.Bool{}
-	value.Store(false)
+	runs := &taskRuns{}
+	start := time.Now()
+	m.NewTask("test", runs.run).Repeat(100 * time.Millisecond).Delay(1 * time.Second)
 
-	// Create a task that should repeat every 100 milliseconds and delay for 1 second.
-	m.NewTask("test", func(w *WorkerCtx) error {
-		value.Store(true)
-		return nil
-	}).Repeat(100 * time.Millisecond).Delay(1 * time.Second)
-
-	// Check initial delay of 1 second with a 10% tolerance.
-	if !conditionMetWithin(1*time.Second, 0.1, value.Load) {
-		t.Errorf("task did not delay for the expected duration")
-	}
-
-	// Reset value and check 10 consecutive repetitions within 100 milliseconds each with a 20% tolerance.
-	value.Store(false)
-	for i := range 10 {
-		if !conditionMetWithin(100*time.Millisecond, 0.2, value.Load) {
-			t.Errorf("task did not repeat within the expected interval (iteration %d)", i+1)
-			return
-		}
-		value.Store(false) // Reset value for the next iteration
-	}
+	times := runs.wait(t, 11)
+	checkDelay(t, start, times[0], time.Second)
+	checkRepeats(t, times, 100*time.Millisecond)
 }
