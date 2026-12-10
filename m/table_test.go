@@ -99,6 +99,17 @@ func TestTable(t *testing.T) { //nolint:maintidx
 	}
 
 	t.Logf("adding gossip entries...")
+	// Leave out the peers' prefix: they fill its gossip limit, so that it
+	// would refuse the gossip entries that the checks below look up.
+	peerRP, ok := tbl.getRoutablePrefixConfig(myIP)
+	if !ok {
+		t.Fatalf("failed to get routable prefix config for %s", myIP)
+	}
+	peerPrefix, err := myIP.Prefix(peerRP.RoutingBits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixes[peerPrefix.String()] = struct{}{}
 	for range addRandomGossipPrefixes {
 		var prefix netip.Prefix
 		for {
