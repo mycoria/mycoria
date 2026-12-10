@@ -65,13 +65,27 @@ type Router struct { //nolint:maligned
 	// playing along - do not use for workarounds.
 	Lite bool `json:"lite,omitempty" yaml:"lite,omitempty"`
 
-	// Suite selects the default suite: the one whose key exchange the router
-	// offers to set up encryption with other routers, except with routers
-	// whose identity is of "ClassicV1", or unknown, which get ClassicV1. It is
-	// "SolidV1" if not set; "LiteV1" suits light devices, and "ClassicV1" is
-	// the classic suite, which is not post-quantum. Routers accept every
-	// suite, whichever they selected.
-	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
+	// EncryptionSuites lists the suites with which the router sets up
+	// encryption with other routers, by preference: it offers a key exchange
+	// of each, and a router that answers one picks the first of its own list
+	// that is offered. "SolidV1" is post-quantum, "LiteV1" is post-quantum and
+	// suits light devices, and "ClassicV1" is the classic suite, which is not.
+	// It is SolidV1, LiteV1, ClassicV1 if not set. A router whose list shares
+	// no suite with another's cannot set up encryption with it: peering with
+	// it fails, and its hellos get no response, so that traffic to it is
+	// dropped.
+	EncryptionSuites []string `json:"encryptionSuites,omitempty" yaml:"encryptionSuites,omitempty"`
+
+	// IdentitySuites lists the suites of other routers' identities that the
+	// router accepts: it refuses routers whose identity is of another suite,
+	// and forgets them at startup. The router's own identity need not be of
+	// one of them. It is every supported suite if not set. Routers have
+	// ClassicV1 identities only, so a list without ClassicV1 accepts no
+	// router.
+	//
+	// TODO(identities): drop the note on ClassicV1 — waits on identities of
+	// the other suites.
+	IdentitySuites []string `json:"identitySuites,omitempty" yaml:"identitySuites,omitempty"`
 
 	// NetworkSize is how many routers the router keeps state of, in memory
 	// and in the state file: set it to at least the number of routers in the

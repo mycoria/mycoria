@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	// DefaultSuite is the name of the suite that a router offers to set up
-	// encryption unless its config selects another.
+	// DefaultSuite is the name of the suite that routers prefer for
+	// encryption unless their config lists others.
 	DefaultSuite = "SolidV1"
 
 	// LegacySuite is the name of the suite of the routers' identities from
@@ -50,22 +50,21 @@ func SuiteNames() []string {
 	return slices.Sorted(maps.Keys(suites))
 }
 
-// OfferSuite returns the name of the suite that a router offers to a peer to
-// set up encryption, from the key type of the peer's identity, or "" if the
-// router does not know it. Each suite has a key pair type of its own, so an
-// identity tells its suite: a peer with an identity of LegacySuite, or whose
-// identity the router does not know, gets LegacySuite. Every other peer gets
-// the selected suite, which routers accept whatever suite their identity is
-// of. The offer follows the identity only because routers do not negotiate
-// the suite yet.
-// TODO(suites): let routers negotiate the suite instead — waits on the suite
-// policy, which lets a request offer every allowed suite.
-// TODO(identities): decide whether a peer of unknown identity still gets
-// LegacySuite once routers have identities of other suites — waits on
-// post-quantum identities.
-func OfferSuite(peerIdentity crop.KeyPairType, selectedSuite string) string {
-	if peerIdentity == "" || peerIdentity == suites[LegacySuite].KeyPairType() {
-		return LegacySuite
+// DefaultEncryptionSuites returns the suites with which a router sets up
+// encryption unless its config lists others, by preference: the post-quantum
+// suites first, the stronger before the lighter, then LegacySuite.
+func DefaultEncryptionSuites() []string {
+	return []string{DefaultSuite, "LiteV1", LegacySuite}
+}
+
+// SuiteOfKeyPairType returns the name of the suite whose key pair type is t,
+// and whether routers support one. Each suite has a key pair type of its own,
+// so an identity's key pair type tells its suite.
+func SuiteOfKeyPairType(t crop.KeyPairType) (name string, ok bool) {
+	for name, suite := range suites {
+		if suite.KeyPairType() == t {
+			return name, true
+		}
 	}
-	return selectedSuite
+	return "", false
 }

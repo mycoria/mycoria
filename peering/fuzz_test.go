@@ -9,6 +9,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/state"
 )
 
 // FuzzLinkFrameUnseal feeds a link's Unseal the bytes that the link reads
@@ -39,7 +40,7 @@ func FuzzPeeringMessages(f *testing.F) {
 	}
 	for _, msg := range []any{
 		peeringRequest{Address: addr.PublicAddress, Challenge: []byte("challenge"), LinkVersion: 1},
-		peeringResponse{Challenge: []byte("challenge"), KeyExchangeType: m.LegacySuite},
+		peeringResponse{Challenge: []byte("challenge"), KeyExchanges: []state.KeyShare{{Type: m.LegacySuite, Key: []byte("kx")}}},
 		peeringAck{Ack: true},
 		peeringErr{Err: "error"},
 		peeringErr{Err: strings.Repeat("\u00e9", maxRefusalReason)},

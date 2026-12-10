@@ -29,11 +29,11 @@ func newTestLinkSessions(tb testing.TB, suite string) (client, server *state.Enc
 
 	c := state.NewEncryptionSession(testRouterA, testRouterB)
 	s := state.NewEncryptionSession(testRouterB, testRouterA)
-	kxKey, kxType, err := c.InitKeyClientStart(suite)
+	offers, err := c.InitKeyClientStart([]string{suite})
 	if err != nil {
 		tb.Fatal(err)
 	}
-	kxKey, kxType, err = s.InitKeyServer(kxKey, kxType)
+	kxKey, kxType, err := s.InitKeyServer(offers, []string{suite})
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -76,8 +76,8 @@ func TestLinkFrameKnownAnswers(t *testing.T) {
 		suite string
 		want  string
 	}{
-		{"LiteV1", "0000004d026400000000000000000001bd45797aa9d30c89a2d6630f8ba2bf8c0d7d2a7b494fc3d7dd44d5b7471189d59c7bb33856e4794b73a736530280812c0105f6b246610e5cc00a731e22"},
-		{"SolidV1", "0000005902640000000000000000000193d83b1af367b5a7b25f6b57501b76558099bdd1b80f21c3cb367b738373b3a816167f30f2dd10cabd99ab953c4531b396660688496266d008e56fcf9aa17a769c0000000000000001"},
+		{liteV1, "0000004d026400000000000000000001bd45797aa9d30c89a2d6630f8ba2bf8c0d7d2a7b494fc3d7dd44d5b7471189d59c7bb33856e4794b73a736530280812c0105f6b246610e5cc00a731e22"},
+		{solidV1, "0000005902640000000000000000000193d83b1af367b5a7b25f6b57501b76558099bdd1b80f21c3cb367b738373b3a816167f30f2dd10cabd99ab953c4531b396660688496266d008e56fcf9aa17a769c0000000000000001"},
 	} {
 		suite, _ := m.GetSuite(tt.suite)
 		keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
@@ -198,8 +198,8 @@ func TestLinkForwardsBetweenCiphers(t *testing.T) {
 		from.encSession, to.encSession = newTestLinkSessions(t, suite)
 		return from, to
 	}
-	inFrom, inTo := newLinkPair("LiteV1")
-	outFrom, outTo := newLinkPair("SolidV1")
+	inFrom, inTo := newLinkPair(liteV1)
+	outFrom, outTo := newLinkPair(solidV1)
 
 	// Link frames of 1589 to 1600 bytes fill the pooled slice of 1600 bytes,
 	// but for less than AES-256-GCM's 28 bytes after the frame.

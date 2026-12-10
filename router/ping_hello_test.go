@@ -2,14 +2,17 @@ package router
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/netip"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/api/netstack"
 	"github.com/mycoria/mycoria/config"
@@ -39,11 +42,11 @@ func TestHelloCleanCancelsExpired(t *testing.T) {
 
 			// A hello that got no response.
 			unanswered := newTestClientSession()
-			kxKey, kxType, err := unanswered.InitKeyClientStart(suite)
+			kxKey, err := unanswered.InitKeyClientStart([]string{suite})
 			if err != nil {
 				t.Fatal(err)
 			}
-			reply, replyType, err := newTestServerSession().InitKeyServer(kxKey, kxType)
+			reply, replyType, err := newTestServerSession().InitKeyServer(kxKey, []string{suite})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -52,11 +55,11 @@ func TestHelloCleanCancelsExpired(t *testing.T) {
 
 			// A hello that completed, whose session started a new key exchange.
 			completed := newTestClientSession()
-			pendingKey, pendingType, err := completed.InitKeyClientStart(suite)
+			pendingKey, err := completed.InitKeyClientStart([]string{suite})
 			if err != nil {
 				t.Fatal(err)
 			}
-			pendingReply, pendingReplyType, err := newTestServerSession().InitKeyServer(pendingKey, pendingType)
+			pendingReply, pendingReplyType, err := newTestServerSession().InitKeyServer(pendingKey, []string{suite})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,11 +103,11 @@ func startTestHello(t *testing.T, suite string) (encSession *state.EncryptionSes
 	t.Helper()
 
 	encSession = newTestClientSession()
-	kxKey, kxType, err := encSession.InitKeyClientStart(suite)
+	kxKey, err := encSession.InitKeyClientStart([]string{suite})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, replyType, err = newTestServerSession().InitKeyServer(kxKey, kxType)
+	reply, replyType, err = newTestServerSession().InitKeyServer(kxKey, []string{suite})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +502,7 @@ func TestHelloSendFailureWithdraws(t *testing.T) {
 	if client.HelloPing.getActive(serverIP) != nil {
 		t.Error("hello whose request failed to send kept its state")
 	}
-	reply, replyType, err := newTestServerSession().InitKeyServer(request.KeyExchange, request.KeyExchangeType)
+	reply, replyType, err := newTestServerSession().InitKeyServer(request.KeyExchanges, m.DefaultEncryptionSuites())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +643,7 @@ func TestHelloResponderPassesFullTable(t *testing.T) {
 			server := newTestRouter(t)
 			serverIP := server.instance.Identity().IP
 			held := netip.MustParseAddr("fd00::1")
-			err := client.instance.State().AddRouter(&m.PublicAddress{IP: held}, false)
+			err := client.instance.State().AddRouter(&m.PublicAddress{IP: held, Type: crop.KeyPairTypeEd25519}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -810,5 +813,118 @@ func TestCrossingHellosSetUpTheSameKeys(t *testing.T) {
 				t.Fatalf("lower first %v: frame from %s did not open: %v", lowerFirst, fromIP, err)
 			}
 		}
+	}
+}
+
+// The names of the suites that the tests use besides m.LegacySuite.
+const (
+	liteV1  = "LiteV1"
+	solidV1 = "SolidV1"
+)
+
+// TestHelloNegotiatesSuite checks that a hello sets up encryption with the
+// first suite of the answering router's preference that the sender offers,
+// so that the answering router's preference holds; and that a hello between
+// routers that share no suite sets up no keys at either.
+func TestHelloNegotiatesSuite(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name           string
+		client, server []string
+		want           string
+	}{
+		{"server's preference", []string{m.LegacySuite, liteV1, solidV1}, []string{liteV1, solidV1}, liteV1},
+		{"only common suite", []string{m.LegacySuite, liteV1}, []string{solidV1, liteV1}, liteV1},
+		{"no common suite", []string{m.LegacySuite}, []string{solidV1, liteV1}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{Router: config.Router{EncryptionSuites: tt.client}}))
+			server := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{Router: config.Router{EncryptionSuites: tt.server}}))
+			introduceTestRouters(t, client, server)
+			clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
+			w := testWorker(t)
+			server.HelloPing.send = func(opts sendPingOpts) error {
+				return client.HelloPing.handlePingHelloResponse(
+					w, testPingFrame(t, serverIP, clientIP, opts.pingData),
+					&PingHeader{PingID: opts.pingID, FollowUp: true}, opts.pingData,
+				)
+			}
+			client.HelloPing.send = func(opts sendPingOpts) error {
+				return server.HelloPing.handlePingHelloRequest(
+					w, testPingFrame(t, clientIP, serverIP, opts.pingData),
+					&PingHeader{PingID: opts.pingID}, opts.pingData,
+				)
+			}
+
+			_, err := client.HelloPing.Send(serverIP)
+			clientEnc := client.instance.State().GetSession(serverIP).Encryption()
+			serverEnc := server.instance.State().GetSession(clientIP).Encryption()
+			if tt.want == "" {
+				if !errors.Is(err, state.ErrNoCommonSuite) {
+					t.Fatalf("hello without a common suite: got %v, want %v", err, state.ErrNoCommonSuite)
+				}
+				if clientEnc.IsSetUp() || serverEnc.IsSetUp() {
+					t.Fatal("hello without a common suite set up keys")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if clientEnc.Suite() != tt.want || serverEnc.Suite() != tt.want {
+				t.Fatalf("suites %q (client) and %q (server), want %s", clientEnc.Suite(), serverEnc.Suite(), tt.want)
+			}
+		})
+	}
+}
+
+// TestPingFromRefusedIdentity checks that a router refuses a signed ping from
+// a router it does not know whose identity is of a suite that its config does
+// not accept, so that such a router does not get into its table through a
+// ping.
+func TestPingFromRefusedIdentity(t *testing.T) {
+	t.Parallel()
+
+	sender := newTestRouter(t)
+	receiver := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{Router: config.Router{IdentitySuites: []string{solidV1}}}))
+	senderIP := sender.instance.Identity().IP
+	_, _, err := receiver.parsePingMsg(testSignedPing(t, sender, receiver.instance.Identity().IP))
+	if !errors.Is(err, state.ErrIdentityNotAccepted) {
+		t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
+	}
+	if receiver.instance.State().GetSession(senderIP) != nil {
+		t.Fatal("refused router got into the table")
+	}
+}
+
+// TestHelloPingRequestKnownAnswer pins the encoding of a hello request, with
+// its offer of a key exchange per suite in the sender's order of preference,
+// so that a change of the format, which routers must agree on, fails here.
+func TestHelloPingRequestKnownAnswer(t *testing.T) {
+	t.Parallel()
+
+	const want = "a2636b787382a2617467536f6c69645631616b420102a2617469436c61737369635631616b4103636d7475190578"
+	request := HelloPingRequest{
+		KeyExchanges: []state.KeyShare{{Type: solidV1, Key: []byte{1, 2}}, {Type: m.LegacySuite, Key: []byte{3}}},
+		MTU:          1400,
+	}
+	got, err := cbor.Marshal(&request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(got) != want {
+		t.Fatalf("encoded %x, want %s", got, want)
+	}
+	data, _ := hex.DecodeString(want)
+	var decoded HelloPingRequest
+	err = cbor.Unmarshal(data, &decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded, request) {
+		t.Fatalf("decoded %+v, want %+v", decoded, request)
 	}
 }

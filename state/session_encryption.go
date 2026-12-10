@@ -13,16 +13,6 @@ import (
 	"github.com/mycoria/mycoria/m"
 )
 
-// suiteOfKXType returns the name of the suite of a key exchange type, or an
-// error if routers do not support it. Routers send each other a suite's name
-// as its key exchange type.
-func suiteOfKXType(kxType string) (string, error) {
-	if _, ok := m.GetSuite(kxType); !ok {
-		return "", fmt.Errorf("kx type %q not supported", kxType)
-	}
-	return kxType, nil
-}
-
 // EncryptionSession holds the encryption between this router and another one:
 // the key exchange that sets it up, and a session cipher for each class of
 // frames, which seals the frames to the router and opens the ones from it. A
@@ -39,10 +29,9 @@ type EncryptionSession struct {
 	local, remote string
 
 	// Key exchange.
-	suite      string           // Suite whose key exchange set up the session.
-	kxSuite    string           // Suite of the key exchange that a client started.
-	kx         crop.KeyExchange // Key exchange of a client, until the server replies.
-	kxKeyMaker crop.KeyMaker    // Completed key exchange, until InitCleanup.
+	suite      string                      // Suite whose key exchange set up the session.
+	kx         map[string]crop.KeyExchange // Key exchanges of a client by suite, until the server replies.
+	kxKeyMaker crop.KeyMaker               // Completed key exchange, until InitCleanup.
 
 	// Session ciphers of the priority and the regular frames; nil until a key
 	// exchange set them up, and after Burn.
@@ -214,42 +203,75 @@ func (s *EncryptionSession) IsSetUp() bool {
 	return s.prio != nil && s.regular != nil
 }
 
-// InitKeyClientStart starts the key exchange of the given suite on the client,
-// and returns the exchange key and key exchange type to send to the server.
-// The suite is the one that m.OfferSuite returns for the server. It replaces
-// a key exchange that the client started before. The started key exchange is
+// KeyShare is the exchange key that a client offers for a suite: Type is the
+// suite's name, which routers send each other as its key exchange type.
+type KeyShare struct {
+	Type string `cbor:"t,omitempty" json:"t,omitempty"`
+	Key  []byte `cbor:"k,omitempty" json:"k,omitempty"`
+}
+
+// InitKeyClientStart starts a key exchange of each of the given suites on the
+// client, and returns their exchange keys to offer to the server, which
+// completes the one of its choice; see InitKeyServer. It replaces the key
+// exchanges that the client started before. The started key exchanges are
 // kept apart from the keys of completed ones, so that a server key exchange
-// with the same peer, which crosses it, does not change what the client
+// with the same peer, which crosses them, does not change what the client
 // completes with.
-func (s *EncryptionSession) InitKeyClientStart(suite string) (kxKey []byte, kxType string, err error) {
+func (s *EncryptionSession) InitKeyClientStart(suites []string) ([]KeyShare, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	if s.burned {
-		return nil, "", errSessionBurned
+		return nil, errSessionBurned
 	}
+	if len(suites) == 0 {
+		return nil, errors.New("no suite to offer")
+	}
+
+	kxs := make(map[string]crop.KeyExchange, len(suites))
+	offers := make([]KeyShare, 0, len(suites))
+	for _, suite := range suites {
+		kxKey, err := startKeyExchange(kxs, suite)
+		if err != nil {
+			for _, kx := range kxs {
+				kx.Burn()
+			}
+			return nil, err
+		}
+		offers = append(offers, KeyShare{Type: suite, Key: kxKey})
+	}
+	s.dropClientKeyExchange()
+	s.kx = kxs
+	return offers, nil
+}
+
+// startKeyExchange starts the key exchange of the suite into kxs, and returns
+// its exchange key. It refuses a suite that routers do not support, and one
+// in kxs already, as an offer holds each suite once.
+func startKeyExchange(kxs map[string]crop.KeyExchange, suite string) ([]byte, error) {
 	cropSuite, ok := m.GetSuite(suite)
 	if !ok {
-		return nil, "", fmt.Errorf("suite %q not supported", suite)
+		return nil, fmt.Errorf("suite %q not supported", suite)
+	}
+	if kxs[suite] != nil {
+		return nil, fmt.Errorf("suite %s offered twice", suite)
 	}
 	kx, err := crop.NewKeyExchange(cropSuite.KeyExchangeType())
 	if err != nil {
-		return nil, "", fmt.Errorf("start key exchange: %w", err)
+		return nil, fmt.Errorf("start key exchange: %w", err)
 	}
-	kxKey, err = kx.ExchangeMsg()
+	kxKey, err := kx.ExchangeMsg()
 	if err != nil {
 		kx.Burn()
-		return nil, "", fmt.Errorf("get exchange message: %w", err)
+		return nil, fmt.Errorf("get exchange message: %w", err)
 	}
-	s.dropClientKeyExchange()
-	s.kx = kx
-	s.kxSuite = suite
-	return kxKey, suite, nil
+	kxs[suite] = kx
+	return kxKey, nil
 }
 
-// InitKeyClientCancel drops a key exchange that the client started and did
-// not complete, so that a hello that failed or got no reply does not keep its
-// key. It burns the key exchange, so that a later reply fails to complete.
+// InitKeyClientCancel drops the key exchanges that the client started and did
+// not complete, so that a hello that failed or got no reply does not keep
+// their keys. It burns them, so that a later reply fails to complete.
 func (s *EncryptionSession) InitKeyClientCancel() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -257,34 +279,42 @@ func (s *EncryptionSession) InitKeyClientCancel() {
 	s.dropClientKeyExchange()
 }
 
-// dropClientKeyExchange drops a key exchange that the client started.
+// dropClientKeyExchange drops the key exchanges that the client started.
 func (s *EncryptionSession) dropClientKeyExchange() {
-	if s.kx != nil {
-		s.kx.Burn()
-		s.kx = nil
+	for _, kx := range s.kx {
+		kx.Burn()
 	}
-	s.kxSuite = ""
+	s.kx = nil
 }
 
-// InitKeyServer takes the exchange key that the client offers and generates
-// the exchange key of the server, for every suite that routers support,
-// whichever this router selected. The exchange key is only as authentic as
-// the message that carries it.
-// It already uses that information to finalize the encryption keys. It does
-// not touch a key exchange that this router started as client.
+// InitKeyServer completes the key exchange of the first suite of preference
+// that the client offers, and returns the server's exchange key and the
+// suite, as the key exchange type, to reply with. It fails with
+// ErrNoCommonSuite if the client offers none of them, and for offers that
+// hold a suite twice, or more than maxOffers, which no client sends. Offers
+// of suites that this router does not know are skipped, as a newer router
+// may offer them. The offers are only as authentic as the message that
+// carries them, which must be signed, so that no one can strip the preferred
+// suites from them. It already uses the exchange to finalize the encryption
+// keys. It does not touch a key exchange that this router started as client.
 // Call InitCleanup() when done with key setup.
-func (s *EncryptionSession) InitKeyServer(kxKey []byte, kxType string) (returnKxKey []byte, returnKxType string, err error) {
+func (s *EncryptionSession) InitKeyServer(offers []KeyShare, preference []string) (returnKxKey []byte, returnKxType string, err error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	if s.burned {
 		return nil, "", errSessionBurned
 	}
-	suite, err := suiteOfKXType(kxType)
+	offer, err := chooseOffer(offers, preference)
 	if err != nil {
 		return nil, "", err
 	}
-	cropSuite, _ := m.GetSuite(suite) // Checked by suiteOfKXType.
+	suite := offer.Type
+	kxKey := offer.Key
+	cropSuite, ok := m.GetSuite(suite)
+	if !ok {
+		return nil, "", fmt.Errorf("kx type %q not supported", suite)
+	}
 
 	// Respond to the client's key exchange.
 	kx, err := crop.NewKeyExchangeResponder(cropSuite.KeyExchangeType())
@@ -308,42 +338,70 @@ func (s *EncryptionSession) InitKeyServer(kxKey []byte, kxType string) (returnKx
 	if err != nil {
 		return nil, "", fmt.Errorf("finalize keys: %w", err)
 	}
-	return reply, kxType, nil
+	return reply, suite, nil
+}
+
+// maxOffers is the most key exchanges that a server takes in one offer: a
+// router offers each suite once, and routers support far fewer suites.
+const maxOffers = 16
+
+// chooseOffer returns the offer of the first suite of preference that offers
+// holds. It fails for more than maxOffers offers, so that a peer cannot make
+// it build a map of thousands, for offers that hold a suite twice, and with
+// ErrNoCommonSuite if they hold none of preference. Decoding the offers is
+// bounded by the size of the message only, as for the other arrays that
+// routers send.
+func chooseOffer(offers []KeyShare, preference []string) (KeyShare, error) {
+	if len(offers) > maxOffers {
+		return KeyShare{}, fmt.Errorf("%d key exchanges offered, at most %d taken", len(offers), maxOffers)
+	}
+	offered := make(map[string]KeyShare, len(offers))
+	for _, offer := range offers {
+		if _, ok := offered[offer.Type]; ok {
+			return KeyShare{}, fmt.Errorf("kx type %q offered twice", offer.Type)
+		}
+		offered[offer.Type] = offer
+	}
+	for _, suite := range preference {
+		if offer, ok := offered[suite]; ok {
+			return offer, nil
+		}
+	}
+	return KeyShare{}, fmt.Errorf("%w: offered %d suites", ErrNoCommonSuite, len(offers))
 }
 
 // InitKeyClientComplete takes the exchange key of the server to finalize the
-// encryption keys. The key exchange type must be the one that the client
-// offered.
+// encryption keys. The key exchange type must be the suite of one of the key
+// exchanges that the client offered, so that the server can only choose among
+// the client's suites.
 // Call InitCleanup() when done with key setup.
 func (s *EncryptionSession) InitKeyClientComplete(kxKey []byte, kxType string) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if s.kxSuite == "" || s.kx == nil {
+	if s.kx == nil {
 		return errors.New("key exchange not started")
 	}
-	suite, err := suiteOfKXType(kxType)
-	if err != nil || suite != s.kxSuite {
-		return fmt.Errorf("server replied with kx type %q to an offer of suite %s", kxType, s.kxSuite)
+	kx := s.kx[kxType]
+	if kx == nil {
+		return fmt.Errorf("server replied with kx type %q, which the client did not offer", kxType)
 	}
-	cropSuite, _ := m.GetSuite(s.kxSuite) // Checked by InitKeyClientStart.
+	cropSuite, _ := m.GetSuite(kxType) // Checked by InitKeyClientStart.
 
-	// Complete the key exchange. It is single-use: burn it either way, so
-	// that a later reply cannot change the keys.
-	keyMaker, err := s.kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
-	s.kx.Burn()
-	s.kx = nil
+	// Complete the key exchange. The key exchanges are single-use: burn all
+	// either way, so that a later reply cannot change the keys.
+	keyMaker, err := kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
+	s.dropClientKeyExchange()
 	if err != nil {
 		return fmt.Errorf("complete key exchange: %w", err)
 	}
 	s.setKeyMaker(keyMaker)
 
 	// Make the ciphers from the key maker.
-	err = s.initFinalize(s.kxSuite, framesPurpose)
+	err = s.initFinalize(kxType, framesPurpose)
 	if err != nil {
 		return fmt.Errorf("finalize keys: %w", err)
 	}
-	s.kxSuite = ""
 	return nil
 }
 

@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/netip"
 	"slices"
@@ -47,6 +48,10 @@ const (
 // of routers and none of them may be evicted.
 var ErrTableFull = errors.New("router table is full")
 
+// ErrIdentityNotAccepted is returned by AddRouter for a router whose identity
+// is of a suite that the config does not accept (router.identitySuites).
+var ErrIdentityNotAccepted = errors.New("identity of a suite that is not accepted")
+
 // ErrRouterEvicted is returned for a signed frame that is checked on a
 // router's entry after it was evicted from the router table; see
 // Session.evict.
@@ -76,8 +81,13 @@ func newPins(cfg *config.Config) map[netip.Addr]struct{} {
 // are evicted for it, see makeRoom, or if it is pinned or pastLimit is set:
 // for the peer of a handshake on a connection that this router opened, and
 // for a router that answers a hello that this router sent. It returns
-// ErrTableFull if not. It is safe for concurrent use.
+// ErrTableFull if not. It refuses a router whose identity is of a suite that
+// router.identitySuites leaves out, with ErrIdentityNotAccepted. It is safe
+// for concurrent use.
 func (state *State) AddRouter(address *m.PublicAddress, pastLimit bool) error {
+	if !state.instance.Config().AcceptsIdentity(address.Type) {
+		return fmt.Errorf("%w: %s", ErrIdentityNotAccepted, address.Type)
+	}
 	now := time.Now()
 
 	state.routersLock.Lock()
@@ -238,10 +248,13 @@ func (state *State) cleanerWorker(w *mgr.WorkerCtx) error {
 }
 
 // load adds the stored routers to the table, with their holds: at most its
-// limit, those held longest first.
+// limit, those held longest first. It leaves out routers whose identity the
+// config no longer accepts.
 func (state *State) load(stored []*storage.StoredRouter) {
+	cfg := state.instance.Config()
 	stored = slices.DeleteFunc(stored, func(r *storage.StoredRouter) bool {
-		return r == nil || r.Address == nil || !r.Address.IP.IsValid()
+		return r == nil || r.Address == nil || !r.Address.IP.IsValid() ||
+			!cfg.AcceptsIdentity(r.Address.Type)
 	})
 	slices.SortFunc(stored, func(a, b *storage.StoredRouter) int {
 		return b.KeepUntil.Compare(a.KeepUntil)

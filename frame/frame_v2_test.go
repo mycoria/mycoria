@@ -444,11 +444,11 @@ func newTestSessions(t *testing.T) (stA *state.State, sAB *state.Session, stB *s
 	stB, sBA = newState(b, &a.PublicAddress)
 
 	// Set up encryption.
-	kxKey, kxType, err := sAB.Encryption().InitKeyClientStart(m.DefaultSuite)
+	offers, err := sAB.Encryption().InitKeyClientStart([]string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}
-	kxKey, kxType, err = sBA.Encryption().InitKeyServer(kxKey, kxType)
+	kxKey, kxType, err := sBA.Encryption().InitKeyServer(offers, []string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}

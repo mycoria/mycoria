@@ -3,6 +3,9 @@ package peering
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,25 +19,40 @@ import (
 	"github.com/mycoria/mycoria/tun"
 )
 
+// The names of the suites that the tests use besides m.LegacySuite.
+const (
+	liteV1  = "LiteV1"
+	solidV1 = "SolidV1"
+)
+
+// The universe that the tests' routers join.
+const (
+	testUniverse       = "test"
+	testUniverseSecret = "password"
+)
+
 var testData = []byte("The quick brown fox jumps over the lazy dog. ")
 
 // TestPeeringInit checks that two routers peer, and that the link encryption
-// they set up works both ways. Both have Ed25519 identities, of the legacy
-// suite, so the client offers that suite rather than the one it selected.
+// they set up works both ways. The dialing router offers its suites, and the
+// other picks the first of its own preference that is offered: not the
+// dialing router's first or last offer, not the first of the default
+// preference and not the suite of their Ed25519 identities.
 func TestPeeringInit(t *testing.T) {
 	t.Parallel()
 
 	cA := config.MakeTestConfig(config.Store{
 		Router: config.Router{
-			Universe:       "test",
-			UniverseSecret: "password",
-			Suite:          "LiteV1",
+			Universe:         testUniverse,
+			UniverseSecret:   testUniverseSecret,
+			EncryptionSuites: []string{m.LegacySuite, liteV1, solidV1},
 		},
 	})
 	cB := config.MakeTestConfig(config.Store{
 		Router: config.Router{
-			Universe:       "test",
-			UniverseSecret: "password",
+			Universe:         testUniverse,
+			UniverseSecret:   testUniverseSecret,
+			EncryptionSuites: []string{liteV1, solidV1, m.LegacySuite},
 		},
 	})
 
@@ -81,8 +99,8 @@ func TestPeeringInit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, linkEnc := range []*state.EncryptionSession{linkEncA, linkEncB} {
-		if got := linkEnc.Suite(); got != m.LegacySuite {
-			t.Fatalf("link encryption uses suite %q, want %s", got, m.LegacySuite)
+		if got := linkEnc.Suite(); got != liteV1 {
+			t.Fatalf("link encryption uses suite %q, want %s", got, liteV1)
 		}
 	}
 
@@ -219,4 +237,80 @@ func (stub *testInstance) FrameBuilder() *frame.Builder {
 // RoutingTable returns the routing table.
 func (stub *testInstance) RoutingTable() *m.RoutingTable {
 	return stub.RoutingTableStub
+}
+
+// TestPeeringRefusesIdentitySuite checks that a router whose config accepts
+// identities of some suites only refuses to peer with a router whose identity
+// is of another suite, so that such a router does not get into its table or
+// a link; and that the refused router does not get in through the handshake
+// either way round.
+func TestPeeringRefusesIdentitySuite(t *testing.T) {
+	t.Parallel()
+
+	for _, refusingDials := range []bool{true, false} {
+		refusing := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+			Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret, IdentitySuites: []string{solidV1}},
+		})), nil)
+		other := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+			Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
+		})), nil)
+
+		stateR, msgFromR, err := refusing.createPeeringRequest(refusingDials)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateO, msgFromO, err := other.createPeeringRequest(!refusingDials)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var refused error
+		for refused == nil && (msgFromR != nil || msgFromO != nil) {
+			var newMsgFromR, newMsgFromO frame.Frame
+			newMsgFromR, refused = stateR.handle(msgFromO)
+			if refused != nil {
+				break
+			}
+			newMsgFromO, err = stateO.handle(msgFromR)
+			if err != nil {
+				t.Fatalf("refusing dials %v: other router failed first: %v", refusingDials, err)
+			}
+			msgFromR, msgFromO = newMsgFromR, newMsgFromO
+		}
+		if !errors.Is(refused, state.ErrIdentityNotAccepted) {
+			t.Fatalf("refusing dials %v: got %v, want %v", refusingDials, refused, state.ErrIdentityNotAccepted)
+		}
+		if refusing.instance.State().GetSession(other.instance.Identity().IP) != nil {
+			t.Fatalf("refusing dials %v: refused router got into the table", refusingDials)
+		}
+	}
+}
+
+// TestPeeringResponseKnownAnswer pins the encoding of a peering response, with
+// the dialing router's offer of a key exchange per suite in its order of
+// preference, so that a change of the format, which routers must agree on,
+// fails here.
+func TestPeeringResponseKnownAnswer(t *testing.T) {
+	t.Parallel()
+
+	const want = "a261634109636b787382a2617467536f6c69645631616b420102a2617469436c61737369635631616b4103"
+	response := peeringResponse{
+		Challenge:    []byte{9},
+		KeyExchanges: []state.KeyShare{{Type: solidV1, Key: []byte{1, 2}}, {Type: m.LegacySuite, Key: []byte{3}}},
+	}
+	got, err := cbor.Marshal(&response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(got) != want {
+		t.Fatalf("encoded %x, want %s", got, want)
+	}
+	data, _ := hex.DecodeString(want)
+	var decoded peeringResponse
+	err = cbor.Unmarshal(data, &decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded, response) {
+		t.Fatalf("decoded %+v, want %+v", decoded, response)
+	}
 }

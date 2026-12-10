@@ -845,7 +845,7 @@ func TestServerDropsFailedKeyExchange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.KeyExchange, r.KeyExchangeType = make([]byte, 32), m.LegacySuite
+	r.KeyExchanges = []state.KeyShare{{Type: m.LegacySuite, Key: make([]byte, 32)}}
 	msg, err := cbor.Marshal(r)
 	if err != nil {
 		t.Fatal(err)
@@ -936,7 +936,7 @@ func TestHandshakeAdmitsDialedPeerToFullTable(t *testing.T) {
 			iA := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{NetworkSize: 1}}))
 			iB := getTestInstance(t, config.MakeTestConfig(config.Store{}))
 			held := netip.MustParseAddr("fd00::1")
-			err := iA.State().AddRouter(&m.PublicAddress{IP: held}, false)
+			err := iA.State().AddRouter(&m.PublicAddress{IP: held, Type: crop.KeyPairTypeEd25519}, false)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/state"
 )
 
 // FuzzPingMessages feeds the ping parsers the message of a ping frame from any
@@ -30,7 +31,7 @@ func FuzzPingMessages(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	body, err := cbor.Marshal(&HelloPingRequest{KeyExchange: []byte("kx"), KeyExchangeType: m.LegacySuite})
+	body, err := cbor.Marshal(&HelloPingRequest{KeyExchanges: []state.KeyShare{{Type: m.LegacySuite, Key: []byte("kx")}}})
 	if err != nil {
 		f.Fatal(err)
 	}

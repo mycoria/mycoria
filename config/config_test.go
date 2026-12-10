@@ -1,47 +1,101 @@
 package config
 
-import "testing"
+import (
+	"slices"
+	"testing"
 
-// solidV1 is the suite that a router selects by default.
-const solidV1 = "SolidV1"
+	"github.com/mycoria/crop"
+)
 
-// TestSelectedSuite checks that router.suite selects any suite that routers
-// support, and SolidV1 if it is not set, and that a config with a suite that
-// routers do not support fails to load, so that a typo fails at startup
-// instead of every key exchange.
-func TestSelectedSuite(t *testing.T) {
+// The names of the suites that the tests use.
+const (
+	classicV1 = "ClassicV1"
+	liteV1    = "LiteV1"
+	solidV1   = "SolidV1"
+)
+
+// TestSuiteSettings checks that router.encryptionSuites and
+// router.identitySuites take any supported suites, in the order given, and
+// default to every suite, the post-quantum ones preferred; and that a config
+// with a suite that routers do not support, a suite listed twice or an empty
+// list fails to load, so that a typo fails at startup instead of every key
+// exchange.
+func TestSuiteSettings(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		suite string
-		want  string
-		fails bool
+		name       string
+		encryption []string
+		identity   []string
+		want       []string
+		accepts    []crop.KeyPairType
+		refuses    []crop.KeyPairType
+		fails      bool
 	}{
-		{suite: "", want: solidV1},
-		{suite: solidV1, want: solidV1},
-		{suite: "LiteV1", want: "LiteV1"},
-		{suite: "ClassicV1", want: "ClassicV1"},
-		{suite: "solidv1", fails: true},
-		{suite: "ECDH-X25519/BLAKE3", fails: true},
+		{
+			name:    "defaults",
+			want:    []string{solidV1, liteV1, classicV1},
+			accepts: []crop.KeyPairType{crop.KeyPairTypeEd25519, crop.LiteV1.KeyPairType(), crop.SolidV1.KeyPairType()},
+			refuses: []crop.KeyPairType{"", "Ed448"},
+		},
+		{
+			name:       "set",
+			encryption: []string{liteV1, solidV1},
+			identity:   []string{solidV1},
+			want:       []string{liteV1, solidV1},
+			accepts:    []crop.KeyPairType{crop.SolidV1.KeyPairType()},
+			refuses:    []crop.KeyPairType{crop.KeyPairTypeEd25519, crop.LiteV1.KeyPairType()},
+		},
+		{name: "unsupported encryption suite", encryption: []string{"solidv1"}, fails: true},
+		{name: "unsupported identity suite", identity: []string{"ECDH-X25519/BLAKE3"}, fails: true},
+		{name: "encryption suite twice", encryption: []string{liteV1, solidV1, liteV1}, fails: true},
+		{name: "identity suite twice", identity: []string{solidV1, solidV1}, fails: true},
+		{name: "no encryption suite", encryption: []string{}, fails: true},
+		{name: "no identity suite", identity: []string{}, fails: true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.suite, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			c, err := Store{Router: Router{Suite: tt.suite}}.parse(true)
+			c, err := Store{Router: Router{EncryptionSuites: tt.encryption, IdentitySuites: tt.identity}}.parse(true)
 			if tt.fails {
 				if err == nil {
-					t.Fatalf("config with suite %q loaded", tt.suite)
+					t.Fatal("config loaded")
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := c.SelectedSuite(); got != tt.want {
-				t.Fatalf("selected suite %q, want %q", got, tt.want)
+			if got := c.EncryptionSuites(); !slices.Equal(got, tt.want) {
+				t.Fatalf("encryption suites %v, want %v", got, tt.want)
+			}
+			for _, keyType := range tt.accepts {
+				if !c.AcceptsIdentity(keyType) {
+					t.Errorf("refuses identities of %q", keyType)
+				}
+			}
+			for _, keyType := range tt.refuses {
+				if c.AcceptsIdentity(keyType) {
+					t.Errorf("accepts identities of %q", keyType)
+				}
 			}
 		})
+	}
+}
+
+// TestEncryptionSuitesCopied checks that the caller of EncryptionSuites gets a
+// slice of its own, so that changing it changes no setting.
+func TestEncryptionSuitesCopied(t *testing.T) {
+	t.Parallel()
+
+	c, err := Store{Router: Router{EncryptionSuites: []string{liteV1}}}.parse(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.EncryptionSuites()[0] = classicV1
+	if got := c.EncryptionSuites(); got[0] != liteV1 {
+		t.Fatalf("encryption suites %v after the caller changed them", got)
 	}
 }
 

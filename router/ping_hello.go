@@ -159,10 +159,10 @@ func (h *HelloPingHandler) Clean(w *mgr.WorkerCtx) error {
 	return nil
 }
 
-// HelloPingRequest is a hello ping request.
+// HelloPingRequest is a hello ping request. It offers a key exchange of each
+// suite that the sender sets up encryption with, by its preference.
 type HelloPingRequest struct {
-	KeyExchange     []byte `cbor:"kx,omitempty"  json:"kx,omitempty"`
-	KeyExchangeType string `cbor:"kxt,omitempty" json:"kxt,omitempty"`
+	KeyExchanges []state.KeyShare `cbor:"kxs,omitempty" json:"kxs,omitempty"`
 
 	MTU int `cbor:"mtu,omitempty" json:"mtu,omitempty"`
 }
@@ -192,10 +192,11 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 		notify: make(chan struct{}),
 	}
 
-	// Initialize encryption session decoupled, as destination may not be known.
-	suite := h.r.instance.State().OfferSuite(dstIP)
+	// Initialize encryption session decoupled, as destination may not be
+	// known. Offer a key exchange of every suite that this router sets up
+	// encryption with; the destination picks one.
 	pingState.encSession = state.NewEncryptionSession(h.r.instance.Identity().IP, dstIP)
-	kxKey, kxType, err := pingState.encSession.InitKeyClientStart(suite)
+	offers, err := pingState.encSession.InitKeyClientStart(h.r.instance.Config().EncryptionSuites())
 	if err != nil {
 		return nil, fmt.Errorf("init key exchange: %w", err)
 	}
@@ -211,9 +212,8 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 
 	// Create request and send it.
 	request := HelloPingRequest{
-		KeyExchange:     kxKey,
-		KeyExchangeType: kxType,
-		MTU:             h.r.instance.Config().TunMTU(),
+		KeyExchanges: offers,
+		MTU:          h.r.instance.Config().TunMTU(),
 	}
 	data, err := cbor.Marshal(&request)
 	if err != nil {
@@ -285,7 +285,7 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 	// Drop the exchange keys once the keys are set up, as nothing derives
 	// more sessions from a hello's key exchange.
 	encSession := session.Encryption()
-	kxKey, kxType, err := encSession.InitKeyServer(request.KeyExchange, request.KeyExchangeType)
+	kxKey, kxType, err := encSession.InitKeyServer(request.KeyExchanges, h.r.instance.Config().EncryptionSuites())
 	if err != nil {
 		return fmt.Errorf("server key exchange: %w", err)
 	}

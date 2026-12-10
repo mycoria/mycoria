@@ -200,12 +200,12 @@ func testKeys(t *testing.T, clientIP, serverIP netip.Addr) (client, server *stat
 	t.Helper()
 
 	client = state.NewEncryptionSession(clientIP, serverIP)
-	kxKey, kxType, err := client.InitKeyClientStart(m.DefaultSuite)
+	offers, err := client.InitKeyClientStart([]string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server = state.NewEncryptionSession(serverIP, clientIP)
-	reply, replyType, err := server.InitKeyServer(kxKey, kxType)
+	reply, replyType, err := server.InitKeyServer(offers, []string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}

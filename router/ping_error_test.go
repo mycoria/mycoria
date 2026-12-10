@@ -9,6 +9,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/time/rate"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -77,7 +78,7 @@ func TestErrorBudgetsByStanding(t *testing.T) {
 	h.toUnknown = rate.NewLimiter(0, 1)
 	sentErrors := recordErrors(r)
 	known, unknown := netip.MustParseAddr("fd12::1"), netip.MustParseAddr("fd12::2")
-	err := r.instance.State().AddRouter(&m.PublicAddress{IP: known}, false)
+	err := r.instance.State().AddRouter(&m.PublicAddress{IP: known, Type: crop.KeyPairTypeEd25519}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

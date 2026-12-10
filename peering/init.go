@@ -101,11 +101,13 @@ type peeringRequest struct {
 	TunMTU      int `cbor:"tmtu,omitempty" json:"tmtu,omitempty"`
 }
 
+// peeringResponse answers a peering request. In it, the dialing router offers
+// a key exchange of each suite that it sets up encryption with, by its
+// preference.
 type peeringResponse struct {
-	Challenge       []byte `cbor:"c,omitempty"   json:"c,omitempty"`
-	UniverseAuth    []byte `cbor:"ua,omitempty"  json:"ua,omitempty"`
-	KeyExchange     []byte `cbor:"kx,omitempty"  json:"kx,omitempty"`
-	KeyExchangeType string `cbor:"kxt,omitempty" json:"kxt,omitempty"`
+	Challenge    []byte           `cbor:"c,omitempty"   json:"c,omitempty"`
+	UniverseAuth []byte           `cbor:"ua,omitempty"  json:"ua,omitempty"`
+	KeyExchanges []state.KeyShare `cbor:"kxs,omitempty" json:"kxs,omitempty"`
 
 	Err string `cbor:"err,omitempty" json:"err,omitempty"`
 }
@@ -360,21 +362,20 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// Sign it with the frame later.
 	resp.Challenge = r.Challenge
 
-	// Generate key exchange, of the suite that the peer's verified identity
-	// calls for. It comes before the router is reserved at step 2 and
-	// replaces an exchange that this router started with it before, which
-	// the session keeps apart from server exchanges. That is safe because
-	// this router dials one router at a time, as the connect manager does:
-	// two dials to one router at once would replace each other's exchange.
+	// Offer a key exchange of every suite that this router sets up
+	// encryption with; the peer picks one. It comes before the router is
+	// reserved at step 2 and replaces exchanges that this router started with
+	// it before, which the session keeps apart from server exchanges. That is
+	// safe because this router dials one router at a time, as the connect
+	// manager does: two dials to one router at once would replace each
+	// other's exchanges.
 	if state.client {
-		suite := m.OfferSuite(remoteAddr.Type, state.peering.instance.Config().SelectedSuite())
-		kxKey, kxType, err := state.session.Encryption().InitKeyClientStart(suite)
+		offers, err := state.session.Encryption().InitKeyClientStart(state.peering.instance.Config().EncryptionSuites())
 		if err != nil {
 			return nil, fmt.Errorf("init key exchange: %w", err)
 		}
 		state.kxStarted = true
-		resp.KeyExchange = kxKey
-		resp.KeyExchangeType = kxType
+		resp.KeyExchanges = offers
 	}
 
 	// Create response frame.
@@ -456,7 +457,7 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	// A server needs the client's key exchange. Check it before reserving
 	// the router, so that a response that the router sent as server, which
 	// an attacker that dialled both routers relays, reserves nothing.
-	if !state.client && (len(r.KeyExchange) == 0 || r.KeyExchangeType == "") {
+	if !state.client && len(r.KeyExchanges) == 0 {
 		return nil, errors.New("key exchange missing")
 	}
 
@@ -478,7 +479,7 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	// Process key exchange.
 	if !state.client {
 		state.kxCompleting = true
-		kxKey, kxType, err := state.session.Encryption().InitKeyServer(r.KeyExchange, r.KeyExchangeType)
+		kxKey, kxType, err := state.session.Encryption().InitKeyServer(r.KeyExchanges, state.peering.instance.Config().EncryptionSuites())
 		if err != nil {
 			return nil, fmt.Errorf("process key exchange: %w", err)
 		}

@@ -22,6 +22,9 @@ var (
 // Encryption Errors.
 var (
 	ErrEncryptionNotSetUp = errors.New("encryption is not set up")
+	// ErrNoCommonSuite is returned when a router offers a key exchange of
+	// none of the suites that this router sets up encryption with.
+	ErrNoCommonSuite = errors.New("no common suite")
 	// ErrKeysDoNotOpen is returned for a frame that failed to open under keys
 	// that never opened one, once enough did; see EncryptionSession.Open.
 	ErrKeysDoNotOpen = errors.New("encryption keys do not open frames")

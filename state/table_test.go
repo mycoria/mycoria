@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/storage"
@@ -31,7 +32,7 @@ func newTestTable(t *testing.T, limit int, friend netip.Addr) *State {
 func addHeld(t *testing.T, st *State, ip netip.Addr, until time.Time) *Session {
 	t.Helper()
 
-	err := st.AddRouter(&m.PublicAddress{IP: ip}, true)
+	err := st.AddRouter(&m.PublicAddress{IP: ip, Type: crop.KeyPairTypeEd25519}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +91,7 @@ func TestTableEvictsLeastHeld(t *testing.T) {
 				addHeld(t, st, ip, now.Add(hold))
 			}
 
-			err = st.AddRouter(&m.PublicAddress{IP: test.newcomer}, test.pastLimit)
+			err = st.AddRouter(&m.PublicAddress{IP: test.newcomer, Type: crop.KeyPairTypeEd25519}, test.pastLimit)
 			if !errors.Is(err, test.want) {
 				t.Fatalf("got %v, want %v", err, test.want)
 			}
@@ -147,7 +148,7 @@ func TestTableRefusesUntilHoldRunsOut(t *testing.T) {
 	for i := range 200 {
 		addHeld(t, flooded, testIP(100+i), start.Add(-time.Hour))
 	}
-	err := flooded.AddRouter(&m.PublicAddress{IP: testIP(0)}, false)
+	err := flooded.AddRouter(&m.PublicAddress{IP: testIP(0), Type: crop.KeyPairTypeEd25519}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +164,7 @@ func TestTableKeepsReplayStateWhileHeld(t *testing.T) {
 	t.Parallel()
 
 	st := newTestTable(t, 1, netip.Addr{})
-	err := st.AddRouter(&m.PublicAddress{IP: testIP(0)}, false)
+	err := st.AddRouter(&m.PublicAddress{IP: testIP(0), Type: crop.KeyPairTypeEd25519}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ func TestTableKeepsReplayStateWhileHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = st.AddRouter(&m.PublicAddress{IP: testIP(1)}, false)
+	err = st.AddRouter(&m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}, false)
 	if !errors.Is(err, ErrTableFull) {
 		t.Fatalf("newcomer: got %v, want %v", err, ErrTableFull)
 	}
@@ -345,7 +346,7 @@ func TestTableConcurrent(t *testing.T) {
 		wg.Go(func() {
 			for j := range 100 {
 				ip := testIP(i*100 + j)
-				err := st.AddRouter(&m.PublicAddress{IP: ip}, false)
+				err := st.AddRouter(&m.PublicAddress{IP: ip, Type: crop.KeyPairTypeEd25519}, false)
 				if err != nil && !errors.Is(err, ErrTableFull) {
 					t.Error(err)
 				}
@@ -371,11 +372,11 @@ func setUpEncryption(t *testing.T) *EncryptionSession {
 	t.Helper()
 
 	client := sessionOfA()
-	kxKey, kxType, err := client.InitKeyClientStart(m.DefaultSuite)
+	kxKey, err := client.InitKeyClientStart([]string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, replyType, err := sessionOfB().InitKeyServer(kxKey, kxType)
+	reply, replyType, err := sessionOfB().InitKeyServer(kxKey, []string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +396,7 @@ func TestTableEvictsNewRoutersLast(t *testing.T) {
 	st := newTestTable(t, 2, netip.Addr{})
 	addHeld(t, st, testIP(0), time.Now().Add(-time.Hour))
 	for _, ip := range []netip.Addr{testIP(1), testIP(2)} {
-		err := st.AddRouter(&m.PublicAddress{IP: ip}, false)
+		err := st.AddRouter(&m.PublicAddress{IP: ip, Type: crop.KeyPairTypeEd25519}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -431,7 +432,7 @@ func TestEvictedRouterRefusesSignedFrames(t *testing.T) {
 	}
 
 	s.keepUntil.Store(now.Add(-time.Hour).UnixNano())
-	err = st.AddRouter(&m.PublicAddress{IP: testIP(1)}, false)
+	err = st.AddRouter(&m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +489,7 @@ func TestSessionBurnsReplacedKeys(t *testing.T) {
 	third := setUpEncryption(t)
 	s.SetEncryptionSession(third)
 	s.keepUntil.Store(now.Add(-time.Hour).UnixNano())
-	err := st.AddRouter(&m.PublicAddress{IP: testIP(1)}, false)
+	err := st.AddRouter(&m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,5 +523,44 @@ func TestDropEncryptionSession(t *testing.T) {
 	}
 	if current.IsSetUp() || s.Encryption() == current {
 		t.Fatal("dropped session not burned or still the router's")
+	}
+}
+
+// TestIdentitySuites checks that a router whose config accepts identities of
+// some suites only refuses other routers with an identity of another suite,
+// with ErrIdentityNotAccepted, and leaves them out when it loads its stored
+// routers, so that such a router never gets into its table; and that it
+// takes routers of an accepted suite.
+func TestIdentitySuites(t *testing.T) {
+	t.Parallel()
+
+	classic := &m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}
+	solid := &m.PublicAddress{IP: testIP(2), Type: crop.SolidV1.KeyPairType()}
+	newState := func() *State {
+		return New(&instanceStub{
+			IdentityStub: &m.Address{IP: testRouterA},
+			ConfigStub:   &config.Config{Router: config.Router{IdentitySuites: []string{"SolidV1"}}},
+		}, nil)
+	}
+
+	added := newState()
+	err := added.AddRouter(classic, true)
+	if !errors.Is(err, ErrIdentityNotAccepted) {
+		t.Fatalf("added a router of a suite that is not accepted: %v", err)
+	}
+	err = added.AddRouter(solid, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	loaded := newState()
+	loaded.load([]*storage.StoredRouter{{Address: classic}, {Address: solid}})
+	for name, st := range map[string]*State{"added": added, "loaded": loaded} {
+		if st.GetSession(classic.IP) != nil {
+			t.Errorf("%s: table holds a router of a suite that is not accepted", name)
+		}
+		if st.GetSession(solid.IP) == nil {
+			t.Errorf("%s: table lacks a router of an accepted suite", name)
+		}
 	}
 }

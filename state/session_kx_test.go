@@ -2,9 +2,9 @@ package state
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync"
@@ -12,34 +12,35 @@ import (
 	"time"
 
 	"github.com/mycoria/crop"
-	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 )
 
-// The names of the suites that the tests use besides the legacy one.
+// The names of the suites that the tests use.
 const (
-	liteV1  = "LiteV1"
-	solidV1 = "SolidV1"
+	classicV1 = "ClassicV1"
+	liteV1    = "LiteV1"
+	solidV1   = "SolidV1"
 )
 
 // linkFrames is the purpose of the ciphers of link frames, which the peering
 // handshake derives.
 const linkFrames = "link frames"
 
-// runKeyExchange runs a key exchange of the given suite, in which change, if
-// not nil, changes what the server gets, and returns the server's error, or
+// runKeyExchange runs a key exchange in which the client offers the given
+// suite and the server accepts every suite, in which change, if not nil,
+// changes the offer that the server gets, and returns the server's error, or
 // the client's.
-func runKeyExchange(t *testing.T, client, server *EncryptionSession, suite string, change func(kxKey []byte, kxType string) ([]byte, string)) error {
+func runKeyExchange(t *testing.T, client, server *EncryptionSession, suite string, change func(offer KeyShare) KeyShare) error {
 	t.Helper()
 
-	kxKey, kxType, err := client.InitKeyClientStart(suite)
+	offers, err := client.InitKeyClientStart([]string{suite})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if change != nil {
-		kxKey, kxType = change(kxKey, kxType)
+		offers[0] = change(offers[0])
 	}
-	kxKey, kxType, err = server.InitKeyServer(kxKey, kxType)
+	kxKey, kxType, err := server.InitKeyServer(offers, m.DefaultEncryptionSuites())
 	if err != nil {
 		return err
 	}
@@ -125,19 +126,19 @@ func TestKeyExchangeSuites(t *testing.T) {
 			t.Parallel()
 
 			client, server := newSessionPair()
-			kxKey, kxType, err := client.InitKeyClientStart(suite)
+			offers, err := client.InitKeyClientStart([]string{suite})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if kxType != suite {
-				t.Fatalf("suite %s has key exchange type %q, want its name", suite, kxType)
+			if len(offers) != 1 || offers[0].Type != suite {
+				t.Fatalf("suite %s offered as %+v, want its name as the key exchange type", suite, offers)
 			}
-			reply, replyType, err := server.InitKeyServer(kxKey, kxType)
+			reply, replyType, err := server.InitKeyServer(offers, m.DefaultEncryptionSuites())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if replyType != kxType {
-				t.Fatalf("server replied with key exchange type %q to %q", replyType, kxType)
+			if replyType != suite {
+				t.Fatalf("server replied with key exchange type %q to %q", replyType, suite)
 			}
 			err = client.InitKeyClientComplete(reply, replyType)
 			if err != nil {
@@ -168,29 +169,29 @@ func TestKeyExchangeRefused(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		change func(suite string, kxKey []byte, kxType string) ([]byte, string)
+		change func(suite string, offer KeyShare) KeyShare
 	}{
-		{name: "unknown type", change: func(_ string, kxKey []byte, _ string) ([]byte, string) {
-			return kxKey, "ECDH-X448/BLAKE3"
+		{name: "unknown type", change: func(_ string, offer KeyShare) KeyShare {
+			return KeyShare{Type: "ECDH-X448/BLAKE3", Key: offer.Key}
 		}},
-		{name: "no type", change: func(_ string, kxKey []byte, _ string) ([]byte, string) {
-			return kxKey, ""
+		{name: "no type", change: func(_ string, offer KeyShare) KeyShare {
+			return KeyShare{Key: offer.Key}
 		}},
-		{name: "type from before suites", change: func(_ string, kxKey []byte, _ string) ([]byte, string) {
-			return kxKey, "ECDH-X25519/BLAKE3"
+		{name: "type from before suites", change: func(_ string, offer KeyShare) KeyShare {
+			return KeyShare{Type: "ECDH-X25519/BLAKE3", Key: offer.Key}
 		}},
-		{name: "truncated key", change: func(_ string, kxKey []byte, kxType string) ([]byte, string) {
-			return kxKey[:len(kxKey)-1], kxType
+		{name: "truncated key", change: func(_ string, offer KeyShare) KeyShare {
+			return KeyShare{Type: offer.Type, Key: offer.Key[:len(offer.Key)-1]}
 		}},
-		{name: "no key", change: func(_ string, _ []byte, kxType string) ([]byte, string) {
-			return nil, kxType
+		{name: "no key", change: func(_ string, offer KeyShare) KeyShare {
+			return KeyShare{Type: offer.Type}
 		}},
-		{name: "key of another suite", change: func(suite string, kxKey []byte, _ string) ([]byte, string) {
+		{name: "key of another suite", change: func(suite string, offer KeyShare) KeyShare {
 			other := solidV1
 			if suite == other {
 				other = liteV1
 			}
-			return kxKey, other
+			return KeyShare{Type: other, Key: offer.Key}
 		}},
 	}
 	for _, suite := range m.SuiteNames() {
@@ -199,8 +200,8 @@ func TestKeyExchangeRefused(t *testing.T) {
 				t.Parallel()
 
 				client, server := newSessionPair()
-				err := runKeyExchange(t, client, server, suite, func(kxKey []byte, kxType string) ([]byte, string) {
-					return tt.change(suite, kxKey, kxType)
+				err := runKeyExchange(t, client, server, suite, func(offer KeyShare) KeyShare {
+					return tt.change(suite, offer)
 				})
 				if err == nil {
 					t.Fatal("key exchange succeeded")
@@ -240,11 +241,11 @@ func TestKeyExchangeReply(t *testing.T) {
 			t.Parallel()
 
 			client, server := newSessionPair()
-			kxKey, kxType, err := client.InitKeyClientStart(suite)
+			offers, err := client.InitKeyClientStart([]string{suite})
 			if err != nil {
 				t.Fatal(err)
 			}
-			reply, replyType, err := server.InitKeyServer(kxKey, kxType)
+			reply, replyType, err := server.InitKeyServer(offers, m.DefaultEncryptionSuites())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -266,19 +267,6 @@ func TestKeyExchangeReply(t *testing.T) {
 			}
 			checkSessionCiphers(t, client, server)
 		})
-	}
-}
-
-// TestInitKeyClientStartUnknownSuite checks that a client starts no key
-// exchange of a suite that routers do not support.
-func TestInitKeyClientStartUnknownSuite(t *testing.T) {
-	t.Parallel()
-
-	for _, suite := range []string{"", "solidv1", "ECDH-X25519/BLAKE3"} {
-		_, _, err := sessionOfA().InitKeyClientStart(suite)
-		if err == nil {
-			t.Fatalf("client started a key exchange of suite %q", suite)
-		}
 	}
 }
 
@@ -432,45 +420,6 @@ func TestKeyExchangeSwitchSuites(t *testing.T) {
 	}
 }
 
-// TestStateOfferSuite checks that a router offers a stored router the suite
-// that its identity calls for: the legacy suite to one with an Ed25519
-// identity, and the selected suite to one with an identity of another suite;
-// and that it offers the legacy suite to a router it has not stored.
-func TestStateOfferSuite(t *testing.T) {
-	t.Parallel()
-
-	legacy, _, err := m.GeneratePrivacyAddress(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	other := &m.PublicAddress{IP: netip.MustParseAddr("fd00::1"), Type: crop.SolidV1.KeyPairType()}
-	s := New(&instanceStub{
-		IdentityStub: legacy,
-		ConfigStub:   &config.Config{Router: config.Router{Suite: liteV1}},
-	}, nil)
-	for _, addr := range []*m.PublicAddress{&legacy.PublicAddress, other} {
-		err = s.AddRouter(addr, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	tests := []struct {
-		name string
-		ip   netip.Addr
-		want string
-	}{
-		{name: "Ed25519 identity", ip: legacy.IP, want: m.LegacySuite},
-		{name: "identity of another suite", ip: other.IP, want: liteV1},
-		{name: "unknown router", ip: netip.MustParseAddr("fd00::2"), want: m.LegacySuite},
-	}
-	for _, tt := range tests {
-		if got := s.OfferSuite(tt.ip); got != tt.want {
-			t.Errorf("%s: offers %q, want %q", tt.name, got, tt.want)
-		}
-	}
-}
-
 // TestCrossedKeyExchange checks that a key exchange that a client started
 // completes with keys that match its server's, when a server key exchange with
 // another client, of any suite, and its InitCleanup come in between, as when
@@ -486,7 +435,7 @@ func TestCrossedKeyExchange(t *testing.T) {
 				t.Parallel()
 
 				client := sessionOfA()
-				kxKey, kxType, err := client.InitKeyClientStart(started)
+				offers, err := client.InitKeyClientStart([]string{started})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -497,7 +446,7 @@ func TestCrossedKeyExchange(t *testing.T) {
 				client.InitCleanup()
 
 				server := sessionOfB()
-				reply, replyType, err := server.InitKeyServer(kxKey, kxType)
+				reply, replyType, err := server.InitKeyServer(offers, m.DefaultEncryptionSuites())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -556,11 +505,11 @@ func TestInitKeyClientCancel(t *testing.T) {
 			t.Parallel()
 
 			client := sessionOfA()
-			kxKey, kxType, err := client.InitKeyClientStart(suite)
+			offers, err := client.InitKeyClientStart([]string{suite})
 			if err != nil {
 				t.Fatal(err)
 			}
-			reply, replyType, err := sessionOfB().InitKeyServer(kxKey, kxType)
+			reply, replyType, err := sessionOfB().InitKeyServer(offers, m.DefaultEncryptionSuites())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -599,7 +548,7 @@ func TestInitKeyClientCompleteDropsClientKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if client.kx != nil || client.kxSuite != "" {
+			if client.kx != nil {
 				t.Fatal("completed key exchange kept the started one")
 			}
 		})
@@ -619,11 +568,11 @@ func TestBurnedSessionIsUnusable(t *testing.T) {
 		t.Fatal(err)
 	}
 	sealed := sealTestMessage(t, client, false)
-	pending, _, err := client.InitKeyClientStart(m.DefaultSuite)
+	pending, err := client.InitKeyClientStart([]string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, replyType, err := sessionOfB().InitKeyServer(pending, m.DefaultSuite)
+	reply, replyType, err := sessionOfB().InitKeyServer(pending, m.DefaultEncryptionSuites())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,15 +595,15 @@ func TestBurnedSessionIsUnusable(t *testing.T) {
 	if err == nil {
 		t.Fatal("burned session completed its key exchange")
 	}
-	_, _, err = client.InitKeyClientStart(m.DefaultSuite)
+	_, err = client.InitKeyClientStart([]string{m.DefaultSuite})
 	if !errors.Is(err, errSessionBurned) {
 		t.Fatalf("client start: got %v, want %v", err, errSessionBurned)
 	}
-	kxKey, kxType, err := sessionOfA().InitKeyClientStart(m.DefaultSuite)
+	offers, err := sessionOfA().InitKeyClientStart([]string{m.DefaultSuite})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = server.InitKeyServer(kxKey, kxType)
+	_, _, err = server.InitKeyServer(offers, m.DefaultEncryptionSuites())
 	if !errors.Is(err, errSessionBurned) {
 		t.Fatalf("server: got %v, want %v", err, errSessionBurned)
 	}
@@ -814,5 +763,127 @@ func TestAckBehind(t *testing.T) {
 	}
 	if sessionOfA().AckBehind(false, 0) {
 		t.Error("a session without keys takes an ack as behind")
+	}
+}
+
+// TestChooseOffer checks which offer a server takes: that of the first suite
+// of its own preference that is offered, whatever the client's order, so that
+// each router's preference holds where it answers; offers of suites that it
+// does not know are skipped, as a newer router may send them; and offers that
+// hold a suite twice or more than maxOffers, which no client sends, and offers
+// of none of its suites are refused, the latter with ErrNoCommonSuite.
+func TestChooseOffer(t *testing.T) {
+	t.Parallel()
+
+	share := func(suite string) KeyShare { return KeyShare{Type: suite, Key: []byte("key of " + suite)} }
+	// manyOffers returns n offers: suites unknown to routers, then LiteV1.
+	manyOffers := func(n int) []KeyShare {
+		offers := make([]KeyShare, n)
+		for i := range n - 1 {
+			offers[i] = share(fmt.Sprintf("FutureV%d", i))
+		}
+		offers[n-1] = share(liteV1)
+		return offers
+	}
+	tests := []struct {
+		name       string
+		offers     []KeyShare
+		preference []string
+		want       string
+		noCommon   bool
+	}{
+		{"server's preference", []KeyShare{share(classicV1), share(liteV1), share(solidV1)}, []string{liteV1, solidV1}, liteV1, false},
+		{"not the client's order", []KeyShare{share(classicV1), share(solidV1)}, []string{solidV1, classicV1}, solidV1, false},
+		{"unknown suite skipped", []KeyShare{share("FutureV9"), share(liteV1)}, []string{solidV1, liteV1}, liteV1, false},
+		{"no common suite", []KeyShare{share(classicV1)}, []string{solidV1, liteV1}, "", true},
+		{"no offer", nil, []string{solidV1}, "", true},
+		{"suite twice", []KeyShare{share(liteV1), share(liteV1)}, []string{liteV1}, "", false},
+		{"unknown suite twice", []KeyShare{share("FutureV9"), share("FutureV9"), share(liteV1)}, []string{liteV1}, "", false},
+		{"most offers", manyOffers(maxOffers), []string{liteV1}, liteV1, false},
+		{"too many offers", manyOffers(maxOffers + 1), []string{liteV1}, "", false},
+	}
+	for _, tt := range tests {
+		got, err := chooseOffer(tt.offers, tt.preference)
+		switch {
+		case tt.want != "":
+			if err != nil || got.Type != tt.want || string(got.Key) != "key of "+tt.want {
+				t.Errorf("%s: chose %+v, %v, want the offer of %s", tt.name, got, err, tt.want)
+			}
+		case tt.noCommon:
+			if !errors.Is(err, ErrNoCommonSuite) {
+				t.Errorf("%s: got %+v, %v, want %v", tt.name, got, err, ErrNoCommonSuite)
+			}
+		default:
+			if err == nil || errors.Is(err, ErrNoCommonSuite) {
+				t.Errorf("%s: got %+v, %v, want a refusal", tt.name, got, err)
+			}
+		}
+	}
+}
+
+// TestKeyExchangeNegotiation checks that a client that offers several suites
+// and a server set up encryption with the server's first preference among
+// them, with matching keys, and that the client then keeps none of its offers,
+// so that no later reply completes one; and that a server that shares no
+// suite with the client sets up nothing.
+func TestKeyExchangeNegotiation(t *testing.T) {
+	t.Parallel()
+
+	client, server := newSessionPair()
+	offers, err := client.InitKeyClientStart([]string{classicV1, liteV1, solidV1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offers) != 3 || offers[0].Type != classicV1 || offers[1].Type != liteV1 || offers[2].Type != solidV1 {
+		t.Fatalf("offers %+v, want one per suite in the order given", offers)
+	}
+
+	other := sessionOfB()
+	_, _, err = other.InitKeyServer(offers[:1], []string{solidV1, liteV1})
+	if !errors.Is(err, ErrNoCommonSuite) || other.IsSetUp() {
+		t.Fatalf("server without a common suite: got %v, set up %v", err, other.IsSetUp())
+	}
+
+	reply, replyType, err := server.InitKeyServer(offers, []string{liteV1, solidV1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replyType != liteV1 {
+		t.Fatalf("server chose %s, want its first preference that is offered, %s", replyType, liteV1)
+	}
+	err = client.InitKeyClientComplete(reply, replyType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Suite() != liteV1 || server.Suite() != liteV1 {
+		t.Fatalf("suites %q (client) and %q (server), want %s", client.Suite(), server.Suite(), liteV1)
+	}
+	checkSessionCiphers(t, client, server)
+	if client.kx != nil {
+		t.Fatal("client kept offers after it completed one")
+	}
+}
+
+// TestInitKeyClientStartRefusesSuites checks that a client offers nothing,
+// and keeps the offers it made before, for a list of suites that is empty,
+// holds a suite twice or a suite that routers do not support, so that an
+// offer never holds what a server refuses.
+func TestInitKeyClientStartRefusesSuites(t *testing.T) {
+	t.Parallel()
+
+	client := sessionOfA()
+	_, err := client.InitKeyClientStart([]string{liteV1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := client.kx[liteV1]
+	for _, suites := range [][]string{nil, {solidV1, solidV1}, {solidV1, "solidv1"}} {
+		offers, err := client.InitKeyClientStart(suites)
+		if err == nil || offers != nil {
+			t.Errorf("offered %+v for %q", offers, suites)
+		}
+	}
+	if len(client.kx) != 1 || client.kx[liteV1] != before {
+		t.Fatal("a refused offer changed the pending one")
 	}
 }
