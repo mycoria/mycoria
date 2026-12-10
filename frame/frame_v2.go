@@ -418,45 +418,6 @@ func (f *FrameV2) AppendixData() []byte {
 	return f.data[f.appendixIndex:]
 }
 
-// SetAppendixData sets the appendix data.
-func (f *FrameV2) SetAppendixData(appendix []byte) error {
-	origDataSize := len(f.data)
-
-	// Expand data so we have enough space.
-	f.data = f.data[:cap(f.data)]
-
-	// Add appendix data.
-	var endIndex int
-	switch {
-	case f.appendixIndex <= 0:
-		f.data = f.data[:origDataSize]
-		return errors.New("frame is not initialized")
-
-	case len(appendix) == 0:
-		// Remove appendix.
-		f.data = f.data[:f.appendixIndex]
-		return nil
-
-	case len(appendix) > frameV2AppendixLimit:
-		f.data = f.data[:origDataSize]
-		return errors.New("appendix data too big")
-
-	case len(appendix) > len(f.data)-f.appendixIndex:
-		f.data = f.data[:origDataSize]
-		return errors.New("not enough space for appendix")
-
-	default:
-		// Write new appendix.
-		endIndex = f.appendixIndex + len(appendix)
-		copy(f.data[f.appendixIndex:endIndex], appendix)
-
-		// Set end of frame.
-		f.data = f.data[:endIndex]
-
-		return nil
-	}
-}
-
 // FrameDataWithMargins returns the whole frame, including the given offset and overhead.
 // It fails for a frame of a sealed message type that is not sealed, so that
 // its plaintext never goes out.
@@ -487,10 +448,48 @@ func (f *FrameV2) FrameDataWithMargins(offset, overhead int) ([]byte, error) {
 
 // Clone return an exact copy of the frame.
 func (f *FrameV2) Clone() Frame {
+	// Copy the pooled slice to a new pooled slice of the same size, so that
+	// the clone keeps the frame's margins. A slice larger than every pool
+	// size is not pooled.
+	ps := f.builder.GetPooledSlice(len(f.pooledSlice))
+	if ps == nil {
+		ps = make([]byte, len(f.pooledSlice))
+	}
+	copy(ps, f.pooledSlice)
+	return f.copyInto(ps, f.psDataOffset, len(f.data))
+}
+
+// CloneWithAppendix returns a copy of the frame with the given appendix in
+// place of its own. The copy gets a pooled slice sized for the new appendix
+// and the builder's margins, whatever slice the frame is in, so that the
+// copy can be sent on a link: a copy in a slice of the frame's size, with the
+// appendix grown into its margins, would fail to send. The frame is left as
+// it is.
+func (f *FrameV2) CloneWithAppendix(appendix []byte) (Frame, error) {
+	switch {
+	case f.appendixIndex <= 0:
+		return nil, errors.New("frame is not initialized")
+	case len(appendix) > frameV2AppendixLimit:
+		return nil, errors.New("appendix data too big")
+	}
+
+	offset, overhead := f.builder.FrameMargins()
+	size := f.appendixIndex + len(appendix)
+	ps := f.builder.GetPooledSlice(offset + size + overhead)
+	if ps == nil {
+		return nil, errors.New("frame too big for slice")
+	}
+	copy(ps[offset:], f.data[:f.appendixIndex])
+	copy(ps[offset+f.appendixIndex:], appendix)
+	return f.copyInto(ps, offset, size), nil
+}
+
+// copyInto returns a frame from the pool with the fields of the frame, whose
+// data is the size bytes of pooledSlice from psDataOffset on.
+func (f *FrameV2) copyInto(pooledSlice []byte, psDataOffset, size int) *FrameV2 {
 	c := f.builder.framePool.Get().(*FrameV2) //nolint:forcetypeassert
 	c.dblReturnCheck.UnSet()
 
-	// Copy metadata.
 	c.messageIndex = f.messageIndex
 	c.dataStart = f.dataStart
 	c.dataEnd = f.dataEnd
@@ -500,20 +499,9 @@ func (f *FrameV2) Clone() Frame {
 	c.dst = f.dst
 	c.recvLink = f.recvLink
 	c.builder = f.builder
-	c.psDataOffset = f.psDataOffset
-
-	// Copy pooled slice to a new pooled slice of the same size, so that the
-	// clone keeps the frame's margins. A slice larger than every pool size is
-	// not pooled.
-	c.pooledSlice = f.builder.GetPooledSlice(len(f.pooledSlice))
-	if c.pooledSlice == nil {
-		c.pooledSlice = make([]byte, len(f.pooledSlice))
-	}
-	copy(c.pooledSlice, f.pooledSlice)
-
-	// Recreate correct data slice.
-	c.data = c.pooledSlice[c.psDataOffset : c.psDataOffset+len(f.data)]
-
+	c.pooledSlice = pooledSlice
+	c.psDataOffset = psDataOffset
+	c.data = pooledSlice[psDataOffset : psDataOffset+size]
 	return c
 }
 

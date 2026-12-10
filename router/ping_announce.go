@@ -254,9 +254,6 @@ forwardToPeers:
 			}
 		}
 
-		// Clone frame.
-		fwd := f.Clone()
-
 		// Marshal attachment.
 		attach := AnnouncePingAttachment{
 			Router:         h.r.instance.Identity().PublicAddress,
@@ -277,10 +274,17 @@ forwardToPeers:
 		}
 		attachData = append(attachData, sig...)
 
-		// Set new appendix and forward frame to peer.
-		err = fwd.SetAppendixData(attachData)
+		// Copy the frame with the attachment as its appendix and forward the
+		// copy to the peer. A copy that fails skips this peer only.
+		fwd, err := f.CloneWithAppendix(attachData)
 		if err != nil {
-			return fmt.Errorf("forward: set new appendix: %w", err)
+			w.Warn(
+				"failed to forward announce ping",
+				"src", f.SrcIP(),
+				"router", sendLink.Peer(),
+				"err", err,
+			)
+			continue forwardToPeers
 		}
 		err = h.r.instance.Switch().ForwardByPeer(fwd, sendLink.Peer())
 		if err != nil {

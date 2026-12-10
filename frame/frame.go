@@ -74,12 +74,14 @@ type Frame interface {
 	Signature() []byte
 	// AppendixData returns the appendix data.
 	AppendixData() []byte
-	// SetAppendixData sets the appendix data.
-	SetAppendixData(appendix []byte) error
 	// FrameDataWithMargins returns the whole frame, including the given offset and overhead.
 	FrameDataWithMargins(offset, overhead int) ([]byte, error)
 	// Clone return an exact copy of the frame.
 	Clone() Frame
+	// CloneWithAppendix returns a copy of the frame with the given appendix
+	// in place of its own, in a pooled slice sized for it and the builder's
+	// margins.
+	CloneWithAppendix(appendix []byte) (Frame, error)
 
 	// Cryptography Handlers
 

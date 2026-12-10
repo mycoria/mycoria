@@ -68,7 +68,10 @@ func FuzzParseFrame(f *testing.F) {
 
 		c := fr.Clone()
 		defer c.ReturnToPool()
-		_ = c.SetAppendixData([]byte("forwarded"))
+		fwd, err := fr.CloneWithAppendix([]byte("forwarded"))
+		if err == nil {
+			fwd.ReturnToPool()
+		}
 
 		v2, ok := fr.(*FrameV2)
 		if !ok {

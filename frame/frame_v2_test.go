@@ -653,3 +653,78 @@ func TestSealDropsKeysThatNeedRenewal(t *testing.T) {
 		}
 	}
 }
+
+// TestCloneWithAppendix checks that a copy of a received frame with a longer
+// appendix in place of its own keeps the frame's header, message and
+// signature, still verifies and still has room for a link's margins, also
+// when the received frame filled its pooled slice, so that a router forwards
+// an announcement with its hop attachment however close to a pool size the
+// announcement came in; and that the received frame is left as it was.
+func TestCloneWithAppendix(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+	pubKey, _ := testKey().Public().(ed25519.PublicKey)
+	// Size the message so that the frame with the margins fills the
+	// smallest pooled slice.
+	fixed := testOffset + frameV2HeaderSize + len(testSwitchBlock) +
+		frameV2SigLengthSize + frameV2SigSize + len(testAppendix) + testOverhead
+	for _, msgSize := range []int{fiveHByteSize - fixed, 2000, 9000} {
+		f, err := b.NewFrameV2(testSrc, testDst, RouterPing, testSwitchBlock, bytes.Repeat([]byte{1}, msgSize), testAppendix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Sign(testKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		received := transfer(t, f)
+		frameEnd := len(received.data) - len(testAppendix)
+
+		// A longer appendix that still fits the slice, but not with its
+		// overhead margin.
+		appendix := bytes.Repeat([]byte{2}, len(testAppendix)+12)
+		c, err := received.CloneWithAppendix(appendix)
+		if err != nil {
+			t.Fatalf("message of %d bytes: %v", msgSize, err)
+		}
+		if !bytes.Equal(c.AppendixData(), appendix) {
+			t.Fatalf("message of %d bytes: copy has appendix %x", msgSize, c.AppendixData())
+		}
+		if !bytes.Equal(received.AppendixData(), testAppendix) {
+			t.Fatalf("message of %d bytes: frame lost its appendix", msgSize)
+		}
+		cv2, _ := c.(*FrameV2)
+		if !bytes.Equal(cv2.data[:frameEnd], received.data[:frameEnd]) {
+			t.Fatalf("message of %d bytes: copy differs before the appendix", msgSize)
+		}
+		_, err = c.FrameDataWithMargins(testOffset, testOverhead)
+		if err != nil {
+			t.Fatalf("message of %d bytes: copy cannot be sent: %v", msgSize, err)
+		}
+		err = transfer(t, cv2).Verify(pubKey)
+		if err != nil {
+			t.Fatalf("message of %d bytes: copy does not verify: %v", msgSize, err)
+		}
+		c.ReturnToPool()
+		received.ReturnToPool()
+		f.ReturnToPool()
+	}
+}
+
+// TestCloneWithAppendixRefuses checks that a frame is not copied with an
+// appendix over the limit, nor before it is laid out.
+func TestCloneWithAppendixRefuses(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+	f := newTestFrame(t, b, RouterPing)
+	_, err := f.CloneWithAppendix(make([]byte, frameV2AppendixLimit+1))
+	if err == nil {
+		t.Fatal("copied a frame with an appendix over the limit")
+	}
+	_, err = (&FrameV2{builder: b}).CloneWithAppendix(testAppendix)
+	if err == nil {
+		t.Fatal("copied a frame that is not laid out")
+	}
+}
