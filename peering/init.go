@@ -200,7 +200,7 @@ func (p *Peering) createPeeringRequest(client bool) (*peeringRequestState, frame
 	}
 
 	// Make and sign frame.
-	f, err := p.instance.FrameBuilder().NewFrameV1(
+	f, err := p.instance.FrameBuilder().NewFrameV2(
 		p.instance.Identity().IP,
 		m.RouterAddress,
 		frame.RouterPing,
@@ -211,12 +211,12 @@ func (p *Peering) createPeeringRequest(client bool) (*peeringRequestState, frame
 	if err != nil {
 		return nil, nil, fmt.Errorf("build frame: %w", err)
 	}
-	f.SetTTL(0)
+	f.SetTTL(1)
 	f.SetSequenceTime(time.Now().Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
-	if err := f.SignRaw(p.instance.Identity().PrivateKey); err != nil {
+	err = f.Sign(p.instance.Identity().PrivateKey)
+	if err != nil {
 		return nil, nil, fmt.Errorf("sign frame: %w", err)
 	}
-	f.SetTTL(1)
 
 	return &peeringRequestState{
 		peering:   p,
@@ -578,19 +578,27 @@ func (state *peeringRequestState) cancelKeyExchange() {
 	}
 }
 
+// linkFramesPurpose is the purpose of the session ciphers of link frames,
+// which the peering handshake derives from its key exchange.
+const linkFramesPurpose = "link frames"
+
 func (state *peeringRequestState) finalize() (*state.EncryptionSession, error) {
 	encSession := state.session.Encryption()
 	// Clean up exchange keys when done.
 	defer encSession.InitCleanup()
 	// Derive link layer encryption session.
-	linkSession, err := encSession.DeriveSessionFromKX(state.client, "link layer crypt")
+	linkSession, err := encSession.DeriveSessionFromKX(linkFramesPurpose)
 	if err != nil {
 		return nil, err
 	}
-	// Set the router's keys again to record that they are set up, which holds
-	// the router and starts the time after which unused keys are dropped; the
-	// key exchange set them up in place.
-	state.session.SetEncryptionSession(encSession)
+	// Record that the router's keys are set up, which holds the router and
+	// starts the time after which unused keys are dropped; the key exchange
+	// set them up in place. A hello or an error ping that replaced them
+	// before the derivation above made it fail, as the replacement holds no
+	// keys of this exchange, and the setup fails. One that replaced them
+	// since stays, and the link's keys work regardless: their ciphers keep
+	// what they derived.
+	state.session.RecordKeysSetUp(encSession)
 	return linkSession, nil
 }
 

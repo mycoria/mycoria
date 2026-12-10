@@ -67,8 +67,8 @@ Start one read-only `general-purpose` agent per component, one after another, wi
 > handshake, as a local program and as a website that the local browser opens. Check that each
 > doc comment's contract holds in the code, on every path, and that every call into
 > `github.com/mycoria/crop` meets the contract that crop's doc comment states. Check the
-> wire formats against the layouts documented in the code, such as `frame/frame_v1.go` and
-> `router/ping.go`.
+> wire formats against the layouts documented in the code, such as `frame/frame_v2.go`,
+> `peering/link_frame.go` and `router/ping.go`.
 >
 > Report only what you can back with a concrete attack: the inputs or calls an attacker
 > controls, and what they gain. Report at most 10 findings, graded as `REVIEW.md` says, each on

@@ -17,9 +17,12 @@ import (
 func newTestTable(t *testing.T, limit int, friend netip.Addr) *State {
 	t.Helper()
 
-	st := New(&instanceStub{ConfigStub: &config.Config{
-		Friends: []config.Friend{{Name: "friend", IP: friend}},
-	}}, nil)
+	st := New(&instanceStub{
+		IdentityStub: &m.Address{IP: testRouterA},
+		ConfigStub: &config.Config{
+			Friends: []config.Friend{{Name: "friend", IP: friend}},
+		},
+	}, nil)
 	st.limit = limit
 	return st
 }
@@ -198,7 +201,7 @@ func TestTableHolds(t *testing.T) {
 		{"former peer", func(st *State, s *Session) { st.LinkUp(s.id); st.LinkDown(s.id) }, keepFormerPeer},
 		{"keys set up", func(_ *State, s *Session) { s.SetEncryptionSession(setUpEncryption(t)) }, keepKeys},
 		{"keys used", func(_ *State, s *Session) { s.RecordKeysUsed() }, keepKeys},
-		{"keys without keys", func(_ *State, s *Session) { s.SetEncryptionSession(NewEncryptionSession()) }, 0},
+		{"keys without keys", func(_ *State, s *Session) { s.SetEncryptionSession(sessionOfA()) }, 0},
 		{"shorter after longer", func(_ *State, s *Session) { s.RecordTraffic(true); s.RecordTraffic(false) }, keepOpenedHere},
 	}
 	for _, test := range tests {
@@ -219,9 +222,9 @@ func TestTableHolds(t *testing.T) {
 	}
 }
 
-// TestCleanDropsIdleKeys checks that cleaning drops encryption sessions that
-// were not used for keepKeys, with keys or without, so that keys of idle
-// routers do not stay; and keeps keys that were set up since, and a session
+// TestCleanDropsIdleKeys checks that cleaning drops and burns encryption
+// sessions that were not used for keepKeys, with keys or without, so that keys
+// of idle routers do not stay; and keeps keys that were set up since, and a session
 // created since, as for a key exchange in progress.
 func TestCleanDropsIdleKeys(t *testing.T) {
 	t.Parallel()
@@ -229,7 +232,8 @@ func TestCleanDropsIdleKeys(t *testing.T) {
 	now := time.Now()
 	st := newTestTable(t, 10, netip.Addr{})
 	idle := addHeld(t, st, testIP(0), now)
-	idle.SetEncryptionSession(setUpEncryption(t))
+	idleKeys := setUpEncryption(t)
+	idle.SetEncryptionSession(idleKeys)
 	idle.keysUsed = now.Add(-keepKeys - time.Second)
 	used := addHeld(t, st, testIP(1), now)
 	used.SetEncryptionSession(setUpEncryption(t))
@@ -243,6 +247,9 @@ func TestCleanDropsIdleKeys(t *testing.T) {
 
 	if idle.encryption != nil || empty.encryption != nil {
 		t.Error("idle keys or idle empty encryption session kept")
+	}
+	if idleKeys.IsSetUp() {
+		t.Error("dropped idle keys not burned")
 	}
 	if used.encryption == nil || exchanging.encryption == nil {
 		t.Error("keys set up or encryption session created since dropped")
@@ -363,12 +370,12 @@ func TestTableConcurrent(t *testing.T) {
 func setUpEncryption(t *testing.T) *EncryptionSession {
 	t.Helper()
 
-	client := NewEncryptionSession()
+	client := sessionOfA()
 	kxKey, kxType, err := client.InitKeyClientStart(m.DefaultSuite)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, replyType, err := NewEncryptionSession().InitKeyServer(kxKey, kxType)
+	reply, replyType, err := sessionOfB().InitKeyServer(kxKey, kxType)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,5 +441,61 @@ func TestEvictedRouterRefusesSignedFrames(t *testing.T) {
 	err = s.CheckSignedTime(now.Add(time.Second))
 	if !errors.Is(err, ErrRouterEvicted) {
 		t.Fatalf("got %v, want %v", err, ErrRouterEvicted)
+	}
+}
+
+// TestSessionBurnsReplacedKeys checks that a router session burns the
+// encryption session that it replaces or drops, but not one that is set
+// again; that recording the keys of a key exchange set up in place records
+// them only while their session is the router's, and puts back neither a
+// replaced session nor burns its replacement; and that eviction burns the
+// keys of the evicted router. Keys that a router no longer uses must not stay
+// usable, and a key exchange that a replacement overtook must not destroy it.
+func TestSessionBurnsReplacedKeys(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	st := newTestTable(t, 1, netip.Addr{})
+	s := addHeld(t, st, testIP(0), now)
+	first, second := setUpEncryption(t), setUpEncryption(t)
+
+	s.SetEncryptionSession(first)
+	s.SetEncryptionSession(first)
+	if !first.IsSetUp() {
+		t.Fatal("setting the session again burned it")
+	}
+	if !s.RecordKeysSetUp(first) {
+		t.Fatal("keys of the router's session not recorded")
+	}
+	s.SetEncryptionSession(second)
+	if first.IsSetUp() {
+		t.Fatal("replaced session not burned")
+	}
+	if s.RecordKeysSetUp(first) {
+		t.Fatal("recorded the keys of a replaced session")
+	}
+	if s.RecordKeysSetUp(setUpEncryption(t)) {
+		t.Fatal("recorded the keys of another session")
+	}
+	if s.Encryption() != second || !second.IsSetUp() {
+		t.Fatal("recording another session's keys changed the router's")
+	}
+	s.SetEncryptionSession(nil)
+	if second.IsSetUp() {
+		t.Fatal("dropped session not burned")
+	}
+
+	third := setUpEncryption(t)
+	s.SetEncryptionSession(third)
+	s.keepUntil.Store(now.Add(-time.Hour).UnixNano())
+	err := st.AddRouter(&m.PublicAddress{IP: testIP(1)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.GetSession(testIP(0)) != nil {
+		t.Fatal("kept the router whose hold ran out")
+	}
+	if third.IsSetUp() {
+		t.Fatal("evicted router's keys not burned")
 	}
 }

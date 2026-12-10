@@ -156,7 +156,7 @@ func TestNoKeysErrorIgnoredDuringHello(t *testing.T) {
 			a, b := newTestRouter(t), newTestRouter(t)
 			introduceTestRouters(t, a, b)
 			aIP, bIP := a.instance.Identity().IP, b.instance.Identity().IP
-			client, _ := testKeys(t)
+			client, _ := testKeys(t, aIP, bIP)
 			a.instance.State().GetSession(bIP).SetEncryptionSession(client)
 			if test.hello != nil {
 				helloState := &helloPingState{notify: make(chan struct{}), expires: time.Now().Add(helloTimeout)}

@@ -87,27 +87,19 @@ func TestPeeringInit(t *testing.T) {
 	}
 
 	// Send some messages as test.
-	testFrameData := make([]byte, FrameOffset+len(testData)+FrameOverhead)
-	testFrame := LinkFrame(testFrameData)
-	copy(testFrame.LinkData(), testData)
-
 	for i := 1; i <= 10; i++ {
-		if err := testFrame.Seal(linkEncA); err != nil {
-			t.Fatalf("%d.a: %s", i, err)
+		for _, dir := range []struct{ from, to *state.EncryptionSession }{
+			{linkEncA, linkEncB},
+			{linkEncB, linkEncA},
+		} {
+			data, err := sealTestLinkFrame(t, dir.from, testData).Unseal(dir.to)
+			if err != nil {
+				t.Fatalf("%d: %s", i, err)
+			}
+			if !bytes.Equal(data, testData) {
+				t.Fatal("link data does not match")
+			}
 		}
-		if err := testFrame.Unseal(linkEncB); err != nil {
-			t.Fatalf("%d.b: %s", i, err)
-		}
-		if err := testFrame.Seal(linkEncB); err != nil {
-			t.Fatalf("%d.a: %s", i, err)
-		}
-		if err := testFrame.Unseal(linkEncA); err != nil {
-			t.Fatalf("%d.b: %s", i, err)
-		}
-	}
-
-	if !bytes.Equal(testData, testFrame.LinkData()) {
-		t.Fatal("link data does not match")
 	}
 }
 

@@ -217,7 +217,7 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 
 	// Make new frame from data.
 	// TODO: Stop copying data. (Don't forget about the ReturnPooledSlice above!)
-	f, err := r.instance.FrameBuilder().NewFrameV1(
+	f, err := r.instance.FrameBuilder().NewFrameV2(
 		r.instance.Identity().IP, dst,
 		frame.NetworkTraffic,
 		nil, packetData, nil,

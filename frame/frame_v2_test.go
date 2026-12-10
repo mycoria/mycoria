@@ -1,0 +1,551 @@
+package frame
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"errors"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/mycoria/crop"
+	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/state"
+)
+
+var (
+	testData        = []byte("The quick brown fox jumps over the lazy dog. ")
+	testSwitchBlock = []byte{1, 2, 3}
+	testAppendix    = []byte("appendix")
+	testSrc         = netip.MustParseAddr("fd00::a")
+	testDst         = netip.MustParseAddr("fd00::b")
+)
+
+// Margins as the link layer sets them.
+const (
+	testOffset   = 16
+	testOverhead = 28
+)
+
+// newTestBuilder returns a frame builder with the link layer's margins.
+func newTestBuilder() *Builder {
+	b := NewFrameBuilder()
+	b.SetFrameMargins(testOffset, testOverhead)
+	return b
+}
+
+// newTestFrame returns a frame from testSrc to testDst with the test switch
+// block, message and appendix.
+func newTestFrame(t *testing.T, b *Builder, msgType MessageType) *FrameV2 {
+	t.Helper()
+
+	f, err := b.NewFrameV2(testSrc, testDst, msgType, testSwitchBlock, testData, testAppendix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// transfer returns a parsed copy of the frame, as a link that received it
+// would have it: its data ends where the link frame ended.
+func transfer(t *testing.T, f *FrameV2) *FrameV2 {
+	t.Helper()
+
+	data, err := f.FrameDataWithMargins(testOffset, testOverhead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pooled := f.builder.GetPooledSlice(len(data))
+	copy(pooled, data)
+	parsed, err := f.builder.ParseFrameV2(pooled[testOffset:len(data)-testOverhead:len(data)], pooled, testOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}
+
+// newKnownSession returns an encryption session of the suite between from and
+// to, with the keys of a fixed key maker.
+func newKnownSession(tb testing.TB, suite string, from, to netip.Addr) *state.EncryptionSession {
+	tb.Helper()
+
+	cropSuite, _ := m.GetSuite(suite)
+	keyMaker, err := crop.NewKeyMaker(cropSuite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	s, err := state.NewEncryptionSessionWithKeys(from, to, suite, "frames", keyMaker)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return s
+}
+
+// testKey returns a fixed Ed25519 key.
+func testKey() ed25519.PrivateKey {
+	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x01}, ed25519.SeedSize))
+}
+
+// TestFrameV2KnownAnswers pins the layout of frame v2: a signed frame, and a
+// sealed one of each cipher, sealed with fixed keys, as their senders send
+// them. A change of the layout, of what the authentication covers or of the
+// signature context, which would break the frames between releases, fails.
+func TestFrameV2KnownAnswers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		msgType MessageType
+		suite   string
+		want    string
+	}{
+		{name: "signed", msgType: RouterPing, want: "020702000103002d0000019af232b200fd00000000000000000000000000000afd00000000000000000000000000000b01020354686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e20004046de5ad19930049b5899aa644b9ae4813415de06a0560ee288d5b9b712194da6efd37fbc7c4ffac3ec89a82ffb07f5f8f409299cd428830f07e4746bcedbcd0b617070656e646978"},
+		{name: "sealed with ChaCha20-Poly1305", msgType: NetworkTraffic, suite: "LiteV1", want: "02070264080300410000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001d35fde02c3e5c80e6ab94bb1daabf2147ae2c3b5b382e352b04f48aec165b632bd5f28b9a61ed96fb602276f293f045a50cdb525d102269d2f8dccda16617070656e646978"},
+		{name: "sealed with AES-256-GCM", msgType: RouterCtrl, suite: "SolidV1", want: "020702640203004d0000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce392770cd99c332e380e376ab276a46efa9508ce0dfcae40000000000000001617070656e646978"},
+	}
+	for _, tt := range tests {
+		b := newTestBuilder()
+		f := newTestFrame(t, b, tt.msgType)
+		f.SetTTL(7)
+		f.SetFlowFlag(FlowControlFlagHoldFlow)
+		var err error
+		if tt.suite == "" {
+			f.SetSequenceTime(time.UnixMilli(1_765_000_000_000))
+			err = f.Sign(testKey())
+		} else {
+			err = f.seal(newKnownSession(t, tt.suite, testSrc, testDst), tt.msgType.IsPriority())
+		}
+		if err != nil {
+			t.Fatalf("%s: %s", tt.name, err)
+		}
+		if got := hex.EncodeToString(f.data); got != tt.want {
+			t.Errorf("%s: frame %s, want %s", tt.name, got, tt.want)
+		}
+		f.ReturnToPool()
+	}
+}
+
+// TestFrameV2 checks that frames of every message type keep their fields
+// through a transfer, and that a sealed frame opens and a signed one verifies
+// at the destination, with the TTL and flow control changed on the way.
+func TestFrameV2(t *testing.T) {
+	t.Parallel()
+
+	_, sAB, _, sBA := newTestSessions(t)
+	b := newTestBuilder()
+
+	for _, msgType := range []MessageType{
+		RouterHopPing,
+		RouterPing,
+		RouterCtrl,
+		NetworkTraffic,
+		SessionCtrl,
+		SessionData,
+	} {
+		f, err := b.NewFrameV2(sAB.Address().IP, sBA.Address().IP, msgType, testSwitchBlock, testData, testAppendix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(f.MessageData(), testData) {
+			t.Fatalf("%s: message before sealing %q", msgType, f.MessageData())
+		}
+		err = f.Seal(sAB)
+		if err != nil {
+			t.Fatalf("%s: seal: %s", msgType, err)
+		}
+		f.ReduceTTL(1)
+		f.SetFlowFlag(FlowControlFlagDecreaseFlow)
+
+		r := transfer(t, f)
+		switch {
+		case r.Version() != V2:
+			t.Errorf("%s: version %d", msgType, r.Version())
+		case r.TTL() != 31:
+			t.Errorf("%s: TTL %d", msgType, r.TTL())
+		case !r.HasFlowFlag(FlowControlFlagDecreaseFlow):
+			t.Errorf("%s: flow control flag lost", msgType)
+		case r.MessageType() != msgType:
+			t.Errorf("%s: message type %s", msgType, r.MessageType())
+		case r.SrcIP() != sAB.Address().IP || r.DstIP() != sBA.Address().IP:
+			t.Errorf("%s: addresses %s -> %s", msgType, r.SrcIP(), r.DstIP())
+		case !bytes.Equal(r.SwitchBlock(), testSwitchBlock):
+			t.Errorf("%s: switch block %x", msgType, r.SwitchBlock())
+		case !bytes.Equal(r.AppendixData(), testAppendix):
+			t.Errorf("%s: appendix %q", msgType, r.AppendixData())
+		}
+		_, err = r.FrameDataWithMargins(testOffset, testOverhead)
+		if err != nil {
+			t.Errorf("%s: transferred frame lost its margins: %s", msgType, err)
+		}
+		if msgType.IsEncrypted() == (len(r.Signature()) != 0) {
+			t.Errorf("%s: signature of %d bytes", msgType, len(r.Signature()))
+		}
+
+		err = r.Unseal(sBA)
+		if err != nil {
+			t.Fatalf("%s: unseal: %s", msgType, err)
+		}
+		if !bytes.Equal(r.MessageData(), testData) || !bytes.Equal(r.AppendixData(), testAppendix) {
+			t.Fatalf("%s: unsealed message %q, appendix %q", msgType, r.MessageData(), r.AppendixData())
+		}
+		withOffset, err := r.MessageDataWithOffset(10)
+		if err != nil || !bytes.Equal(withOffset[10:], testData) {
+			t.Fatalf("%s: message with offset: %x, %v", msgType, withOffset, err)
+		}
+
+		f.ReturnToPool()
+		r.ReturnToPool()
+		// Wait, as the signed frames' times have millisecond precision.
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestFrameV2Tamper checks that a frame whose authenticated parts changed on
+// the way fails to unseal: every byte of the header but the TTL and flow
+// control, the switch block, the message and the signature. It also checks
+// that a sealed frame opens once, so that a replay fails.
+func TestFrameV2Tamper(t *testing.T) {
+	t.Parallel()
+
+	_, sAB, _, sBA := newTestSessions(t)
+	b := newTestBuilder()
+
+	for _, msgType := range []MessageType{RouterPing, NetworkTraffic} {
+		f, err := b.NewFrameV2(sAB.Address().IP, sBA.Address().IP, msgType, testSwitchBlock, testData, testAppendix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Seal(sAB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authenticated := f.appendixIndex
+		for i := range authenticated {
+			if i == 1 || i == 2 {
+				continue // TTL and flow control.
+			}
+			r := transfer(t, f)
+			r.data[i] ^= 0x01
+			// A change of a length may make the frame unparsable: parse
+			// the changed bytes again.
+			parsed, err := b.ParseFrameV2(r.data, r.pooledSlice, r.psDataOffset)
+			if err == nil {
+				err = parsed.Unseal(sBA)
+				parsed.ReturnToPool()
+			}
+			if err == nil {
+				t.Fatalf("%s: frame with byte %d changed unsealed", msgType, i)
+			}
+		}
+
+		r := transfer(t, f)
+		r.data[r.appendixIndex] ^= 0x01
+		err = r.Unseal(sBA)
+		if err != nil {
+			t.Fatalf("%s: frame with a changed appendix: %s", msgType, err)
+		}
+		if msgType.IsEncrypted() {
+			err = transfer(t, f).Unseal(sBA)
+			if err == nil {
+				t.Fatalf("%s: replayed frame unsealed", msgType)
+			}
+		}
+	}
+}
+
+// TestFrameV2SealOnce checks that a frame cannot be signed or sealed twice,
+// which would put a second signature or encryption over the first, and that
+// a frame of a sealed message type that is not sealed can neither be unsealed
+// nor go out, which would send its plaintext.
+func TestFrameV2SealOnce(t *testing.T) {
+	t.Parallel()
+
+	_, sAB, _, sBA := newTestSessions(t)
+	b := newTestBuilder()
+
+	for _, msgType := range []MessageType{RouterPing, NetworkTraffic} {
+		f := newTestFrame(t, b, msgType)
+		if msgType.IsEncrypted() {
+			err := f.Unseal(sBA)
+			if !errors.Is(err, errNotSealed) {
+				t.Fatalf("%s: unsealed a frame that is not sealed: %v", msgType, err)
+			}
+			_, err = f.FrameDataWithMargins(testOffset, testOverhead)
+			if !errors.Is(err, errNotSealed) {
+				t.Fatalf("%s: a frame that is not sealed would go out: %v", msgType, err)
+			}
+		}
+		err := f.Seal(sAB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := bytes.Clone(f.data)
+		err = f.Seal(sAB)
+		if !errors.Is(err, errAlreadySigned) && !errors.Is(err, errAlreadySealed) {
+			t.Fatalf("%s: sealed twice: %v", msgType, err)
+		}
+		if !bytes.Equal(f.data, before) {
+			t.Fatalf("%s: a refused seal changed the frame", msgType)
+		}
+	}
+}
+
+// TestFrameV2FailedSealKeepsFrame checks that a frame that fails to be sealed
+// or signed is left as it was, appendix included, so that nothing half-sealed
+// goes out.
+func TestFrameV2FailedSealKeepsFrame(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+
+	sealed := newTestFrame(t, b, NetworkTraffic)
+	enc := newKnownSession(t, "SolidV1", testSrc, testDst)
+	c, _, _, err := enc.Out(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Burn()
+	before := bytes.Clone(sealed.data)
+	err = sealed.seal(enc, false)
+	if !errors.Is(err, crop.ErrBurned) {
+		t.Fatalf("sealed with a burned cipher: %v", err)
+	}
+	if !bytes.Equal(sealed.data, before) || !bytes.Equal(sealed.MessageData(), testData) || !bytes.Equal(sealed.AppendixData(), testAppendix) {
+		t.Fatal("a failed seal changed the frame")
+	}
+
+	signed := newTestFrame(t, b, RouterPing)
+	before = bytes.Clone(signed.data)
+	err = signed.Sign(make(ed25519.PrivateKey, ed25519.PrivateKeySize))
+	if err == nil {
+		t.Fatal("signed with an invalid key")
+	}
+	if !bytes.Equal(signed.data, before) || !bytes.Equal(signed.AppendixData(), testAppendix) {
+		t.Fatal("a failed signature changed the frame")
+	}
+}
+
+// TestVerifyKeySize checks that verification fails, instead of panicking,
+// with a key that is not an Ed25519 public key.
+func TestVerifyKeySize(t *testing.T) {
+	t.Parallel()
+
+	f := newTestFrame(t, newTestBuilder(), RouterPing)
+	defer f.ReturnToPool()
+	err := f.Sign(testKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = f.Verify(make(ed25519.PublicKey, 31))
+	if !errors.Is(err, ErrVerificationFailed) {
+		t.Fatalf("got %v, want %v", err, ErrVerificationFailed)
+	}
+}
+
+// TestParseFrameV2Rejects checks that parsing fails for frames whose lengths
+// do not fit their data, and for unknown message types, whose layout is not
+// known.
+func TestParseFrameV2Rejects(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+	signed := newTestFrame(t, b, RouterPing)
+	err := signed.Sign(testKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := newTestFrame(t, b, NetworkTraffic)
+	err = sealed.seal(newKnownSession(t, "LiteV1", testSrc, testDst), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"short header", signed.data[:frameV2HeaderSize-1], ErrInsufficientFrameData},
+		{"no signature length", signed.data[:signed.dataEnd+1], ErrInsufficientFrameData},
+		{"short signature", signed.data[:signed.appendixIndex-1], ErrInsufficientFrameData},
+		{"short sealed message", sealed.data[:sealed.appendixIndex-1], ErrInsufficientFrameData},
+		{"sealed message shorter than its sequence number", func() []byte {
+			d := bytes.Clone(sealed.data[:sealed.messageIndex+frameV2SeqSize-1])
+			m.PutUint16(d[6:8], frameV2SeqSize-1)
+			return d
+		}(), ErrInsufficientFrameData},
+		{"unknown message type", func() []byte { d := bytes.Clone(signed.data); d[4] = 99; return d }(), ErrUnknownMessageType},
+	}
+	for _, tt := range tests {
+		_, err := b.ParseFrameV2(tt.data, nil, 0)
+		if !errors.Is(err, tt.want) {
+			t.Errorf("%s: got %v, want %v", tt.name, err, tt.want)
+		}
+	}
+}
+
+// TestCloneLargeFrame checks that Clone copies frames of every size with their
+// margins. Announcements are cloned to forward them, so a clone that fits only
+// small frames lets any node panic the router with a large announcement.
+func TestCloneLargeFrame(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+	for _, size := range []int{10, 600, 2000, 10000} {
+		f, err := b.NewFrameV2(
+			testSrc, testDst,
+			RouterPing, nil, bytes.Repeat([]byte{1}, size), bytes.Repeat([]byte{2}, size),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c := f.Clone()
+		if !bytes.Equal(c.MessageData(), f.MessageData()) || !bytes.Equal(c.AppendixData(), f.AppendixData()) {
+			t.Fatalf("size %d: clone differs", size)
+		}
+		_, err = c.FrameDataWithMargins(testOffset, testOverhead)
+		if err != nil {
+			t.Fatalf("size %d: clone lost its margins: %s", size, err)
+		}
+		c.ReturnToPool()
+		f.ReturnToPool()
+	}
+}
+
+// newTestSessions returns the states of two routers, A and B, and the
+// session of each with the other, with encryption set up between them: frames
+// that sAB seals unseal with sBA.
+func newTestSessions(t *testing.T) (stA *state.State, sAB *state.Session, stB *state.State, sBA *state.Session) {
+	t.Helper()
+
+	ctx := context.Background()
+	a, _, err := m.GeneratePrivacyAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := m.GeneratePrivacyAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newState := func(identity *m.Address, other *m.PublicAddress) (*state.State, *state.Session) {
+		st := state.New(&instanceStub{
+			IdentityStub: identity,
+			ConfigStub:   &config.Config{},
+		}, nil)
+		err := st.AddRouter(other, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st, st.GetSession(other.IP)
+	}
+	stA, sAB = newState(a, &b.PublicAddress)
+	stB, sBA = newState(b, &a.PublicAddress)
+
+	// Set up encryption.
+	kxKey, kxType, err := sAB.Encryption().InitKeyClientStart(m.DefaultSuite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kxKey, kxType, err = sBA.Encryption().InitKeyServer(kxKey, kxType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sAB.Encryption().InitKeyClientComplete(kxKey, kxType)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return stA, sAB, stB, sBA
+}
+
+// instanceStub is a stub to easily create an inst.Ance.
+type instanceStub struct {
+	IdentityStub *m.Address
+	ConfigStub   *config.Config
+}
+
+// Identity returns the identity.
+func (stub *instanceStub) Identity() *m.Address {
+	return stub.IdentityStub
+}
+
+// Config returns the config.
+func (stub *instanceStub) Config() *config.Config {
+	return stub.ConfigStub
+}
+
+// TestUnsealHoldsRouter checks that unsealing a signed frame records its time
+// for the replay check and holds the router until a replay of the frame is
+// refused as too old, and that sealing a frame to a router and opening one
+// from it hold it longer, as uses of the keys, so that keys used in one
+// direction only are not dropped as unused.
+func TestUnsealHoldsRouter(t *testing.T) {
+	t.Parallel()
+
+	stA, sAB, stB, sBA := newTestSessions(t)
+	a, b := sBA.Address().IP, sAB.Address().IP
+	builder := newTestBuilder()
+
+	signed, err := builder.NewFrameV2(a, b, RouterPing, nil, testData, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = signed.Seal(sAB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = signed.Unseal(sBA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := stB.ReplayInfo(a)
+	// The hold is maxTimeSkew plus replayMargin after the frame's time.
+	if !info.Known || !info.Latest.Equal(signed.SequenceTime()) ||
+		info.KeepUntil.Before(info.Latest.Add(16*time.Minute)) {
+		t.Fatalf("table entry %+v, want the frame's time, held 16 minutes beyond it", info)
+	}
+
+	sealed, err := builder.NewFrameV2(a, b, NetworkTraffic, nil, testData, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSeal := time.Now()
+	err = sealed.Seal(sAB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keepUntil := stA.ReplayInfo(b).KeepUntil; keepUntil.Before(beforeSeal.Add(time.Hour)) {
+		t.Fatal("sealing a frame did not hold its destination as long as its keys")
+	}
+	err = sealed.Unseal(sBA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keepUntil := stB.ReplayInfo(a).KeepUntil; !keepUntil.After(info.KeepUntil) {
+		t.Fatal("an opened sealed frame did not hold the router longer")
+	}
+}
+
+// TestFrameV2SignsParsedFrame checks that signing a parsed frame grows it into
+// its pooled slice, past the end of the link frame that carried it, so that
+// signing a frame that a link read cannot panic.
+func TestFrameV2SignsParsedFrame(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+	r := transfer(t, newTestFrame(t, b, RouterPing))
+	err := r.Sign(testKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKey, _ := testKey().Public().(ed25519.PublicKey)
+	err = transfer(t, r).Verify(pubKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+}

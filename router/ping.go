@@ -183,7 +183,7 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 		dst = opts.peer
 		sendToPeer = true
 	}
-	f, err := r.instance.FrameBuilder().NewFrameV1(
+	f, err := r.instance.FrameBuilder().NewFrameV2(
 		r.instance.Identity().IP, dst, opts.msgType,
 		nil, frameData, nil,
 	)
@@ -207,12 +207,11 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 
 	default:
 		// Destination router is not known, sign raw.
-		f.SetTTL(0)
 		f.SetSequenceTime(time.Now().Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
-		if err := f.SignRaw(r.instance.Identity().PrivateKey); err != nil {
+		err := f.Sign(r.instance.Identity().PrivateKey)
+		if err != nil {
 			return fmt.Errorf("sign frame: %w", err)
 		}
-		f.SetTTL(32)
 	}
 
 	// Send frame on all links.

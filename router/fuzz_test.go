@@ -46,7 +46,7 @@ func FuzzPingMessages(f *testing.F) {
 		if !ok || len(msg) == 0 || len(msg) > 10000 {
 			return // Not a frame that a builder makes.
 		}
-		fr, err := b.NewFrameV1(src, m.RouterAddress, frame.RouterPing, nil, msg, nil)
+		fr, err := b.NewFrameV2(src, m.RouterAddress, frame.RouterPing, nil, msg, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

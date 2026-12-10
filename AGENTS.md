@@ -28,7 +28,7 @@ network, so what they send each other cannot change in place.
 | `cmd/mycoria` | the CLI (`run`, `config generate`, `version`) and `build`, which sets the version |
 | `config` | the config file (`Store`, YAML or JSON) and its parsed form, `Config` |
 | `m` | the shared model: addresses and their verification (`address.go`), address ranges and geo markers, the routing table (`table.go`), switch labels, peering URLs |
-| `frame` | frames: the `FrameV1` layout, sealing and signing (`frame_v1_crypto.go`), message types, the pooled `Builder` |
+| `frame` | frames: the `FrameV2` layout, sealing and signing (`frame_v2_crypto.go`), message types, the pooled `Builder` |
 | `peering` | links to peers: listeners, the handshake (`init.go`), link encryption (`link_frame.go`) |
 | `switchr` | switches frames between links by switch label |
 | `router` | frame dispatch, routing, pings (`ping*.go`: hello with the session key exchange, announcements, pong, errors), TUN traffic, connection policy |
@@ -137,7 +137,7 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 
 Other nodes run older releases, and routers keep their config and state across updates.
 
-- **Wire formats are frozen once released**: the frame layout (`frame/frame_v1.go`), message
+- **Wire formats are frozen once released**: the frame layout (`frame/frame_v2.go`), message
   type numbers, link frames, peering messages, the ping header and bodies, announcements with
   their attachments and signature contexts, the session key exchange and its key derivation,
   and the derivation of addresses from keys. A change gets a new version — a frame or link
@@ -172,7 +172,7 @@ Other nodes run older releases, and routers keep their config and state across u
   - pin the new format with a known-answer test;
   - test that a router with the old format and one with the new work together, or fail as the
     transition intends;
-  - update the layout comments, such as the ones in `frame/frame_v1.go` and `router/ping.go`.
+  - update the layout comments, such as the ones in `frame/frame_v2.go` and `router/ping.go`.
 - **Errors:** conditions that callers check are sentinel errors; add detail by wrapping,
   `fmt.Errorf("%w: …", ErrX)`. Never drop an error silently. When a call cannot fail
   (`crypto/rand.Read`, writing to a hash), say so in a comment where its error is ignored.

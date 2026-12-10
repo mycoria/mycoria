@@ -18,17 +18,11 @@ import (
 func FuzzLinkFrameUnseal(f *testing.F) {
 	client, server := newTestLinkSessions(f, m.LegacySuite)
 
-	sealed := make(LinkFrame, FrameOffset+5+FrameOverhead)
-	copy(sealed[FrameOffset:], "hello")
-	err := sealed.Seal(client)
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Add([]byte(sealed))
-	f.Add([]byte{0, 5, 1, 0})
+	f.Add([]byte(sealTestLinkFrame(f, client, []byte("hello"))))
+	f.Add([]byte{0, 0, 0, 5, 2})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		_ = LinkFrame(append([]byte(nil), data...)).Unseal(server)
+		_, _ = LinkFrame(append([]byte(nil), data...)).Unseal(server)
 	})
 }
 

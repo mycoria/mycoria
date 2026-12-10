@@ -14,7 +14,7 @@ type Builder struct {
 	nineKBytePool      sync.Pool
 	sixtyFiveKBytePool sync.Pool
 
-	frameV1Pool sync.Pool
+	framePool sync.Pool
 
 	// Margins
 	offset   atomic.Int32
@@ -28,6 +28,10 @@ const (
 	nineKByteSize      = 9500 + 100
 	sixtyFiveKByteSize = 65535 + 40 + 100 // Max IPv6 packet size + IPv6 header
 )
+
+// MaxPooledSliceSize is the size of the largest pooled slices: GetPooledSlice
+// returns nil for a larger size.
+const MaxPooledSliceSize = sixtyFiveKByteSize
 
 // NewFrameBuilder returns a new frame builder.
 func NewFrameBuilder() *Builder {
@@ -49,8 +53,8 @@ func NewFrameBuilder() *Builder {
 		},
 	}
 	// Set pools with self-reference.
-	b.frameV1Pool = sync.Pool{
-		New: func() any { return &FrameV1{builder: b} },
+	b.framePool = sync.Pool{
+		New: func() any { return &FrameV2{builder: b} },
 	}
 	return b
 }

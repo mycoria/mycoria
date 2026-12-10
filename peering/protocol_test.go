@@ -71,10 +71,10 @@ func TestProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	testFrame, err := i2.FrameBuilder().NewFrameV1(
+	testFrame, err := i2.FrameBuilder().NewFrameV2(
 		m.RouterAddress,
 		m.RouterAddress,
-		frame.NetworkTraffic,
+		frame.RouterPing,
 		nil,
 		[]byte(testRequest),
 		nil,

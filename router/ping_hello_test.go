@@ -38,12 +38,12 @@ func TestHelloCleanCancelsExpired(t *testing.T) {
 			expired := time.Now().Add(-time.Second)
 
 			// A hello that got no response.
-			unanswered := state.NewEncryptionSession()
+			unanswered := newTestClientSession()
 			kxKey, kxType, err := unanswered.InitKeyClientStart(suite)
 			if err != nil {
 				t.Fatal(err)
 			}
-			reply, replyType, err := state.NewEncryptionSession().InitKeyServer(kxKey, kxType)
+			reply, replyType, err := newTestServerSession().InitKeyServer(kxKey, kxType)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -51,12 +51,12 @@ func TestHelloCleanCancelsExpired(t *testing.T) {
 			h.setActive(unansweredIP, &helloPingState{encSession: unanswered, expires: expired})
 
 			// A hello that completed, whose session started a new key exchange.
-			completed := state.NewEncryptionSession()
+			completed := newTestClientSession()
 			pendingKey, pendingType, err := completed.InitKeyClientStart(suite)
 			if err != nil {
 				t.Fatal(err)
 			}
-			pendingReply, pendingReplyType, err := state.NewEncryptionSession().InitKeyServer(pendingKey, pendingType)
+			pendingReply, pendingReplyType, err := newTestServerSession().InitKeyServer(pendingKey, pendingType)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,17 +83,28 @@ func TestHelloCleanCancelsExpired(t *testing.T) {
 	}
 }
 
+// newTestClientSession and newTestServerSession return the encryption
+// sessions of two routers with each other, for the key exchanges of tests that
+// need no routers.
+func newTestClientSession() *state.EncryptionSession {
+	return state.NewEncryptionSession(netip.MustParseAddr("fd00::a"), netip.MustParseAddr("fd00::b"))
+}
+
+func newTestServerSession() *state.EncryptionSession {
+	return state.NewEncryptionSession(netip.MustParseAddr("fd00::b"), netip.MustParseAddr("fd00::a"))
+}
+
 // startTestHello starts a key exchange of the given suite as a hello client
 // does, and returns its session and a server's valid reply to it.
 func startTestHello(t *testing.T, suite string) (encSession *state.EncryptionSession, reply []byte, replyType string) {
 	t.Helper()
 
-	encSession = state.NewEncryptionSession()
+	encSession = newTestClientSession()
 	kxKey, kxType, err := encSession.InitKeyClientStart(suite)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, replyType, err = state.NewEncryptionSession().InitKeyServer(kxKey, kxType)
+	reply, replyType, err = newTestServerSession().InitKeyServer(kxKey, kxType)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +139,7 @@ func TestHelloSetActiveCancelsReplaced(t *testing.T) {
 			completedState.done.Store(true)
 			h.setActive(ip, completedState)
 			h.setActive(ip, completedState)
-			h.setActive(ip, &helloPingState{encSession: state.NewEncryptionSession()})
+			h.setActive(ip, &helloPingState{encSession: newTestClientSession()})
 
 			err := unanswered.InitKeyClientComplete(reply, replyType)
 			if err == nil {
@@ -169,7 +180,7 @@ func TestHelloResponseFailureCancels(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			f, err := frame.NewFrameBuilder().NewFrameV1(src, netip.MustParseAddr("fd00::2"), frame.RouterPing, nil, data, nil)
+			f, err := frame.NewFrameBuilder().NewFrameV2(src, netip.MustParseAddr("fd00::2"), frame.RouterPing, nil, data, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -262,7 +273,7 @@ func testWorker(t *testing.T) *mgr.WorkerCtx {
 func testPingFrame(t *testing.T, src, dst netip.Addr, data []byte) frame.Frame {
 	t.Helper()
 
-	f, err := frame.NewFrameBuilder().NewFrameV1(src, dst, frame.RouterPing, nil, data, nil)
+	f, err := frame.NewFrameBuilder().NewFrameV2(src, dst, frame.RouterPing, nil, data, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +445,7 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 			}
 
 			// The server sends traffic with its new keys.
-			f, err := server.instance.FrameBuilder().NewFrameV1(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 64), nil)
+			f, err := server.instance.FrameBuilder().NewFrameV2(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 64), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -488,7 +499,7 @@ func TestHelloSendFailureWithdraws(t *testing.T) {
 	if client.HelloPing.getActive(serverIP) != nil {
 		t.Error("hello whose request failed to send kept its state")
 	}
-	reply, replyType, err := state.NewEncryptionSession().InitKeyServer(request.KeyExchange, request.KeyExchangeType)
+	reply, replyType, err := newTestServerSession().InitKeyServer(request.KeyExchange, request.KeyExchangeType)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +528,7 @@ func TestTrafficDuringHelloResponse(t *testing.T) {
 	server.HelloPing.send = func(opts sendPingOpts) error {
 		frames := make([]frame.Frame, 1000)
 		for i := range frames {
-			f, err := server.instance.FrameBuilder().NewFrameV1(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 10), nil)
+			f, err := server.instance.FrameBuilder().NewFrameV2(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 10), nil)
 			if err != nil {
 				return err
 			}
@@ -675,17 +686,15 @@ func testSignedPing(t *testing.T, from *Router, dst netip.Addr) frame.Frame {
 		t.Fatalf("ping header too big: %d bytes", len(hdrData))
 	}
 	data := append([]byte{1, uint8(len(hdrData))}, hdrData...) //nolint:gosec // Checked above.
-	f, err := frame.NewFrameBuilder().NewFrameV1(id.IP, dst, frame.RouterPing, nil, data, nil)
+	f, err := frame.NewFrameBuilder().NewFrameV2(id.IP, dst, frame.RouterPing, nil, data, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.SetTTL(0)
 	f.SetSequenceTime(time.Now())
-	err = f.SignRaw(id.PrivateKey)
+	err = f.Sign(id.PrivateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.SetTTL(32)
 	return f
 }
 

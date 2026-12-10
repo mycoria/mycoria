@@ -14,8 +14,6 @@ import (
 // Sequence Errors.
 var (
 	ErrImmediateDuplicateFrame = errors.New("immediate duplicate frame")
-	ErrDelayedDuplicateFrame   = errors.New("delayed duplicate frame")
-	ErrUnknownDelayedFrame     = errors.New("unknown delayed frame")
 	ErrDelayedFrame            = errors.New("delayed frame")
 	ErrTooOldFrame             = errors.New("too old frame")
 	ErrTooNewFrame             = errors.New("too new frame")
@@ -96,23 +94,49 @@ func (s *Session) Signing() *SigningSession {
 	return s.signing
 }
 
-// SetEncryptionSession sets the encryption session. A session that is set up
-// counts as a use of its keys: it holds the router for keepKeys, after which
-// unused keys are dropped; see dropIdleKeys.
+// SetEncryptionSession sets the encryption session, and burns the one it
+// replaces. A session that is set up counts as a use of its keys: it holds the
+// router for keepKeys, after which unused keys are dropped; see dropIdleKeys.
 func (s *Session) SetEncryptionSession(encSession *EncryptionSession) {
 	now := time.Now()
 	keys := encSession != nil && encSession.IsSetUp()
 
 	s.lock.Lock()
+	old := s.encryption
 	s.encryption = encSession
 	if keys {
 		s.keysUsed = now
 	}
 	s.lock.Unlock()
 
+	if old != nil && old != encSession {
+		old.Burn()
+	}
+
 	if keys {
 		s.hold(now.Add(keepKeys))
 	}
+}
+
+// RecordKeysSetUp records that the keys of encSession, which a key exchange
+// set up in place, are set up, as SetEncryptionSession does, if encSession is
+// still the router's encryption session; and returns whether it is. A session
+// that was replaced or dropped during the key exchange is burned: it is not
+// put back, which would burn the session that replaced it.
+func (s *Session) RecordKeysSetUp(encSession *EncryptionSession) bool {
+	now := time.Now()
+
+	s.lock.Lock()
+	current := encSession != nil && s.encryption == encSession && encSession.IsSetUp()
+	if current {
+		s.keysUsed = now
+	}
+	s.lock.Unlock()
+
+	if current {
+		s.hold(now.Add(keepKeys))
+	}
+	return current
 }
 
 // Encryption returns the encryption session.
@@ -124,7 +148,7 @@ func (s *Session) Encryption() *EncryptionSession {
 	// counts as a use, so that the cleaner does not drop it during the key
 	// exchange that it is created for.
 	if s.encryption == nil {
-		s.encryption = NewEncryptionSession()
+		s.encryption = NewEncryptionSession(s.state.instance.Identity().IP, s.id)
 		s.keysUsed = time.Now()
 	}
 
@@ -216,14 +240,15 @@ func (s *Session) keptUntil() time.Time {
 	return time.Unix(0, until)
 }
 
-// dropIdleKeys drops the encryption session if it was not used for keepKeys
-// since it was created or its keys were set up, so that keys of idle routers
-// do not stay.
+// dropIdleKeys drops and burns the encryption session if it was not used for
+// keepKeys since it was created or its keys were set up, so that keys of idle
+// routers do not stay.
 func (s *Session) dropIdleKeys(now time.Time) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	if s.encryption != nil && now.Sub(s.keysUsed) > keepKeys {
+		s.encryption.Burn()
 		s.encryption = nil
 	}
 }
@@ -232,7 +257,9 @@ func (s *Session) dropIdleKeys(now time.Time) {
 // keeps it past now, and returns whether it did. It checks the hold under the
 // session's lock, under which checkSignedTime raises it, and an evicted
 // session refuses signed frames: a frame checked while the router is evicted
-// would otherwise pass the replay check again on the router's next entry.
+// would otherwise pass the replay check again on the router's next entry. It
+// burns the encryption session, so that the keys of an evicted router do not
+// stay.
 func (s *Session) evict(now time.Time) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -241,6 +268,10 @@ func (s *Session) evict(now time.Time) bool {
 		return false
 	}
 	s.evicted = true
+	if s.encryption != nil {
+		s.encryption.Burn()
+		s.encryption = nil
+	}
 	return true
 }
 

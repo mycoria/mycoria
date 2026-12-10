@@ -36,7 +36,7 @@ func TestIncomingTrafficHoldsRouter(t *testing.T) {
 			sender, receiver := newTestRouter(t), newTestRouter(t)
 			introduceTestRouters(t, sender, receiver)
 			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
-			client, server := testKeys(t)
+			client, server := testKeys(t, senderIP, receiverIP)
 			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
 			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
 			inst, ok := receiver.instance.(*testInstance)
@@ -62,7 +62,7 @@ func TestIncomingTrafficHoldsRouter(t *testing.T) {
 			copy(packet[24:40], receiverIP.AsSlice())
 			m.PutUint16(packet[40:42], 1000)
 			m.PutUint16(packet[42:44], 53)
-			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
+			f, err := sender.instance.FrameBuilder().NewFrameV2(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -105,7 +105,7 @@ func TestMarkedConnTakesInbound(t *testing.T) {
 			sender, receiver := newTestRouter(t), newTestRouter(t)
 			introduceTestRouters(t, sender, receiver)
 			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
-			client, server := testKeys(t)
+			client, server := testKeys(t, senderIP, receiverIP)
 			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
 			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
 			inst, ok := receiver.instance.(*testInstance)
@@ -133,7 +133,7 @@ func TestMarkedConnTakesInbound(t *testing.T) {
 			copy(packet[24:40], receiverIP.AsSlice())
 			m.PutUint16(packet[40:42], 1000)
 			m.PutUint16(packet[42:44], 53)
-			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
+			f, err := sender.instance.FrameBuilder().NewFrameV2(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,17 +194,17 @@ func TestCheckPolicyReportsOpener(t *testing.T) {
 	}
 }
 
-// testKeys returns a client's and a server's encryption session with the
-// same keys.
-func testKeys(t *testing.T) (client, server *state.EncryptionSession) {
+// testKeys returns the encryption sessions of a client, at clientIP, and a
+// server, at serverIP, with matching keys.
+func testKeys(t *testing.T, clientIP, serverIP netip.Addr) (client, server *state.EncryptionSession) {
 	t.Helper()
 
-	client = state.NewEncryptionSession()
+	client = state.NewEncryptionSession(clientIP, serverIP)
 	kxKey, kxType, err := client.InitKeyClientStart(m.DefaultSuite)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server = state.NewEncryptionSession()
+	server = state.NewEncryptionSession(serverIP, clientIP)
 	reply, replyType, err := server.InitKeyServer(kxKey, kxType)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +242,7 @@ func TestUnknownSenderGetsNoKeysError(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			client, _ := testKeys(t)
+			client, _ := testKeys(t, senderIP, receiverIP)
 			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
 			if test.pending {
 				receiver.HelloPing.setActive(senderIP, &helloPingState{
@@ -255,7 +255,7 @@ func TestUnknownSenderGetsNoKeysError(t *testing.T) {
 				sent = append(sent, opts)
 				return nil
 			}
-			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, make([]byte, 44), nil)
+			f, err := sender.instance.FrameBuilder().NewFrameV2(senderIP, receiverIP, frame.NetworkTraffic, nil, make([]byte, 44), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -341,7 +341,7 @@ func TestBadPacketReturnsFrameOnce(t *testing.T) {
 			sender, receiver := newTestRouter(t), newTestRouter(t)
 			introduceTestRouters(t, sender, receiver)
 			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
-			client, server := testKeys(t)
+			client, server := testKeys(t, senderIP, receiverIP)
 			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
 			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
 			receiver.ErrorPing.send = func(sendPingOpts) error {
@@ -375,7 +375,7 @@ func TestBadPacketReturnsFrameOnce(t *testing.T) {
 			copy(packet[24:40], dst.AsSlice())
 			m.PutUint16(packet[40:42], 1000)
 			m.PutUint16(packet[42:44], 53)
-			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
+			f, err := sender.instance.FrameBuilder().NewFrameV2(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -422,7 +422,7 @@ func TestRejectsOnlyValidPackets(t *testing.T) {
 			sender, receiver := newTestRouter(t), newTestRouter(t)
 			introduceTestRouters(t, sender, receiver)
 			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
-			client, server := testKeys(t)
+			client, server := testKeys(t, senderIP, receiverIP)
 			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
 			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
 			receiver.handleTraffic.Store(false)
@@ -441,7 +441,7 @@ func TestRejectsOnlyValidPackets(t *testing.T) {
 			copy(packet[8:24], senderIP.AsSlice())
 			copy(packet[24:40], packetDst.AsSlice())
 			m.PutUint16(packet[42:44], 53)
-			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
+			f, err := sender.instance.FrameBuilder().NewFrameV2(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

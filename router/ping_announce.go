@@ -304,7 +304,7 @@ func (h *AnnouncePingHandler) signingContext(f frame.Frame) []byte {
 	// Copy all context data.
 	copy(context[:16], f.SrcIP().AsSlice())
 	m.PutUint64(context[16:24], uint64(f.SequenceTime().UnixMilli()))
-	copy(context[24:], f.AuthData())
+	copy(context[24:], f.Signature())
 
 	return context
 }

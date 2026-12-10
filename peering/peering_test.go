@@ -1,20 +1,19 @@
 package peering
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
@@ -273,22 +272,23 @@ func TestHandshakeGate(t *testing.T) {
 	}
 	last := newHandshake()
 	lastResponse := step1(last)
-	keys := sessionKeys(iA, routerB)
+	ciphers := sessionCiphers(iA, routerB)
 	_, err = last.a.handle(lastResponse)
 	var linked *alreadyLinkedError
 	if !errors.As(err, &linked) || linked.router != routerB {
 		t.Fatalf("response from linked router: got %v, want %v naming %s", err, ErrAlreadyLinked, routerB)
 	}
-	if !bytes.Equal(sessionKeys(iA, routerB), keys) {
+	if sessionCiphers(iA, routerB) != ciphers {
 		t.Fatal("refused response changed the session keys")
 	}
 }
 
-// sessionKeys returns a copy of the keys of the local router's session with
-// router, which the first handshake set.
-func sessionKeys(local instance, router netip.Addr) []byte {
-	keys := &state.EncryptionSessionTestHelper{EncryptionSession: local.State().GetSession(router).Encryption()}
-	return slices.Concat(keys.InKey(), keys.OutKey())
+// sessionCiphers returns the ciphers of the local router's session with
+// router, which the first handshake set up, and every later one replaces.
+func sessionCiphers(local instance, router netip.Addr) [2]crop.SessionCipher {
+	h := &state.EncryptionSessionTestHelper{EncryptionSession: local.State().GetSession(router).Encryption()}
+	prio, regular := h.Ciphers()
+	return [2]crop.SessionCipher{prio, regular}
 }
 
 // TestSetupReleasesRouter checks that a link setup releases the router that
@@ -452,7 +452,7 @@ func TestHandshakeCleansSignedRefusalReason(t *testing.T) {
 				t.Fatal(err)
 			}
 			from, to := sender.Identity().IP, receiver.peering.instance.Identity().IP
-			out, err := sender.FrameBuilder().NewFrameV1(from, to, frame.RouterPing, nil, data, nil)
+			out, err := sender.FrameBuilder().NewFrameV2(from, to, frame.RouterPing, nil, data, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

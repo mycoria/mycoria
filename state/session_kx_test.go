@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -17,6 +18,10 @@ const (
 	liteV1  = "LiteV1"
 	solidV1 = "SolidV1"
 )
+
+// linkFrames is the purpose of the ciphers of link frames, which the peering
+// handshake derives.
+const linkFrames = "link frames"
 
 // runKeyExchange runs a key exchange of the given suite, in which change, if
 // not nil, changes what the server gets, and returns the server's error, or
@@ -38,20 +43,69 @@ func runKeyExchange(t *testing.T, client, server *EncryptionSession, suite strin
 	return client.InitKeyClientComplete(kxKey, kxType)
 }
 
-// checkSessionKeys checks that the client's keys match the server's, one per
-// direction.
-func checkSessionKeys(t *testing.T, client, server *EncryptionSession) {
+// The addresses of the two routers between which the tests set up sessions.
+var (
+	testRouterA = netip.MustParseAddr("fd00::a")
+	testRouterB = netip.MustParseAddr("fd00::b")
+)
+
+// sessionOfA returns a new encryption session of router A with router B.
+func sessionOfA() *EncryptionSession { return NewEncryptionSession(testRouterA, testRouterB) }
+
+// sessionOfB returns a new encryption session of router B with router A.
+func sessionOfB() *EncryptionSession { return NewEncryptionSession(testRouterB, testRouterA) }
+
+// newSessionPair returns new encryption sessions of router A, the client, and
+// of router B, the server.
+func newSessionPair() (client, server *EncryptionSession) {
+	return sessionOfA(), sessionOfB()
+}
+
+// testAdditionalData is the additional data of the tests' messages.
+var testAdditionalData = []byte("header")
+
+// sealTestMessage seals testData with the session's cipher of the class.
+func sealTestMessage(t *testing.T, s *EncryptionSession, prio bool) []byte {
 	t.Helper()
 
-	switch {
-	case len(client.outKey) == 0 || len(client.inKey) == 0:
-		t.Fatal("client has no keys")
-	case !bytes.Equal(client.outKey, server.inKey):
-		t.Fatal("client's out key differs from server's in key")
-	case !bytes.Equal(client.inKey, server.outKey):
-		t.Fatal("client's in key differs from server's out key")
-	case bytes.Equal(client.inKey, client.outKey):
-		t.Fatal("both directions use the same key")
+	c, _, _, err := s.Out(prio)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, _, err := c.Seal(nil, testData, testAdditionalData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sealed
+}
+
+// checkSessionCiphers checks that the client's ciphers match the server's:
+// in both classes, each opens what the other sealed, and neither opens what
+// it sealed itself, as each direction has its own keys.
+func checkSessionCiphers(t *testing.T, client, server *EncryptionSession) {
+	t.Helper()
+
+	for _, prio := range []bool{true, false} {
+		for _, dir := range []struct {
+			name     string
+			from, to *EncryptionSession
+		}{
+			{"client to server", client, server},
+			{"server to client", server, client},
+		} {
+			sealed := sealTestMessage(t, dir.from, prio)
+			_, err := dir.from.Open(prio, nil, sealed, testAdditionalData)
+			if err == nil {
+				t.Fatalf("%s (prio %v): the sender opened its own message", dir.name, prio)
+			}
+			plaintext, err := dir.to.Open(prio, nil, sealed, testAdditionalData)
+			if err != nil {
+				t.Fatalf("%s (prio %v): %s", dir.name, prio, err)
+			}
+			if !bytes.Equal(plaintext, testData) {
+				t.Fatalf("%s (prio %v): opened %q, want %q", dir.name, prio, plaintext, testData)
+			}
+		}
 	}
 }
 
@@ -67,7 +121,7 @@ func TestKeyExchangeSuites(t *testing.T) {
 		t.Run(suite, func(t *testing.T) {
 			t.Parallel()
 
-			client, server := NewEncryptionSession(), NewEncryptionSession()
+			client, server := newSessionPair()
 			kxKey, kxType, err := client.InitKeyClientStart(suite)
 			if err != nil {
 				t.Fatal(err)
@@ -90,7 +144,7 @@ func TestKeyExchangeSuites(t *testing.T) {
 			if client.Suite() != suite || server.Suite() != suite {
 				t.Fatalf("suites %q (client) and %q (server), want %q", client.Suite(), server.Suite(), suite)
 			}
-			checkSessionKeys(t, client, server)
+			checkSessionCiphers(t, client, server)
 			if client.kx != nil {
 				t.Fatal("client kept its key exchange")
 			}
@@ -141,7 +195,7 @@ func TestKeyExchangeRefused(t *testing.T) {
 			t.Run(suite+"/"+tt.name, func(t *testing.T) {
 				t.Parallel()
 
-				client, server := NewEncryptionSession(), NewEncryptionSession()
+				client, server := newSessionPair()
 				err := runKeyExchange(t, client, server, suite, func(kxKey []byte, kxType string) ([]byte, string) {
 					return tt.change(suite, kxKey, kxType)
 				})
@@ -166,7 +220,7 @@ func TestKeyExchangeReply(t *testing.T) {
 	t.Run("not started", func(t *testing.T) {
 		t.Parallel()
 
-		client := NewEncryptionSession()
+		client := sessionOfA()
 		for _, suite := range m.SuiteNames() {
 			err := client.InitKeyClientComplete(make([]byte, 32), suite)
 			if err == nil {
@@ -182,7 +236,7 @@ func TestKeyExchangeReply(t *testing.T) {
 		t.Run(suite, func(t *testing.T) {
 			t.Parallel()
 
-			client, server := NewEncryptionSession(), NewEncryptionSession()
+			client, server := newSessionPair()
 			kxKey, kxType, err := client.InitKeyClientStart(suite)
 			if err != nil {
 				t.Fatal(err)
@@ -207,7 +261,7 @@ func TestKeyExchangeReply(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkSessionKeys(t, client, server)
+			checkSessionCiphers(t, client, server)
 		})
 	}
 }
@@ -218,7 +272,7 @@ func TestInitKeyClientStartUnknownSuite(t *testing.T) {
 	t.Parallel()
 
 	for _, suite := range []string{"", "solidv1", "ECDH-X25519/BLAKE3"} {
-		_, _, err := NewEncryptionSession().InitKeyClientStart(suite)
+		_, _, err := sessionOfA().InitKeyClientStart(suite)
 		if err == nil {
 			t.Fatalf("client started a key exchange of suite %q", suite)
 		}
@@ -226,8 +280,10 @@ func TestInitKeyClientStartUnknownSuite(t *testing.T) {
 }
 
 // TestDeriveSessionFromKX checks that sessions derived after a key exchange of
-// every suite match between the sides, and differ from the setup keys and
-// between purposes, and that no keys can be derived after InitCleanup.
+// every suite match between the sides, and differ from the key exchange's
+// session and between purposes; and that a purpose cannot be derived twice,
+// nor the key exchange's own, as their ciphers would reuse nonces, and that
+// nothing can be derived after InitCleanup.
 func TestDeriveSessionFromKX(t *testing.T) {
 	t.Parallel()
 
@@ -235,37 +291,50 @@ func TestDeriveSessionFromKX(t *testing.T) {
 		t.Run(suite, func(t *testing.T) {
 			t.Parallel()
 
-			client, server := NewEncryptionSession(), NewEncryptionSession()
+			client, server := newSessionPair()
 			err := runKeyExchange(t, client, server, suite, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			derived := make(map[string]*EncryptionSession)
-			for _, purpose := range []string{"link layer crypt", "other purpose"} {
-				dc, err := client.DeriveSessionFromKX(true, purpose)
+			sessions := map[string][2]*EncryptionSession{framesPurpose: {client, server}}
+			for _, purpose := range []string{linkFrames, "other purpose"} {
+				dc, err := client.DeriveSessionFromKX(purpose)
 				if err != nil {
 					t.Fatal(err)
 				}
-				ds, err := server.DeriveSessionFromKX(false, purpose)
+				ds, err := server.DeriveSessionFromKX(purpose)
 				if err != nil {
 					t.Fatal(err)
 				}
-				checkSessionKeys(t, dc, ds)
-				if bytes.Equal(dc.outKey, client.outKey) || bytes.Equal(dc.inKey, client.inKey) {
-					t.Fatalf("derived session for %q has the setup keys", purpose)
-				}
+				checkSessionCiphers(t, dc, ds)
 				if dc.Suite() != suite {
 					t.Fatalf("derived session has suite %q, want %q", dc.Suite(), suite)
 				}
-				derived[purpose] = dc
+				sessions[purpose] = [2]*EncryptionSession{dc, ds}
 			}
-			if bytes.Equal(derived["link layer crypt"].outKey, derived["other purpose"].outKey) {
-				t.Fatal("derived sessions for different purposes have the same keys")
+			for sealPurpose, sealers := range sessions {
+				sealed := sealTestMessage(t, sealers[0], false)
+				for openPurpose, openers := range sessions {
+					if openPurpose == sealPurpose {
+						continue
+					}
+					_, err := openers[1].Open(false, nil, sealed, testAdditionalData)
+					if err == nil {
+						t.Fatalf("a session for %q opened a message of one for %q", openPurpose, sealPurpose)
+					}
+				}
+			}
+
+			for _, purpose := range []string{linkFrames, framesPurpose} {
+				_, err = client.DeriveSessionFromKX(purpose)
+				if !errors.Is(err, crop.ErrCannotReuse) {
+					t.Fatalf("derived a session for %q again: got %v, want %v", purpose, err, crop.ErrCannotReuse)
+				}
 			}
 
 			client.InitCleanup()
-			_, err = client.DeriveSessionFromKX(true, "late purpose")
+			_, err = client.DeriveSessionFromKX("late purpose")
 			if err == nil {
 				t.Fatal("derived a session after InitCleanup")
 			}
@@ -276,37 +345,41 @@ func TestDeriveSessionFromKX(t *testing.T) {
 	}
 }
 
-// TestSessionKeyDerivation pins the session keys derived from the key maker of
-// a key exchange, from a fixed key maker of each type that the suites use:
-// BLAKE3 (ClassicV1) and HKDF-SHA512 (LiteV1 and SolidV1), so that a change of
-// the key contexts or parties, which would break the encryption between
-// releases, fails.
-func TestSessionKeyDerivation(t *testing.T) {
+// TestSessionKnownAnswers pins the messages that the session ciphers of each
+// suite seal, for each purpose that routers use and each class, from a fixed
+// key maker between two fixed routers, so that a change of the key contexts or
+// parties, which would break the encryption between releases, fails.
+func TestSessionKnownAnswers(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		suite                  string
-		wantServer, wantClient string
+		suite   string
+		purpose string
+		prio    bool
+		want    string
 	}{
-		{m.LegacySuite, "a84310a340c3c30c74129c1fe227256d84a755a4a0015a30afa322f831d0c288", "274916e234721d17866c0e2b3ed4543fadcade28455d269b21763d6cdc4bb602"},
-		{solidV1, "c4aac83f23bd2aaae67bb522e16617ee95d5abaae1fa1f9fcf2d88317e3ab951", "54d765a1bfe23ed0406641183407ee06bf9de56f4f4f2cd59162654ebc82525b"},
+		{m.LegacySuite, framesPurpose, true, "000000017efa7f6d9d168ae622ac562a134a5b99cc32010dffa76170c08cd429690cd79958cf13f84f60ca14e8951672c85c7a5ef8eec39358a95b07f3b25cc9bb"},
+		{m.LegacySuite, framesPurpose, false, "00000001f5305d87bbb001c2b06604f177d617a339dcd945d4a9d044ff8962d7986dfa978c4af7f610e90bc74fede59b9f686a53cafcf18f88c19ee8eea3e6700a"},
+		{m.LegacySuite, linkFrames, false, "00000001acb804d96f0b136d04d7e1ca10edc091f746d188c1b70c823663c57edbb90b6bf7b85a49d1bc5f36da54bca49d8c0b151e18ee45562a5f0e9a71d1b916"},
+		{liteV1, framesPurpose, true, "0000000165fb930088b04bcbe023f917c4718c2f054f00733e32f6533f4176cfc37b154711e460ae184714a539f889c37b419cdbf1718029456a897f4c2ad0246c"},
+		{liteV1, framesPurpose, false, "00000001d35fde02c3e5c80e6ab94bb1daabf2147ae2c3b5b382e352b04f48aec165b632bd5f28b9a61ed96fb602276f29d4207b647aa4421a05771a57a02aefb1"},
+		{liteV1, linkFrames, false, "00000001bd45797aa9d30c89a2d6630f8ba2bf8c0d7d2a7b494fc3d7dd44d5b7471189d59c7bb33856e4794b73a7365302274e99fd36f6b34ae226bef100a959c7"},
+		{solidV1, framesPurpose, true, "00000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce39277044ed4e896640bda29297798b4ad9288ce0dfcae40000000000000001"},
+		{solidV1, framesPurpose, false, "000000017cec25b0ce0a9be034b3d1ecca689d37c781d6efaba4a85da6222d693ffd3fef2b7c2c1030453527d23ac63e907a56de152031d2b437e53b560dd999e49afaa02b0000000000000001"},
+		{solidV1, linkFrames, false, "0000000193d83b1af367b5a7b25f6b57501b76558099bdd1b80f21c3cb367b738373b3a816167f30f2dd10cabd99ab953c72656ffa62c8aed1541bca81e94c3383a17a769c0000000000000001"},
 	} {
 		suite, _ := m.GetSuite(tc.suite)
 		keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := NewEncryptionSession()
-		s.kxKeyMaker = keyMaker
-		err = s.initFinalize(false, kxSetupContext)
+		s, err := NewEncryptionSessionWithKeys(testRouterA, testRouterB, tc.suite, tc.purpose, keyMaker)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := hex.EncodeToString(s.outKey); got != tc.wantServer {
-			t.Errorf("%s: server key %s, want %s", tc.suite, got, tc.wantServer)
-		}
-		if got := hex.EncodeToString(s.inKey); got != tc.wantClient {
-			t.Errorf("%s: client key %s, want %s", tc.suite, got, tc.wantClient)
+		sealed := sealTestMessage(t, s, tc.prio)
+		if got := hex.EncodeToString(sealed); got != tc.want {
+			t.Errorf("%s, %s, prio %v: sealed %s, want %s", tc.suite, tc.purpose, tc.prio, got, tc.want)
 		}
 	}
 }
@@ -328,24 +401,24 @@ func TestKeyExchangeSwitchSuites(t *testing.T) {
 				t.Run(first+"/then/"+second+"/as "+role, func(t *testing.T) {
 					t.Parallel()
 
-					shared := NewEncryptionSession()
-					err := runKeyExchange(t, NewEncryptionSession(), shared, first, nil)
+					shared := sessionOfA()
+					err := runKeyExchange(t, sessionOfB(), shared, first, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
-					peer := NewEncryptionSession()
+					peer := sessionOfB()
 					if role == "client" {
 						err = runKeyExchange(t, shared, peer, second, nil)
 						if err != nil {
 							t.Fatal(err)
 						}
-						checkSessionKeys(t, shared, peer)
+						checkSessionCiphers(t, shared, peer)
 					} else {
 						err = runKeyExchange(t, peer, shared, second, nil)
 						if err != nil {
 							t.Fatal(err)
 						}
-						checkSessionKeys(t, peer, shared)
+						checkSessionCiphers(t, peer, shared)
 					}
 					if shared.Suite() != second {
 						t.Fatalf("session has suite %q, want %q", shared.Suite(), second)
@@ -409,18 +482,18 @@ func TestCrossedKeyExchange(t *testing.T) {
 			t.Run(started+"/crossed by/"+crossing, func(t *testing.T) {
 				t.Parallel()
 
-				client := NewEncryptionSession()
+				client := sessionOfA()
 				kxKey, kxType, err := client.InitKeyClientStart(started)
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = runKeyExchange(t, NewEncryptionSession(), client, crossing, nil)
+				err = runKeyExchange(t, sessionOfB(), client, crossing, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
 				client.InitCleanup()
 
-				server := NewEncryptionSession()
+				server := sessionOfB()
 				reply, replyType, err := server.InitKeyServer(kxKey, kxType)
 				if err != nil {
 					t.Fatal(err)
@@ -429,7 +502,7 @@ func TestCrossedKeyExchange(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				checkSessionKeys(t, client, server)
+				checkSessionCiphers(t, client, server)
 				if client.Suite() != started {
 					t.Fatalf("session has suite %q, want %q", client.Suite(), started)
 				}
@@ -448,7 +521,7 @@ func TestInitCleanupServer(t *testing.T) {
 		t.Run(suite, func(t *testing.T) {
 			t.Parallel()
 
-			client, server := NewEncryptionSession(), NewEncryptionSession()
+			client, server := newSessionPair()
 			err := runKeyExchange(t, client, server, suite, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -460,11 +533,11 @@ func TestInitCleanupServer(t *testing.T) {
 			case !server.IsSetUp():
 				t.Fatal("InitCleanup removed the session keys")
 			}
-			_, err = server.DeriveSessionFromKX(false, "late purpose")
+			_, err = server.DeriveSessionFromKX("late purpose")
 			if err == nil {
 				t.Fatal("derived a session after InitCleanup")
 			}
-			checkSessionKeys(t, client, server)
+			checkSessionCiphers(t, client, server)
 		})
 	}
 }
@@ -479,12 +552,12 @@ func TestInitKeyClientCancel(t *testing.T) {
 		t.Run(suite, func(t *testing.T) {
 			t.Parallel()
 
-			client := NewEncryptionSession()
+			client := sessionOfA()
 			kxKey, kxType, err := client.InitKeyClientStart(suite)
 			if err != nil {
 				t.Fatal(err)
 			}
-			reply, replyType, err := NewEncryptionSession().InitKeyServer(kxKey, kxType)
+			reply, replyType, err := sessionOfB().InitKeyServer(kxKey, kxType)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -500,7 +573,7 @@ func TestInitKeyClientCancel(t *testing.T) {
 				t.Fatal("canceled key exchange set up keys")
 			}
 
-			err = runKeyExchange(t, client, NewEncryptionSession(), suite, nil)
+			err = runKeyExchange(t, client, sessionOfB(), suite, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -518,8 +591,8 @@ func TestInitKeyClientCompleteDropsClientKey(t *testing.T) {
 		t.Run(suite, func(t *testing.T) {
 			t.Parallel()
 
-			client := NewEncryptionSession()
-			err := runKeyExchange(t, client, NewEncryptionSession(), suite, nil)
+			client := sessionOfA()
+			err := runKeyExchange(t, client, sessionOfB(), suite, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -527,5 +600,62 @@ func TestInitKeyClientCompleteDropsClientKey(t *testing.T) {
 				t.Fatal("completed key exchange kept the started one")
 			}
 		})
+	}
+}
+
+// TestBurnedSessionIsUnusable checks that a burned encryption session neither
+// seals nor opens, does not complete the key exchange that it started, and
+// starts no new one, so that the keys of a session that a router dropped are
+// not used, nor set up again in it.
+func TestBurnedSessionIsUnusable(t *testing.T) {
+	t.Parallel()
+
+	client, server := newSessionPair()
+	err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := sealTestMessage(t, client, false)
+	pending, _, err := client.InitKeyClientStart(m.DefaultSuite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, replyType, err := sessionOfB().InitKeyServer(pending, m.DefaultSuite)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client.Burn()
+	server.Burn()
+
+	if client.IsSetUp() || server.IsSetUp() {
+		t.Fatal("burned session is set up")
+	}
+	cipher, _, _, err := client.Out(false)
+	if cipher != nil || !errors.Is(err, ErrEncryptionNotSetUp) {
+		t.Fatalf("out: got %v, want %v", err, ErrEncryptionNotSetUp)
+	}
+	_, err = server.Open(false, nil, sealed, testAdditionalData)
+	if !errors.Is(err, ErrEncryptionNotSetUp) {
+		t.Fatalf("open: got %v, want %v", err, ErrEncryptionNotSetUp)
+	}
+	err = client.InitKeyClientComplete(reply, replyType)
+	if err == nil {
+		t.Fatal("burned session completed its key exchange")
+	}
+	_, _, err = client.InitKeyClientStart(m.DefaultSuite)
+	if !errors.Is(err, errSessionBurned) {
+		t.Fatalf("client start: got %v, want %v", err, errSessionBurned)
+	}
+	kxKey, kxType, err := sessionOfA().InitKeyClientStart(m.DefaultSuite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = server.InitKeyServer(kxKey, kxType)
+	if !errors.Is(err, errSessionBurned) {
+		t.Fatalf("server: got %v, want %v", err, errSessionBurned)
+	}
+	if client.IsSetUp() || server.IsSetUp() {
+		t.Fatal("burned session set up again")
 	}
 }

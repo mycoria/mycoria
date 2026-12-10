@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	// V1 is frame version 1.
-	V1 = 1
+	// V2 is frame version 2.
+	V2 = 2
 )
 
 // Errors.
@@ -18,6 +18,7 @@ var (
 	ErrInsufficientFrameData   = errors.New("insufficient frame data")
 	ErrIncorrectLength         = errors.New("incorrect length")
 	ErrUnsupportedFrameVersion = errors.New("unsupported frame version")
+	ErrUnknownMessageType      = errors.New("unknown message type")
 	ErrVerificationFailed      = errors.New("verification failed")
 )
 
@@ -40,26 +41,17 @@ type Frame interface {
 	SetFlowFlag(flag FlowControlFlag)
 	// RecvRate returns the recv rate.
 	RecvRate() uint8
-	// SetRecvRate sets the recv rate.
-	SetRecvRate(rate uint8)
 
 	// ---
 
 	// MessageType returns the message type.
 	MessageType() MessageType
-	// SetMessageType sets the message type.
-	SetMessageType(msgType MessageType)
-	// SequenceNum returns the sequence number.
-	SequenceNum() uint32
-	// SetSequenceNum sets the sequence number.
-	SetSequenceNum(seq uint32)
-	// SequenceAck returns the sequence ack number.
-	SequenceAck() uint32
-	// SetSequenceAck sets the sequence ack number.
-	SetSequenceAck(seq uint32)
-	// SequenceTime returns the sequence time.
+	// Ack returns the ack of a sealed frame: the highest sequence number of
+	// its class that the sender opened.
+	Ack() uint64
+	// SequenceTime returns the sequence time of a signed frame.
 	SequenceTime() time.Time
-	// SetSequenceTime sets the sequence time.
+	// SetSequenceTime sets the sequence time of a signed frame.
 	SetSequenceTime(t time.Time)
 
 	// Src/Dst
@@ -71,19 +63,15 @@ type Frame interface {
 
 	// SwitchBlock returns the switch block.
 	SwitchBlock() []byte
-	// SetSwitchBlock sets the switch block.
-	// It must be the same size as the existing block.
-	SetSwitchBlock(update []byte) error
-	// MessageData returns the message data.
+	// MessageData returns the message data: the message of a signed frame,
+	// and of a sealed frame its plaintext, or its sealed message while it is
+	// sealed.
 	MessageData() []byte
-
-	// MessageDataWithAuth returns the message data, including the auth data.
-	MessageDataWithAuth() []byte
 	// MessageDataWithOffset returns the message data with the given offset.
 	// If you change any of the data, consider the frame invalid.
 	MessageDataWithOffset(offset int) ([]byte, error)
-	// AuthData returns the authentication data.
-	AuthData() []byte
+	// Signature returns the signature of a signed frame.
+	Signature() []byte
 	// AppendixData returns the appendix data.
 	AppendixData() []byte
 	// SetAppendixData sets the appendix data.
@@ -95,9 +83,12 @@ type Frame interface {
 
 	// Cryptography Handlers
 
-	// Seal signs or encrypts the frame using the given session.
+	// Seal signs or encrypts the frame using the given session. It fails for
+	// a frame that is signed or sealed already.
 	Seal(s *state.Session) error
-	// Unseal verifies or decrypts the frame using the given session.
+	// Unseal verifies or decrypts the frame using the given session, and
+	// rejects a replayed frame. A sealed frame that fails to unseal is
+	// unusable, as its sealed message may be cleared: drop it.
 	Unseal(s *state.Session) error
 
 	// Received From Link
@@ -133,8 +124,8 @@ func (b *Builder) ParseFrame(data, pooledSlice []byte, dataOffset int) (Frame, e
 		return nil, ErrInsufficientFrameData
 	}
 	switch data[0] {
-	case V1:
-		return b.ParseFrameV1(data, pooledSlice, dataOffset)
+	case V2:
+		return b.ParseFrameV2(data, pooledSlice, dataOffset)
 	default:
 		return nil, ErrUnsupportedFrameVersion
 	}

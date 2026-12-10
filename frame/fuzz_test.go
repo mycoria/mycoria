@@ -1,20 +1,34 @@
 package frame
 
 import (
+	"crypto/ed25519"
 	"net/netip"
 	"testing"
 )
 
 // FuzzParseFrame feeds ParseFrame the bytes that a link reads from a peer.
 // Whatever they are, parsing fails or returns a frame whose accessors stay in
-// bounds, also when it is cloned and given an appendix for forwarding, so that
-// no frame can panic the link reader, the switch or a handler.
+// bounds, also when it is cloned and given an appendix for forwarding, and
+// when it is opened or verified, so that no frame can panic the link reader,
+// the switch or a handler.
 func FuzzParseFrame(f *testing.F) {
 	b := NewFrameBuilder()
 	src := netip.MustParseAddr("fd00::1")
 	dst := netip.MustParseAddr("fd00::2")
+	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	pubKey, _ := key.Public().(ed25519.PublicKey)
+	sealer := newKnownSession(f, "LiteV1", src, dst)
+	opener := newKnownSession(f, "LiteV1", dst, src)
 	for _, msgType := range []MessageType{RouterPing, NetworkTraffic} {
-		fr, err := b.NewFrameV1(src, dst, msgType, []byte{1, 2}, []byte("message"), []byte("appendix"))
+		fr, err := b.NewFrameV2(src, dst, msgType, []byte{1, 2}, []byte("message"), []byte("appendix"))
+		if err != nil {
+			f.Fatal(err)
+		}
+		if msgType.IsEncrypted() {
+			err = fr.seal(sealer, false)
+		} else {
+			err = fr.Sign(key)
+		}
 		if err != nil {
 			f.Fatal(err)
 		}
@@ -41,21 +55,30 @@ func FuzzParseFrame(f *testing.F) {
 		_ = fr.HasFlowFlag(FlowControlFlagHoldFlow)
 		_ = fr.RecvRate()
 		_ = fr.MessageType()
-		_ = fr.SequenceNum()
-		_ = fr.SequenceAck()
+		_ = fr.Ack()
 		_ = fr.SequenceTime()
 		_ = fr.SrcIP()
 		_ = fr.DstIP()
 		_ = fr.SwitchBlock()
 		_ = fr.MessageData()
-		_ = fr.MessageDataWithAuth()
 		_, _ = fr.MessageDataWithOffset(10)
-		_ = fr.AuthData()
+		_ = fr.Signature()
 		_ = fr.AppendixData()
 		_, _ = fr.FrameDataWithMargins(0, 0)
 
 		c := fr.Clone()
 		defer c.ReturnToPool()
 		_ = c.SetAppendixData([]byte("forwarded"))
+
+		v2, ok := fr.(*FrameV2)
+		if !ok {
+			t.Fatalf("parsed a %T", fr)
+		}
+		if v2.MessageType().IsEncrypted() {
+			_ = v2.open(opener, v2.MessageType().Class() == MessageClassPriorityEncrypted)
+			_ = v2.MessageData()
+		} else {
+			_ = v2.Verify(pubKey)
+		}
 	})
 }

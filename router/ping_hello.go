@@ -192,7 +192,7 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 
 	// Initialize encryption session decoupled, as destination may not be known.
 	suite := h.r.instance.State().OfferSuite(dstIP)
-	pingState.encSession = state.NewEncryptionSession()
+	pingState.encSession = state.NewEncryptionSession(h.r.instance.Identity().IP, dstIP)
 	kxKey, kxType, err := pingState.encSession.InitKeyClientStart(suite)
 	if err != nil {
 		return nil, fmt.Errorf("init key exchange: %w", err)
@@ -269,9 +269,13 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 		return fmt.Errorf("server key exchange: %w", err)
 	}
 	encSession.InitCleanup()
-	// Set it again to record that the keys are set up, which holds the
-	// router and starts the time after which unused keys are dropped.
-	session.SetEncryptionSession(encSession)
+	// Record that the keys are set up, which holds the router and starts the
+	// time after which unused keys are dropped. A hello or an error ping that
+	// replaced the session meanwhile burned its keys: a response would set up
+	// keys at the client that this router no longer has.
+	if !session.RecordKeysSetUp(encSession) {
+		return errors.New("encryption session replaced during the key exchange")
+	}
 	if request.MTU > 0 {
 		session.SetTunMTU(request.MTU)
 	}
