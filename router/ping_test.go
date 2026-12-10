@@ -192,3 +192,64 @@ func TestPingFromAddressWithEasing(t *testing.T) {
 		t.Fatal("router with an easing not taken with it")
 	}
 }
+
+// TestPingWithBadSignatureAddsNoRouter checks that a signed ping from a router
+// that the receiver does not know, with a valid address but a signature that
+// fails, is refused and leaves the router out of the table, as any node can
+// make up such a ping from the router's public address.
+func TestPingWithBadSignatureAddsNoRouter(t *testing.T) {
+	t.Parallel()
+
+	sender := newTestRouter(t)
+	receiver := newTestRouter(t)
+	f := testSignedPing(t, sender, receiver.instance.Identity().IP)
+	f.Signature()[0] ^= 1
+
+	_, _, err := receiver.parsePingMsg(f)
+	if err == nil {
+		t.Fatal("ping with a bad signature taken")
+	}
+	if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
+		t.Fatal("router of a ping with a bad signature got into the table")
+	}
+}
+
+// TestSealedPingFromUnknownRouterAddsNoRouter checks that a ping of a sealed
+// message type from a router that the receiver does not know is refused and
+// leaves the router out of the table, even when its message holds a valid
+// ping header with the router's address: a sealed message is unauthenticated
+// until it opens, and nothing signs it.
+func TestSealedPingFromUnknownRouterAddsNoRouter(t *testing.T) {
+	t.Parallel()
+
+	sender := newTestRouter(t)
+	receiver := newTestRouter(t)
+	id := sender.instance.Identity()
+	hdr, err := cbor.Marshal(&PingHeader{
+		PingID:    1,
+		PingType:  helloPingType,
+		AddrHash:  id.Hash,
+		KeyType:   id.Type,
+		PublicKey: id.PublicKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixed := []byte{pingVersion, 0, 0, 0}
+	m.PutUint16(fixed[2:], uint16(len(hdr))) //nolint:gosec // A header of a few hundred bytes.
+	f, err := frame.NewFrameBuilder().NewFrameV2(
+		id.IP, receiver.instance.Identity().IP, frame.RouterCtrl, nil, slices.Concat(fixed, hdr, []byte{0xa0}), nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.ReturnToPool()
+
+	_, _, err = receiver.parsePingMsg(f)
+	if err == nil {
+		t.Fatal("sealed ping from an unknown router taken")
+	}
+	if receiver.instance.State().GetSession(id.IP) != nil {
+		t.Fatal("router of a sealed ping got into the table")
+	}
+}

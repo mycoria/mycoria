@@ -314,3 +314,35 @@ func TestPeeringResponseKnownAnswer(t *testing.T) {
 		t.Fatalf("decoded %+v, want %+v", decoded, response)
 	}
 }
+
+// TestPeeringRequestWithBadSignature checks that a peering request from a
+// router that the receiver does not know, with a valid address but a
+// signature that fails, is refused and leaves the router out of the table, as
+// any node can make up such a request from the router's public address.
+func TestPeeringRequestWithBadSignature(t *testing.T) {
+	t.Parallel()
+
+	newPeering := func() *Peering {
+		return New(getTestInstance(t, config.MakeTestConfig(config.Store{
+			Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
+		})), nil)
+	}
+	sender, receiver := newPeering(), newPeering()
+	_, request, err := sender.createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateR, _, err := receiver.createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Signature()[0] ^= 1
+
+	_, err = stateR.handle(request)
+	if err == nil {
+		t.Fatal("peering request with a bad signature taken")
+	}
+	if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
+		t.Fatal("router of a request with a bad signature got into the table")
+	}
+}

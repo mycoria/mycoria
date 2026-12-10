@@ -1,6 +1,7 @@
 package frame
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"net/netip"
 	"time"
@@ -104,6 +105,9 @@ type Frame interface {
 	// router may soon open none of them, or when frames keep failing to open
 	// under keys that never opened one, it drops the session's keys.
 	Unseal(s *state.Session) error
+	// Verify checks the signature of a frame of a signed message type with
+	// the key, without the replay checks of Unseal, which need a session.
+	Verify(key ed25519.PublicKey) error
 
 	// Received From Link
 

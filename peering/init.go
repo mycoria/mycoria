@@ -301,11 +301,21 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// Get session and add router if necessary.
 	session := state.peering.instance.State().GetSession(remoteAddr.IP)
 	if session == nil {
+		// Check the request's signature with the address's key before
+		// adding the router, so that a request that does not come from the
+		// router, which any node can make up from the router's public
+		// address, changes no state. Unseal checks it again, with the
+		// session, along with the signed time: a replay of an old request of
+		// the router still adds the router, and only then fails.
+		err = in.Verify(remoteAddr.PublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("integrity violated: %w", err)
+		}
 		// Admit the peer of a connection that this router opened also to a
 		// full router table, so that a full table does not keep this router
 		// from peering.
 		dialed := in.RecvLink() != nil && in.RecvLink().Outgoing()
-		err := state.peering.instance.State().AddRouter(remoteAddr, dialed)
+		err = state.peering.instance.State().AddRouter(remoteAddr, dialed)
 		if err != nil {
 			return nil, fmt.Errorf("add router to state: %w", err)
 		}

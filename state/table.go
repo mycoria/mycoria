@@ -76,7 +76,10 @@ func newPins(cfg *config.Config) map[netip.Addr]struct{} {
 }
 
 // AddRouter adds the router with the given address to the router table, if
-// it has no entry yet. The address must be verified. When the table holds its
+// it has no entry yet. The address must be verified, and so must the
+// signature of the input that brings the router, with the address's key, so
+// that input that any node can make up from a router's public address adds
+// no router. When the table holds its
 // limit of routers, the router is added only if routers whose holds ran out
 // are evicted for it, see makeRoom, or if it is pinned or pastLimit is set:
 // for the peer of a handshake on a connection that this router opened, and

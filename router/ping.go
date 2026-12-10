@@ -286,7 +286,13 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 	// Get (or create) session.
 	session := r.instance.State().GetSession(f.SrcIP())
 	if session == nil {
-		// Add address frm
+		// Refuse a sealed ping from a router that is not in the table before
+		// reading anything of it: a sealed ping opens only under keys from a
+		// key exchange with the router, and its message is unauthenticated
+		// until it opens.
+		if f.MessageType().IsEncrypted() {
+			return nil, nil, errors.New("sealed ping from unknown router")
+		}
 		session, err = r.sessionFromPingHeader(f)
 		if err != nil {
 			return nil, nil, fmt.Errorf("session from ping: %w", err)
@@ -335,6 +341,17 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 	}
 	if err := addr.VerifyAddress(); err != nil {
 		return nil, fmt.Errorf("ping header address data invalid: %w", err)
+	}
+	// Check the ping's signature with the address's key before adding the
+	// router, so that a ping that does not come from the router, which any
+	// node can make up from the router's public address, changes no state:
+	// it would take a place in the router table, also in a full one while a
+	// hello to the router is pending. Unseal checks the signature again,
+	// with the session, along with the signed time: a replay of an old ping
+	// of the router still adds the router, and only then fails.
+	err = f.Verify(addr.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("verify ping from new router: %w", err)
 	}
 	// Admit a router that answers a hello of this router also to a full
 	// router table, so that the local user can reach new routers.

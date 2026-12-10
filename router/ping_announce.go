@@ -12,7 +12,6 @@ import (
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
 	"github.com/mycoria/mycoria/peering"
-	"github.com/mycoria/mycoria/state"
 )
 
 const (
@@ -359,17 +358,11 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 			return nil, nil, errAnnouncementIsLooping
 		}
 
-		// Get (or create) session.
-		session, err := h.sessionFromAnnouncePingAttachment(&attached)
-		if err != nil {
-			return nil, nil, fmt.Errorf("get session for %s at layer %d: %w", attached.Router.IP, i, err)
-		}
-
-		// Verify signature.
+		// Check the attachment's signature, and add its router if new.
 		sigStart := len(apx) - 64
-		err = session.Address().VerifySigWithContext(apx[:sigStart], apx[sigStart:], signingContext)
+		err = h.checkAnnouncePingAttachment(&attached, apx[:sigStart], apx[sigStart:], signingContext)
 		if err != nil {
-			return nil, nil, fmt.Errorf("verify attachment of %s at layer %d: %w", attached.Router.IP, i, err)
+			return nil, nil, fmt.Errorf("attachment of %s at layer %d: %w", attached.Router.IP, i, err)
 		}
 
 		// Add hop to list.
@@ -387,29 +380,37 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 	return msg, hops, nil
 }
 
-func (h *AnnouncePingHandler) sessionFromAnnouncePingAttachment(a *AnnouncePingAttachment) (*state.Session, error) {
-	// Get (or create) session.
+// checkAnnouncePingAttachment checks the signature of the attachment a: with
+// the key of the router in the table, or for a new router, with the key of
+// the attached address, which it verifies first. It adds a new router only
+// after its signature verified, so that an attachment that does not come
+// from the router, which any node can make up from the router's public
+// address, changes no state. The signing context binds the attachment to
+// its announcement, whose signed time parsePingMsg checked before, so that
+// an old attachment cannot be replayed in another announcement.
+func (h *AnnouncePingHandler) checkAnnouncePingAttachment(a *AnnouncePingAttachment, signed, sig, context []byte) error {
 	session := h.r.instance.State().GetSession(a.Router.IP)
 	if session != nil {
-		return session, nil
+		err := session.Address().VerifySigWithContext(signed, sig, context)
+		if err != nil {
+			return fmt.Errorf("verify: %w", err)
+		}
+		return nil
 	}
 
-	// Check and add router address.
-	if err := a.Router.VerifyAddress(); err != nil {
-		return nil, fmt.Errorf("announce ping attachment address data invalid: %w", err)
-	}
-	err := h.r.instance.State().AddRouter(&a.Router, false)
+	err := a.Router.VerifyAddress()
 	if err != nil {
-		return nil, fmt.Errorf("add router to state: %w", err)
+		return fmt.Errorf("address data invalid: %w", err)
 	}
-
-	// Get session for newly added router.
-	session = h.r.instance.State().GetSession(a.Router.IP)
-	if session == nil {
-		return nil, errors.New("internal state failure")
+	err = a.Router.VerifySigWithContext(signed, sig, context)
+	if err != nil {
+		return fmt.Errorf("verify: %w", err)
 	}
-
-	return session, nil
+	err = h.r.instance.State().AddRouter(&a.Router, false)
+	if err != nil {
+		return fmt.Errorf("add router to state: %w", err)
+	}
+	return nil
 }
 
 func (r *Router) announceWorker(w *mgr.WorkerCtx) error {
