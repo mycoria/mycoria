@@ -201,7 +201,7 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 		if err != nil {
 			return fmt.Errorf("unmarshal: %w", err)
 		}
-		h.r.markRouter(connStatusUnreachable, msg.Unreachable)
+		h.r.markRouterUnreachable(msg.Unreachable)
 		w.Debug(
 			"received unreachable error",
 			"router", f.SrcIP(),

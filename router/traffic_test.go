@@ -84,6 +84,78 @@ func TestIncomingTrafficHoldsRouter(t *testing.T) {
 	}
 }
 
+// TestMarkedConnTakesInbound checks that a packet on a connection marked
+// unreachable is delivered without an error, as the mark is about the route
+// to the other router, while one on a denied connection is answered with
+// "access denied"; answering the first would make the other router deny the
+// connection for as long as traffic flows.
+func TestMarkedConnTakesInbound(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		status  connStatus
+		deliver bool
+	}{
+		{connStatusUnreachable, true},
+		{connStatusDenied, false},
+	} {
+		t.Run(test.status.Name(), func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			introduceTestRouters(t, sender, receiver)
+			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
+			client, server := testKeys(t)
+			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
+			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
+			inst, ok := receiver.instance.(*testInstance)
+			if !ok {
+				t.Fatal("not a test instance")
+			}
+			inst.tunDevice = &tun.Device{SendFrame: make(chan frame.Frame, 1)}
+			receiver.handleTraffic.Store(true)
+			sentErrors := recordErrors(receiver)
+
+			entry := &connStateEntry{notify: make(chan connStatus)}
+			entry.status.Store(uint32(test.status))
+			entry.unreachableAt.Store(time.Now().Unix())
+			receiver.setConnState(connStateKey{
+				localIP:    receiverIP,
+				remoteIP:   senderIP,
+				protocol:   17,
+				localPort:  53,
+				remotePort: 1000,
+			}, entry)
+
+			packet := make([]byte, 44)
+			packet[6] = 17
+			copy(packet[8:24], senderIP.AsSlice())
+			copy(packet[24:40], receiverIP.AsSlice())
+			m.PutUint16(packet[40:42], 1000)
+			m.PutUint16(packet[42:44], 53)
+			f, err := sender.instance.FrameBuilder().NewFrameV1(senderIP, receiverIP, frame.NetworkTraffic, nil, packet, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(sender.instance.State().GetSession(receiverIP))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = receiver.handleIncomingTraffic(testWorker(t), f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if delivered := len(inst.tunDevice.SendFrame) == 1; delivered != test.deliver {
+				t.Errorf("delivered: %v, want %v", delivered, test.deliver)
+			}
+			if denied := sentErrors(senderIP, pingCodeErrorAccessDenied) > 0; denied == test.deliver {
+				t.Errorf("answered with \"access denied\": %v, want %v", denied, !test.deliver)
+			}
+		})
+	}
+}
+
 // TestCheckPolicyReportsOpener checks that checkPolicy reports whether this
 // router opened a connection, also for the packets that come back on it, as
 // that decides how long the traffic holds the other router.

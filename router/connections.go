@@ -26,6 +26,9 @@ type connStateEntry struct {
 	shortLived bool
 	status     atomic.Uint32
 	notify     chan connStatus
+	// unreachableAt is when the connection was marked as unreachable, in
+	// Unix seconds; see currentStatus.
+	unreachableAt atomic.Int64
 
 	dataIn  atomic.Uint64
 	dataOut atomic.Uint64
@@ -35,7 +38,7 @@ type connStatus uint32
 
 // errorStatusTime is how recently another connection to the same router must
 // have been seen for the status that an error ping set on it to carry over to
-// a new connection.
+// a new connection, and how long an unreachable mark lasts; see currentStatus.
 const errorStatusTime = 10 * time.Second
 
 const (
@@ -46,6 +49,30 @@ const (
 	connStatusDenied      // Denied by remote.
 	connStatusRejected    // Technical or operational issue.
 )
+
+// currentStatus returns the status of the connection. A connection that was
+// marked as unreachable is allowed again errorStatusTime after the mark: any
+// router can send an "unreachable" error, as routers on the path do, so that
+// it may cut a connection off only for as long, and a router that is
+// reachable again is tried again.
+func (e *connStateEntry) currentStatus(now time.Time) connStatus {
+	status := connStatus(e.status.Load())
+	if status == connStatusUnreachable && e.unreachableAt.Load() < now.Add(-errorStatusTime).Unix() {
+		e.status.CompareAndSwap(uint32(connStatusUnreachable), uint32(connStatusAllowed))
+		return connStatus(e.status.Load())
+	}
+	return status
+}
+
+// markUnreachable marks the connection as unreachable since at, if it is
+// allowed or unreachable. A connection with another status keeps it: the
+// mark expires to allowed, which must not lift a refusal.
+func (e *connStateEntry) markUnreachable(at int64) bool {
+	// Set the time first, so that a reader that sees the status sees it.
+	e.unreachableAt.Store(at)
+	return e.status.CompareAndSwap(uint32(connStatusAllowed), uint32(connStatusUnreachable)) ||
+		connStatus(e.status.Load()) == connStatusUnreachable
+}
 
 func (r *Router) getConnState(key connStateKey) (*connStateEntry, bool) {
 	r.connStatesLock.RLock()
@@ -78,7 +105,7 @@ func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKe
 			connState.dataOut.Add(uint64(dataLength))
 		}
 		// Return status and status update channel.
-		return connStatus(connState.status.Load()), connState.notify, !connState.inbound
+		return connState.currentStatus(time.Now()), connState.notify, !connState.inbound
 	}
 
 	// If not, set up state record.
@@ -162,7 +189,8 @@ func (r *Router) checkSimilarOutboundStatus(w *mgr.WorkerCtx, connKey connStateK
 	r.connStatesLock.RLock()
 	defer r.connStatesLock.RUnlock()
 
-	mustBeNewerThan := time.Now().Add(-errorStatusTime).Unix()
+	now := time.Now()
+	mustBeNewerThan := now.Add(-errorStatusTime).Unix()
 stateSearch:
 	for key, state := range r.connStates {
 		switch {
@@ -175,9 +203,12 @@ stateSearch:
 		case state.lastSeen.Load() < mustBeNewerThan:
 		// Entry too old to take into account.
 		case key.remoteIP == connKey.remoteIP &&
-			connStatus(state.status.Load()) == connStatusUnreachable:
-			// Router seems to be unreachable.
-			connState.status.Store(uint32(connStatusUnreachable))
+			state.currentStatus(now) == connStatusUnreachable:
+			// Router seems to be unreachable. Take over when it was marked, so
+			// that the mark expires on both at once.
+			if !connState.markUnreachable(state.unreachableAt.Load()) {
+				break stateSearch
+			}
 			w.Debug(
 				"outgoing connection auto-blocked due to unreachable router",
 				"router", connKey.remoteIP,
@@ -214,7 +245,7 @@ stateSearch:
 		}
 	}
 
-	return connStatus(connState.status.Load())
+	return connState.currentStatus(now)
 }
 
 func (r *Router) outboundAllowedTo(dst netip.Addr) bool {
@@ -228,19 +259,22 @@ func (r *Router) outboundAllowedTo(dst netip.Addr) bool {
 	return ok
 }
 
-func (r *Router) markRouter(status connStatus, dst netip.Addr) {
+// markRouterUnreachable marks the connections to dst as unreachable, as an
+// "unreachable" error reports, and notifies their waiting workers; see
+// connStateEntry.markUnreachable for which connections take the mark.
+func (r *Router) markRouterUnreachable(dst netip.Addr) {
+	now := time.Now().Unix()
+
 	r.connStatesLock.RLock()
 	defer r.connStatesLock.RUnlock()
 
 states:
 	for key, entry := range r.connStates {
-		if key.remoteIP == dst {
-			// Mark router as unreachable.
-			entry.status.Store(uint32(status))
+		if key.remoteIP == dst && entry.markUnreachable(now) {
 			// Notify waiting workers.
 			for {
 				select {
-				case entry.notify <- status:
+				case entry.notify <- connStatusUnreachable:
 				default:
 					continue states
 				}
@@ -314,14 +348,15 @@ func (r *Router) exportConnsRaw(maxAge time.Duration) []ExportedConnection {
 	defer r.connStatesLock.RUnlock()
 
 	export := make([]ExportedConnection, 0, len(r.connStates))
-	ignoreOlderThan := time.Now().Add(-maxAge).Unix()
+	now := time.Now()
+	ignoreOlderThan := now.Add(-maxAge).Unix()
 
 	for key, entry := range r.connStates {
 		if entry.lastSeen.Load() < ignoreOlderThan {
 			continue
 		}
 
-		status := connStatus(entry.status.Load())
+		status := entry.currentStatus(now)
 		export = append(export, ExportedConnection{
 			LocalIP:    key.localIP,
 			RemoteIP:   key.remoteIP,

@@ -99,7 +99,12 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		localPort:  dstPort,
 		remotePort: srcPort,
 	}, len(packetData))
-	if status != connStatusAllowed {
+	// A connection marked unreachable takes inbound packets: the mark is
+	// about the route from this router to the other one, which a packet from
+	// it does not use. Answering with "access denied" instead would make the
+	// other router deny the connection, which no error lifts while traffic
+	// flows.
+	if status != connStatusAllowed && status != connStatusUnreachable {
 		// Packet may not be received.
 		err := r.ErrorPing.SendAccessDenied(src, dst, protocol, dstPort)
 		if err != nil {
