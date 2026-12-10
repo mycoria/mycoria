@@ -303,13 +303,10 @@ func TestFrameV2FailedSealKeepsFrame(t *testing.T) {
 
 	sealed := newTestFrame(t, b, NetworkTraffic)
 	enc := newKnownSession(t, "SolidV1", testSrc, testDst)
-	c, _, _, err := enc.Out(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.Burn()
+	_, regular := (&state.EncryptionSessionTestHelper{EncryptionSession: enc}).Ciphers()
+	regular.Burn()
 	before := bytes.Clone(sealed.data)
-	err = sealed.seal(enc, false)
+	err := sealed.seal(enc, false)
 	if !errors.Is(err, crop.ErrBurned) {
 		t.Fatalf("sealed with a burned cipher: %v", err)
 	}
@@ -547,5 +544,112 @@ func TestFrameV2SignsParsedFrame(t *testing.T) {
 	err = transfer(t, r).Verify(pubKey)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// failingCipher is a session cipher whose Seal fails with err.
+type failingCipher struct {
+	crop.SessionCipher
+
+	err error
+}
+
+func (c failingCipher) Seal(_, _, _ []byte) ([]byte, uint64, error) {
+	return nil, 0, c.err
+}
+
+// TestUnsealDropsKeysWhenAckLags checks that a frame whose ack lags more
+// than half a key period behind what the receiver sealed in its class makes
+// the receiver drop its keys, so that a router gets new ones before it can no
+// longer open its frames; that the frame itself opens; that an ack within the
+// limit leaves the keys alone; and that a forged frame with a lagging ack,
+// which does not open, leaves them too, so that no one but the router can
+// make the receiver drop them through an ack.
+func TestUnsealDropsKeysWhenAckLags(t *testing.T) {
+	t.Parallel()
+
+	_, sAB, _, sBA := newTestSessions(t)
+	a, b := sBA.Address().IP, sAB.Address().IP
+	builder := newTestBuilder()
+	enc := sAB.Encryption()
+	helper := &state.EncryptionSessionTestHelper{EncryptionSession: enc}
+
+	// state's ackLagLimit: half of AES-256-GCM's key period.
+	const ackLagLimit = 1 << 19
+	helper.SetHighestSealed(false, ackLagLimit+1)
+	forged, err := builder.NewFrameV2(b, a, NetworkTraffic, nil, testData, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = forged.Seal(sBA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := forged.MessageData()
+	msg[len(msg)-1] ^= 1
+	if forged.Unseal(sAB) == nil {
+		t.Fatal("a forged frame opened")
+	}
+	if sAB.Encryption() != enc || !enc.IsSetUp() {
+		t.Fatal("a forged frame with a lagging ack dropped the keys")
+	}
+
+	for _, tt := range []struct {
+		sealed uint64
+		drop   bool
+	}{
+		{ackLagLimit, false},
+		{ackLagLimit + 1, true},
+	} {
+		helper.SetHighestSealed(false, tt.sealed)
+		f, err := builder.NewFrameV2(b, a, NetworkTraffic, nil, testData, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Seal(sBA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Unseal(sAB)
+		if err != nil || !bytes.Equal(f.MessageData(), testData) {
+			t.Fatalf("highest sealed %d: frame did not open: %v", tt.sealed, err)
+		}
+		if dropped := sAB.Encryption() != enc || !enc.IsSetUp(); dropped != tt.drop {
+			t.Fatalf("highest sealed %d, ack %d: keys dropped %v, want %v", tt.sealed, f.Ack(), dropped, tt.drop)
+		}
+	}
+}
+
+// TestSealDropsKeysThatNeedRenewal checks that a seal that fails because the
+// session cipher needs a new key drops the session's keys, so that the next
+// frame to the router sets up new ones instead of failing for good; and that
+// another seal error leaves them.
+func TestSealDropsKeysThatNeedRenewal(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		err  error
+		drop bool
+	}{
+		{errors.New("message too large"), false},
+		{crop.ErrLimitReached, true},
+	} {
+		_, sAB, _, sBA := newTestSessions(t)
+		a, b := sBA.Address().IP, sAB.Address().IP
+		enc := sAB.Encryption()
+		(&state.EncryptionSessionTestHelper{EncryptionSession: enc}).WrapCipher(false, func(c crop.SessionCipher) crop.SessionCipher {
+			return failingCipher{SessionCipher: c, err: tt.err}
+		})
+		f, err := newTestBuilder().NewFrameV2(a, b, NetworkTraffic, nil, testData, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Seal(sAB)
+		if !errors.Is(err, tt.err) {
+			t.Fatalf("got %v, want %v", err, tt.err)
+		}
+		if dropped := sAB.Encryption() != enc || !enc.IsSetUp(); dropped != tt.drop {
+			t.Fatalf("%v: keys dropped %v, want %v", tt.err, dropped, tt.drop)
+		}
 	}
 }

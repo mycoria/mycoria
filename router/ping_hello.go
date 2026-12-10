@@ -21,7 +21,9 @@ const (
 	// helloTimeout is how long a hello waits for its response. A response
 	// takes a round trip, which is well under a second even over many hops;
 	// while a lost one waits, no new hello to the router starts, so traffic to
-	// it is dropped.
+	// it is dropped. While it waits, the router's hellos to this one get no
+	// response either if this router's address is higher; see
+	// handlePingHelloRequest.
 	helloTimeout = 10 * time.Second
 	// helloCooldown is how long after a response no new hello to the same
 	// router starts, so that a router cannot be asked for hellos too quickly.
@@ -254,6 +256,25 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 	request := HelloPingRequest{}
 	if err := cbor.Unmarshal(data, &request); err != nil {
 		return fmt.Errorf("unmarshal request: %w", err)
+	}
+
+	// Of two hellos that cross, only the higher router's sets up keys: each
+	// router would otherwise set up the other's keys in place below, and then
+	// replace them with its own hello's once the response arrives, so that
+	// each ends on other keys. The higher router ignores the lower one's hello
+	// while its own to it is pending; the lower one serves the higher one's,
+	// whose response sets up the same keys at both. The lower router's
+	// ignored hello times out, and the packet that started it is dropped
+	// after its wait. The higher router also ignores the lower one's hellos
+	// while its own is lost, until it times out: it cannot tell a lost hello
+	// from a late one, and serving the lower one's before a late one arrives
+	// would again set up other keys at each.
+	if h.r.instance.Identity().IP.Compare(f.SrcIP()) > 0 && h.pending(f.SrcIP()) {
+		w.Debug(
+			"ignoring hello that crossed this router's own",
+			"router", f.SrcIP(),
+		)
+		return nil
 	}
 
 	// Do key exchange.

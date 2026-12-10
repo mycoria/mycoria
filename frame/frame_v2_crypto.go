@@ -22,7 +22,8 @@ var (
 	errNotSealed     = errors.New("frame is not sealed")
 )
 
-// Seal signs or encrypts the frame using the given session.
+// Seal signs or encrypts the frame using the given session. When the session
+// cipher needs a new key, it drops the session's keys.
 func (f *FrameV2) Seal(s *state.Session) error {
 	switch class := f.MessageType().Class(); class {
 	case MessageClassSigned:
@@ -38,8 +39,14 @@ func (f *FrameV2) Seal(s *state.Session) error {
 		return nil
 
 	case MessageClassPriorityEncrypted, MessageClassEncrypted:
-		err := f.seal(s.Encryption(), class == MessageClassPriorityEncrypted)
+		enc := s.Encryption()
+		err := f.seal(enc, class == MessageClassPriorityEncrypted)
 		if err != nil {
+			// A cipher that needs a new key seals nothing more: drop the keys,
+			// so that the next frame to the router sets up new ones.
+			if errors.Is(err, crop.ErrNewKeyNeeded) {
+				s.DropEncryptionSession(enc)
+			}
 			return err
 		}
 		s.RecordKeysUsed()
@@ -54,7 +61,11 @@ func (f *FrameV2) Seal(s *state.Session) error {
 
 // Unseal verifies or decrypts the frame using the given session. A sealed
 // frame that fails to unseal is unusable, as its sealed message may be
-// cleared: drop it.
+// cleared: drop it. When a sealed frame's ack lags so far behind the frames
+// sealed in its class that the router may soon open none of them, it drops
+// the session's keys; see state.EncryptionSession.AckBehind. So it does when
+// frames keep failing to open under keys that never opened one; see
+// state.ErrKeysDoNotOpen.
 func (f *FrameV2) Unseal(s *state.Session) error {
 	switch class := f.MessageType().Class(); class {
 	case MessageClassSigned:
@@ -65,11 +76,28 @@ func (f *FrameV2) Unseal(s *state.Session) error {
 		return s.CheckSignedTime(f.SequenceTime())
 
 	case MessageClassPriorityEncrypted, MessageClassEncrypted:
-		err := f.open(s.Encryption(), class == MessageClassPriorityEncrypted)
+		prio := class == MessageClassPriorityEncrypted
+		enc := s.Encryption()
+		err := f.open(enc, prio)
 		if err != nil {
+			// Frames that keep failing to open under keys that never opened
+			// one show that the router seals with other keys: drop them, so
+			// that the next frame to the router sets up new ones at both. If
+			// none goes to the router, its next frame here gets "no
+			// encryption keys", upon which it sets up new ones.
+			if errors.Is(err, state.ErrKeysDoNotOpen) {
+				s.DropEncryptionSession(enc)
+			}
 			return fmt.Errorf("decrypt: %w", err)
 		}
 		s.RecordKeysUsed()
+		// If the router's ack lags so far behind what this router sealed in
+		// the class that the router may soon open none of it, drop the keys,
+		// so that the next frame to the router sets up new ones. The frame
+		// itself opened.
+		if enc.AckBehind(prio, f.Ack()) {
+			s.DropEncryptionSession(enc)
+		}
 		return nil
 
 	case MessageClassUnknown:

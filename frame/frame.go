@@ -84,11 +84,15 @@ type Frame interface {
 	// Cryptography Handlers
 
 	// Seal signs or encrypts the frame using the given session. It fails for
-	// a frame that is signed or sealed already.
+	// a frame that is signed or sealed already. When the session cipher
+	// needs a new key, it drops the session's keys.
 	Seal(s *state.Session) error
 	// Unseal verifies or decrypts the frame using the given session, and
 	// rejects a replayed frame. A sealed frame that fails to unseal is
-	// unusable, as its sealed message may be cleared: drop it.
+	// unusable, as its sealed message may be cleared: drop it. When a sealed
+	// frame's ack lags so far behind the frames sealed in its class that the
+	// router may soon open none of them, or when frames keep failing to open
+	// under keys that never opened one, it drops the session's keys.
 	Unseal(s *state.Session) error
 
 	// Received From Link

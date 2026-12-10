@@ -22,6 +22,9 @@ var (
 // Encryption Errors.
 var (
 	ErrEncryptionNotSetUp = errors.New("encryption is not set up")
+	// ErrKeysDoNotOpen is returned for a frame that failed to open under keys
+	// that never opened one, once enough did; see EncryptionSession.Open.
+	ErrKeysDoNotOpen = errors.New("encryption keys do not open frames")
 )
 
 // Session is a router's entry in the router table: what this router knows
@@ -137,6 +140,26 @@ func (s *Session) RecordKeysSetUp(encSession *EncryptionSession) bool {
 		s.hold(now.Add(keepKeys))
 	}
 	return current
+}
+
+// DropEncryptionSession drops and burns encSession if it is the router's
+// encryption session, so that the next frame to the router sets up new keys,
+// and returns whether it did. A session that replaced it stays. Keys that a
+// key exchange set up in encSession in place, as a hello's server side does,
+// after the caller found its keys broken are dropped with it: a rare race,
+// which costs another key exchange and the frames until it completes.
+func (s *Session) DropEncryptionSession(encSession *EncryptionSession) bool {
+	s.lock.Lock()
+	dropped := encSession != nil && s.encryption == encSession
+	if dropped {
+		s.encryption = nil
+	}
+	s.lock.Unlock()
+
+	if dropped {
+		encSession.Burn()
+	}
+	return dropped
 }
 
 // Encryption returns the encryption session.

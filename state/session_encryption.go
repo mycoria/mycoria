@@ -6,6 +6,8 @@ import (
 	"math/bits"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/m"
@@ -54,10 +56,109 @@ type EncryptionSession struct {
 var errSessionBurned = errors.New("encryption session burned")
 
 // sessionClass is the session cipher of a class of frames, with the record of
-// what it opened.
+// what it sealed and opened. It is the Sealer that Out returns.
 type sessionClass struct {
 	cipher crop.SessionCipher
 	recv   receiveTracker
+	// sealed is the highest sequence number that the cipher sealed.
+	sealed atomic.Uint64
+	// acked is the highest acknowledgement of the class that the router sent
+	// on a frame that opened.
+	acked atomic.Uint64
+	// keys is the state of the keys that the cipher has from its key
+	// exchange, which the classes share.
+	keys *keyState
+}
+
+// Sealer seals the frames of a class with its session cipher: see
+// crop.SessionCipher for Overhead and Seal. It records the highest sequence
+// number that it sealed, against which the session checks the router's
+// acknowledgements; see AckBehind.
+type Sealer interface {
+	Overhead() int
+	Seal(dst, plaintext, additionalData []byte) (sealed []byte, seq uint64, err error)
+}
+
+// Overhead returns how many bytes a sealed message is longer than its
+// plaintext.
+func (c *sessionClass) Overhead() int {
+	return c.cipher.Overhead()
+}
+
+// Seal seals with the session cipher, and records the sequence number.
+func (c *sessionClass) Seal(dst, plaintext, additionalData []byte) ([]byte, uint64, error) {
+	sealed, seq, err := c.cipher.Seal(dst, plaintext, additionalData)
+	if err != nil {
+		return nil, 0, err
+	}
+	// Seals may return in another order than they took their numbers: keep
+	// the highest.
+	raiseTo(&c.sealed, seq)
+	return sealed, seq, nil
+}
+
+// raiseTo sets v to x if x is higher.
+func raiseTo(v *atomic.Uint64, x uint64) {
+	for {
+		highest := v.Load()
+		if x <= highest || v.CompareAndSwap(highest, x) {
+			return
+		}
+	}
+}
+
+// keyState is what a session knows about the keys of a key exchange: whether
+// they opened a frame, and the frames that failed to open while they never
+// did. Its methods are safe for concurrent use.
+type keyState struct {
+	opened atomic.Bool
+
+	lock         sync.Mutex
+	failures     int
+	firstFailure time.Time
+}
+
+const (
+	// keysFailFrames and keysFailTime are how many frames must fail to open
+	// under keys that never opened one, and over how long, before the session
+	// reports that the router seals with other keys, upon which the keys are
+	// dropped. A few failures, such as of frames sealed before a key exchange
+	// that crossed this one completed, are not enough. Injected frames cannot
+	// break keys that opened a frame before; keys that only sealed, as of a
+	// one-way flow, they can make the router replace, at the cost of a key
+	// exchange, and of the frames to the router while it runs, per
+	// keysFailTime.
+	keysFailFrames = 10
+	keysFailTime   = 10 * time.Second
+
+	// ackLagLimit is how far the highest acknowledgement that the router sent
+	// for a class of frames may lag behind the highest sequence number sealed
+	// in it, before the session takes the router as soon unable to open them:
+	// a receiver that missed a whole crop key period of frames in a row never
+	// opens again.
+	// It is half the shortest key period, AES-256-GCM's 2²⁰ frames, and far
+	// more than the frames in flight on any path, some 10⁵ at 10 Gbit/s and a
+	// round trip of 100 ms. A router that sends nothing back gives no ack:
+	// its keys then go unused, and it drops them after keepKeys, after which
+	// it answers the frames with "no encryption keys".
+	ackLagLimit = 1 << 19
+)
+
+// failed records a frame that failed to open at now, and returns whether the
+// session reports that the keys do not open frames; see keysFailFrames.
+func (k *keyState) failed(now time.Time) (report bool) {
+	if k.opened.Load() {
+		return false
+	}
+
+	k.lock.Lock()
+	defer k.lock.Unlock()
+
+	if k.failures == 0 {
+		k.firstFailure = now
+	}
+	k.failures++
+	return k.failures >= keysFailFrames && now.Sub(k.firstFailure) >= keysFailTime
 }
 
 const (
@@ -271,11 +372,12 @@ func (s *EncryptionSession) initFinalize(suite, purpose string) error {
 		return fmt.Errorf("suite %q not supported", suite)
 	}
 
-	prio, err := s.newSessionClass(cropSuite.CipherType(), suite, purpose, prioClass)
+	keys := &keyState{}
+	prio, err := s.newSessionClass(cropSuite.CipherType(), suite, purpose, prioClass, keys)
 	if err != nil {
 		return err
 	}
-	regular, err := s.newSessionClass(cropSuite.CipherType(), suite, purpose, regularClass)
+	regular, err := s.newSessionClass(cropSuite.CipherType(), suite, purpose, regularClass, keys)
 	if err != nil {
 		prio.cipher.Burn()
 		return err
@@ -290,7 +392,7 @@ func (s *EncryptionSession) initFinalize(suite, purpose string) error {
 // newSessionClass makes the session cipher of a class of frames. It accepts
 // messages up to 64 sequence numbers out of order, as frames take different
 // paths through the network.
-func (s *EncryptionSession) newSessionClass(ct crop.CipherType, suite, purpose, class string) (*sessionClass, error) {
+func (s *EncryptionSession) newSessionClass(ct crop.CipherType, suite, purpose, class string, keys *keyState) (*sessionClass, error) {
 	keyContext := "mycoria " + suite + " session - " + purpose + " - " + class
 	c, err := crop.NewSessionCipher(ct, s.kxKeyMaker, keyContext, s.local, s.remote, false)
 	if err != nil {
@@ -299,6 +401,7 @@ func (s *EncryptionSession) newSessionClass(ct crop.CipherType, suite, purpose, 
 	return &sessionClass{
 		cipher: c,
 		recv:   receiveTracker{received: fullReceived},
+		keys:   keys,
 	}, nil
 }
 
@@ -400,19 +503,38 @@ func (s *EncryptionSession) class(prio bool) *sessionClass {
 	return s.regular
 }
 
-// Out returns the session cipher that seals the priority or the regular
-// frames to the router, with the acknowledgement and receive rate to put on
-// them, from the frames of the class that the session opened: see
-// receiveTracker.ack. The caller seals with the cipher and checks that it
-// sealed in place, as the frame layouts need. It returns
-// ErrEncryptionNotSetUp before a key exchange set up the ciphers.
-func (s *EncryptionSession) Out(prio bool) (c crop.SessionCipher, ack uint64, recvRate uint8, err error) {
+// Out returns the sealer of the priority or the regular frames to the router,
+// with the acknowledgement and receive rate to put on them, from the frames of
+// the class that the session opened: see receiveTracker.ack. The caller seals
+// with the sealer and checks that it sealed in place, as the frame layouts
+// need. It returns ErrEncryptionNotSetUp before a key exchange set up the
+// ciphers.
+func (s *EncryptionSession) Out(prio bool) (sealer Sealer, ack uint64, recvRate uint8, err error) {
 	class := s.class(prio)
 	if class == nil {
 		return nil, 0, 0, ErrEncryptionNotSetUp
 	}
 	ack, recvRate = class.recv.ack()
-	return class.cipher, ack, recvRate, nil
+	return class, ack, recvRate, nil
+}
+
+// AckBehind records the router's acknowledgement of the priority or the
+// regular frames, ack, and returns whether the highest one lags more than
+// ackLagLimit, half a crop key period, behind the highest sequence number
+// sealed in the class: close to where the router can no longer open them, as
+// a receiver that missed a whole key period of frames in a row, as through a
+// one-way outage, never opens again. It compares the highest ack, as a frame
+// that opens late, up to 64 behind, carries an older one. The ack must come
+// from a frame that opened, so that no one but the router can make the
+// session give up its keys through an ack.
+func (s *EncryptionSession) AckBehind(prio bool, ack uint64) bool {
+	class := s.class(prio)
+	if class == nil {
+		return false
+	}
+	raiseTo(&class.acked, ack)
+	acked, sealed := class.acked.Load(), class.sealed.Load()
+	return sealed > acked && sealed-acked > ackLagLimit
 }
 
 // Open authenticates and decrypts a sealed message from the router with the
@@ -421,9 +543,13 @@ func (s *EncryptionSession) Out(prio bool) (c crop.SessionCipher, ack uint64, re
 // The cipher rejects every message that does not authenticate, and every
 // sequence number it accepted before or that is more than 64 behind the
 // highest. Only once a message authenticated does Open record its sequence
-// number for the acknowledgements, so that a forged message changes no
-// state. It returns ErrEncryptionNotSetUp before a key exchange set up the
-// ciphers.
+// number for the acknowledgements, so that a forged message changes none. It
+// returns ErrEncryptionNotSetUp before a key exchange set up the ciphers.
+//
+// A message that fails to open under keys that never opened one counts
+// against them: once keysFailFrames did over keysFailTime, Open fails with
+// ErrKeysDoNotOpen, as the router then seals with other keys, such as those
+// of a key exchange that crossed this one.
 func (s *EncryptionSession) Open(prio bool, dst, sealed, additionalData []byte) ([]byte, error) {
 	class := s.class(prio)
 	if class == nil {
@@ -431,7 +557,13 @@ func (s *EncryptionSession) Open(prio bool, dst, sealed, additionalData []byte) 
 	}
 	plaintext, seq, err := class.cipher.Open(dst, sealed, additionalData)
 	if err != nil {
+		if class.keys.failed(time.Now()) {
+			return nil, fmt.Errorf("%w: %w", ErrKeysDoNotOpen, err)
+		}
 		return nil, err
+	}
+	if !class.keys.opened.Load() {
+		class.keys.opened.Store(true)
 	}
 	class.recv.record(seq)
 	return plaintext, nil
@@ -515,4 +647,33 @@ func (h *EncryptionSessionTestHelper) CompletedKeyExchangeKept() bool {
 	defer h.lock.Unlock()
 
 	return h.kxKeyMaker != nil
+}
+
+// SetHighestSealed makes the session take seq as the highest sequence number
+// sealed in the class, as if it had sealed that many frames.
+func (h *EncryptionSessionTestHelper) SetHighestSealed(prio bool, seq uint64) {
+	if class := h.class(prio); class != nil {
+		class.sealed.Store(seq)
+	}
+}
+
+// WrapCipher replaces the session cipher of the class with what wrap returns
+// for it, such as one that fails. Call it before the session is used.
+func (h *EncryptionSessionTestHelper) WrapCipher(prio bool, wrap func(crop.SessionCipher) crop.SessionCipher) {
+	if class := h.class(prio); class != nil {
+		class.cipher = wrap(class.cipher)
+	}
+}
+
+// BackdateOpenFailures moves the first frame that failed to open under the
+// session's keys back by d.
+func (h *EncryptionSessionTestHelper) BackdateOpenFailures(d time.Duration) {
+	class := h.class(false)
+	if class == nil {
+		return
+	}
+	class.keys.lock.Lock()
+	defer class.keys.lock.Unlock()
+
+	class.keys.firstFailure = class.keys.firstFailure.Add(-d)
 }

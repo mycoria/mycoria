@@ -474,3 +474,74 @@ func TestRejectsOnlyValidPackets(t *testing.T) {
 		})
 	}
 }
+
+// TestKeysThatDoNotOpenAreReplaced checks that a router drops keys under
+// which frames keep failing to open, when they never opened one, as when the
+// sender holds keys of another key exchange; and that the sender's next frame
+// then gets "no encryption keys", which makes the sender drop its keys too, so
+// that the next frame between the routers sets up new ones at both.
+func TestKeysThatDoNotOpenAreReplaced(t *testing.T) {
+	t.Parallel()
+
+	sender, receiver := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, sender, receiver)
+	senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
+	client, _ := testKeys(t, senderIP, receiverIP)
+	_, other := testKeys(t, senderIP, receiverIP)
+	sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
+	receiver.instance.State().GetSession(senderIP).SetEncryptionSession(other)
+	var sent []sendPingOpts
+	receiver.ErrorPing.send = func(opts sendPingOpts) error {
+		sent = append(sent, opts)
+		return nil
+	}
+	sendFrame := func() error {
+		f, err := sender.instance.FrameBuilder().NewFrameV2(senderIP, receiverIP, frame.NetworkTraffic, nil, make([]byte, 44), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Seal(sender.instance.State().GetSession(receiverIP))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return receiver.handleIncomingTraffic(testWorker(t), f)
+	}
+
+	// state's keysFailFrames over keysFailTime.
+	const failFrames, failTime = 10, 10 * time.Second
+	for i := range failFrames {
+		if i == failFrames-1 {
+			(&state.EncryptionSessionTestHelper{EncryptionSession: other}).BackdateOpenFailures(failTime)
+		}
+		if sendFrame() == nil {
+			t.Fatal("accepted a frame sealed with other keys")
+		}
+		if dropped := !other.IsSetUp(); dropped != (i == failFrames-1) {
+			t.Fatalf("keys dropped %v after %d failed frames", dropped, i+1)
+		}
+	}
+	if receiver.instance.State().GetSession(senderIP).Encryption() == other {
+		t.Fatal("the receiver kept keys that do not open")
+	}
+	if len(sent) != 0 {
+		t.Fatalf("answered frames while it had keys: %+v", sent)
+	}
+
+	err := sendFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 1 || sent[0].dst != senderIP || errCode(sent[0].pingCode) != pingCodeErrorNoEncryptionKeys {
+		t.Fatalf("sent %+v, want one \"no encryption keys\" error to the sender", sent)
+	}
+	err = sender.ErrorPing.Handle(testWorker(t),
+		testPingFrame(t, receiverIP, senderIP, sent[0].pingData),
+		&PingHeader{PingType: errorPingType, PingCode: sent[0].pingCode}, sent[0].pingData,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sender.instance.State().GetSession(receiverIP).Encryption().IsSetUp() {
+		t.Fatal("the sender kept keys that the receiver cannot open")
+	}
+}

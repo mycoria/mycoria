@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
@@ -657,5 +660,159 @@ func TestBurnedSessionIsUnusable(t *testing.T) {
 	}
 	if client.IsSetUp() || server.IsSetUp() {
 		t.Fatal("burned session set up again")
+	}
+}
+
+// TestKeysFailed checks when a session reports keys under which frames fail to
+// open: only keys that never opened a frame, once keysFailFrames failed over
+// at least keysFailTime. A few failures, as of frames sealed before a crossing
+// key exchange completed, do not make the router replace its keys, and
+// injected frames cannot make it give up keys that opened a frame.
+func TestKeysFailed(t *testing.T) {
+	t.Parallel()
+
+	second := func(n int) time.Duration { return time.Duration(n) * time.Second }
+	tests := []struct {
+		name    string
+		opened  bool
+		at      []time.Duration
+		reports []int // indexes of the failures that report
+	}{
+		{"too few", false, []time.Duration{0, 10, 20, 30, 40, 50, 60, 70, 80}, nil},
+		{"too fast", false, []time.Duration{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, nil},
+		{"enough", false, []time.Duration{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, []int{10}},
+		{"just enough", false, []time.Duration{0, 1, 2, 3, 4, 5, 6, 7, 8, 10}, []int{9}},
+		{"every failure after enough", false, []time.Duration{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, []int{10, 11}},
+		{"opened before", true, []time.Duration{0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100}, nil},
+	}
+	start := time.Now()
+	for _, tt := range tests {
+		k := &keyState{}
+		k.opened.Store(tt.opened)
+		var reports []int
+		for i, at := range tt.at {
+			if k.failed(start.Add(second(int(at)))) {
+				reports = append(reports, i)
+			}
+		}
+		if !slices.Equal(reports, tt.reports) {
+			t.Errorf("%s: reported at failures %v, want %v", tt.name, reports, tt.reports)
+		}
+	}
+}
+
+// TestOpenReportsKeysThatDoNotOpen checks that Open fails with
+// ErrKeysDoNotOpen, which still matches the cipher's error, once enough
+// frames failed to open under keys that never opened one, as under the keys
+// of a key exchange that the sender's did not complete with; and never under
+// keys that opened a frame.
+func TestOpenReportsKeysThatDoNotOpen(t *testing.T) {
+	t.Parallel()
+
+	sender, receiver := newSessionPair()
+	err := runKeyExchange(t, sender, receiver, m.DefaultSuite, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, other := newSessionPair()
+	err = runKeyExchange(t, sessionOfA(), other, m.DefaultSuite, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = receiver.Open(false, nil, sealTestMessage(t, sender, false), testAdditionalData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name     string
+		receiver *EncryptionSession
+		want     bool
+	}{
+		{"keys that never opened", other, true},
+		{"keys that opened", receiver, false},
+	} {
+		var reported bool
+		for i := range keysFailFrames {
+			if i == keysFailFrames-1 {
+				(&EncryptionSessionTestHelper{EncryptionSession: tt.receiver}).BackdateOpenFailures(keysFailTime)
+			}
+			sealed := sealTestMessage(t, sender, false)
+			sealed[len(sealed)-1] ^= 1
+			_, err := tt.receiver.Open(false, nil, sealed, testAdditionalData)
+			if !errors.Is(err, crop.ErrDecryptionFailed) {
+				t.Fatalf("%s: got %v, want %v", tt.name, err, crop.ErrDecryptionFailed)
+			}
+			reported = reported || errors.Is(err, ErrKeysDoNotOpen)
+		}
+		if reported != tt.want {
+			t.Errorf("%s: reported %v, want %v", tt.name, reported, tt.want)
+		}
+	}
+}
+
+// TestAckBehind checks that a session takes the router as soon unable to
+// open the frames of a class once the highest ack the router sent lags more
+// than ackLagLimit behind the highest sequence number sealed in it, and not
+// before, also when a late frame brings an older ack; and that the sealer
+// records the highest number also when frames are sealed concurrently, so
+// that a router gets new keys before it misses a whole key period and one
+// that keeps up never loses them.
+func TestAckBehind(t *testing.T) {
+	t.Parallel()
+
+	client, server := newSessionPair()
+	err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 50 {
+				sealer, _, _, err := client.Out(false)
+				if err == nil {
+					_, _, err = sealer.Seal(nil, testData, testAdditionalData)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := client.class(false).sealed.Load(); got != 400 {
+		t.Fatalf("highest sealed %d, want 400", got)
+	}
+
+	for _, tt := range []struct {
+		name string
+		prio bool
+		acks []uint64
+		want bool
+	}{
+		{"lag at the limit", false, []uint64{10}, false},
+		{"lag beyond the limit", false, []uint64{9}, true},
+		{"nothing opened", false, []uint64{0}, true},
+		{"ack ahead", false, []uint64{ackLagLimit + 20}, false},
+		{"older ack after a recent one", false, []uint64{10, 9}, false},
+		{"other class", true, []uint64{0}, false},
+	} {
+		client, server := newSessionPair()
+		err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		(&EncryptionSessionTestHelper{EncryptionSession: client}).SetHighestSealed(false, ackLagLimit+10)
+		var got bool
+		for _, ack := range tt.acks {
+			got = client.AckBehind(tt.prio, ack)
+		}
+		if got != tt.want {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
+	if sessionOfA().AckBehind(false, 0) {
+		t.Error("a session without keys takes an ack as behind")
 	}
 }

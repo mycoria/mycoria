@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
@@ -361,5 +362,64 @@ func TestReadFrameReturnsPooledSlice(t *testing.T) {
 		if !returned {
 			t.Errorf("%s: pooled slice not returned", tt.name)
 		}
+	}
+}
+
+// failingCipher is a session cipher whose Seal fails with err.
+type failingCipher struct {
+	crop.SessionCipher
+
+	err error
+}
+
+func (c failingCipher) Seal(_, _, _ []byte) ([]byte, uint64, error) {
+	return nil, 0, c.err
+}
+
+// TestLinkClosesWhenKeysNeedRenewal checks that a link whose cipher needs a
+// new key closes at its first failed write, as it can seal no more frames
+// and a new link sets up new keys; and that another seal error leaves it
+// open, as it concerns the one frame.
+func TestLinkClosesWhenKeysNeedRenewal(t *testing.T) {
+	t.Parallel()
+
+	inst := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(inst, nil)
+	for _, tt := range []struct {
+		err   error
+		close bool
+	}{
+		{errors.New("message too large"), false},
+		{crop.ErrLimitReached, true},
+	} {
+		c1, c2 := net.Pipe()
+		link := newLinkBase(c1, nil, true, p)
+		client, _ := newTestLinkSessions(t, m.LegacySuite)
+		(&state.EncryptionSessionTestHelper{EncryptionSession: client}).WrapCipher(false, func(c crop.SessionCipher) crop.SessionCipher {
+			return failingCipher{SessionCipher: c, err: tt.err}
+		})
+		link.encSession = client
+		p.mgr.Go("link writer", link.writer)
+
+		f, err := inst.FrameBuilder().NewFrameV2(testRouterA, testRouterB, frame.RouterPing, nil, testData, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = link.Send(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-link.closed:
+			if !tt.close {
+				t.Fatalf("%v: link closed", tt.err)
+			}
+		case <-time.After(200 * time.Millisecond):
+			if tt.close {
+				t.Fatalf("%v: link not closed", tt.err)
+			}
+		}
+		link.Close(nil)
+		_ = c2.Close()
 	}
 }

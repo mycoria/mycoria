@@ -737,3 +737,78 @@ func TestHelloHoldsBothRouters(t *testing.T) {
 		}
 	}
 }
+
+// TestCrossingHellosSetUpTheSameKeys checks that two routers that send each
+// other a hello at the same time end on the same keys, whichever hello goes
+// first: the higher router ignores the lower one's hello while its own is
+// pending. Otherwise each would serve the other's hello and then replace
+// those keys with its own hello's, and frames between them would fail in
+// both directions.
+func TestCrossingHellosSetUpTheSameKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, lowerFirst := range []bool{true, false} {
+		r1, r2 := newTestRouter(t), newTestRouter(t)
+		introduceTestRouters(t, r1, r2)
+		low, high := r1, r2
+		if low.instance.Identity().IP.Compare(high.instance.Identity().IP) > 0 {
+			low, high = high, low
+		}
+		lowIP, highIP := low.instance.Identity().IP, high.instance.Identity().IP
+		w := testWorker(t)
+
+		type ping struct {
+			to   *Router
+			from netip.Addr
+			opts sendPingOpts
+		}
+		var queue []ping
+		low.HelloPing.send = func(opts sendPingOpts) error {
+			queue = append(queue, ping{high, lowIP, opts})
+			return nil
+		}
+		high.HelloPing.send = func(opts sendPingOpts) error {
+			queue = append(queue, ping{low, highIP, opts})
+			return nil
+		}
+
+		// Both send a hello before either gets the other's.
+		first, second := low, high
+		if !lowerFirst {
+			first, second = high, low
+		}
+		for _, r := range []*Router{first, second} {
+			_, err := r.HelloPing.Send(map[*Router]netip.Addr{low: highIP, high: lowIP}[r])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for len(queue) > 0 {
+			p := queue[0]
+			queue = queue[1:]
+			err := p.to.HelloPing.Handle(w,
+				testPingFrame(t, p.from, p.to.instance.Identity().IP, p.opts.pingData),
+				&PingHeader{PingID: p.opts.pingID, FollowUp: p.opts.followUp}, p.opts.pingData,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, dir := range []struct{ from, to *Router }{{low, high}, {high, low}} {
+			fromIP, toIP := dir.from.instance.Identity().IP, dir.to.instance.Identity().IP
+			f, err := dir.from.instance.FrameBuilder().NewFrameV2(fromIP, toIP, frame.NetworkTraffic, nil, make([]byte, 44), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(dir.from.instance.State().GetSession(toIP))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Unseal(dir.to.instance.State().GetSession(fromIP))
+			if err != nil {
+				t.Fatalf("lower first %v: frame from %s did not open: %v", lowerFirst, fromIP, err)
+			}
+		}
+	}
+}

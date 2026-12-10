@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
@@ -445,6 +446,20 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 		if err == nil {
 			consecutiveErrors = 0
 			continue
+		}
+
+		// Close the link once its cipher needs a new key: it seals no more
+		// frames, and a new link sets up new keys.
+		if errors.Is(err, crop.ErrNewKeyNeeded) {
+			link.Close(func() {
+				w.Warn(
+					"link keys need renewal, closing link",
+					"router", link.peer,
+					"address", link.RemoteAddr(),
+					"err", err,
+				)
+			})
+			return nil
 		}
 
 		// Close link in case of a network error.

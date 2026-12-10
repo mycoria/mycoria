@@ -499,3 +499,28 @@ func TestSessionBurnsReplacedKeys(t *testing.T) {
 		t.Fatal("evicted router's keys not burned")
 	}
 }
+
+// TestDropEncryptionSession checks that dropping an encryption session drops
+// and burns it only while it is the router's, so that keys that a frame found
+// to be broken are not used again, and a session that replaced them stays.
+func TestDropEncryptionSession(t *testing.T) {
+	t.Parallel()
+
+	st := newTestTable(t, 10, netip.Addr{})
+	s := addHeld(t, st, testIP(0), time.Now())
+	current, other := setUpEncryption(t), setUpEncryption(t)
+	s.SetEncryptionSession(current)
+
+	if s.DropEncryptionSession(other) || !other.IsSetUp() {
+		t.Fatal("dropped or burned a session that is not the router's")
+	}
+	if s.Encryption() != current || !current.IsSetUp() {
+		t.Fatal("dropping another session changed the router's")
+	}
+	if !s.DropEncryptionSession(current) {
+		t.Fatal("did not drop the router's session")
+	}
+	if current.IsSetUp() || s.Encryption() == current {
+		t.Fatal("dropped session not burned or still the router's")
+	}
+}
