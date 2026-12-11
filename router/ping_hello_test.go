@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -888,19 +889,39 @@ func TestHelloNegotiatesSuite(t *testing.T) {
 // TestPingFromRefusedIdentity checks that a router refuses a signed ping from
 // a router it does not know whose identity is of a suite that its config does
 // not accept, so that such a router does not get into its table through a
-// ping.
+// ping; and that it refuses it before verifying the address, also one that
+// does not verify, so that a ping of a refused type costs no verification.
 func TestPingFromRefusedIdentity(t *testing.T) {
 	t.Parallel()
 
-	sender := newTestRouter(t)
-	receiver := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{Router: config.Router{IdentitySuites: []string{solidV1}}}))
-	senderIP := sender.instance.Identity().IP
-	_, _, err := receiver.parsePingMsg(testSignedPing(t, sender, receiver.instance.Identity().IP))
-	if !errors.Is(err, state.ErrIdentityNotAccepted) {
-		t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
-	}
-	if receiver.instance.State().GetSession(senderIP) != nil {
-		t.Fatal("refused router got into the table")
+	for _, test := range []struct {
+		name     string
+		breakKey bool
+	}{
+		{"address verifies", false},
+		{"address does not verify", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			sender := newTestRouter(t)
+			if test.breakKey {
+				inst := sender.instance.(*testInstance) //nolint:forcetypeassert // The test router's instance.
+				id := *inst.identity
+				id.PublicKey = slices.Clone(id.PublicKey)
+				id.PublicKey[0] ^= 1
+				inst.identity = &id
+			}
+			receiver := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{Router: config.Router{IdentitySuites: []string{solidV1}}}))
+			senderIP := sender.instance.Identity().IP
+			_, _, err := receiver.parsePingMsg(testSignedPing(t, sender, receiver.instance.Identity().IP))
+			if !errors.Is(err, state.ErrIdentityNotAccepted) {
+				t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
+			}
+			if receiver.instance.State().GetSession(senderIP) != nil {
+				t.Fatal("refused router got into the table")
+			}
+		})
 	}
 }
 

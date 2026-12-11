@@ -338,6 +338,12 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 		PublicKey: hdr.PublicKey,
 		Easing:    hdr.Easing,
 	}
+	// Refuse an identity that the router does not accept before checking
+	// the address and the signature, which costs much more for post-quantum
+	// key pair types, so that a ping of a refused type costs no verification.
+	if !r.instance.Config().AcceptsIdentity(addr.Type) {
+		return nil, fmt.Errorf("%w: %s", state.ErrIdentityNotAccepted, addr.Type)
+	}
 	key, err := addr.VerifiedKey()
 	if err != nil {
 		return nil, fmt.Errorf("ping header address data invalid: %w", err)

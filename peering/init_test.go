@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -291,6 +292,42 @@ func TestPeeringRefusesIdentitySuite(t *testing.T) {
 		if refusing.instance.State().GetSession(other.instance.Identity().IP) != nil {
 			t.Fatalf("refusing dials %v: refused router got into the table", refusingDials)
 		}
+	}
+}
+
+// TestPeeringRequestFromRefusedIdentity checks that a peering request from a
+// router whose identity is of a suite that the config does not accept is
+// refused before its address is verified, also an address that does not
+// verify, so that a request of a refused type costs no verification.
+func TestPeeringRequestFromRefusedIdentity(t *testing.T) {
+	t.Parallel()
+
+	sender := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+		Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
+	})), nil)
+	inst := sender.instance.(*testInstance) //nolint:forcetypeassert // The test instance.
+	id := *inst.IdentityStub
+	id.PublicKey = slices.Clone(id.PublicKey)
+	id.PublicKey[0] ^= 1
+	inst.IdentityStub = &id
+	receiver := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+		Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret, IdentitySuites: []string{solidV1}},
+	})), nil)
+
+	_, request, err := sender.createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateR, _, err := receiver.createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stateR.handle(request)
+	if !errors.Is(err, state.ErrIdentityNotAccepted) {
+		t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
+	}
+	if receiver.instance.State().GetSession(id.IP) != nil {
+		t.Fatal("refused router got into the table")
 	}
 }
 

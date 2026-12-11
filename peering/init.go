@@ -261,6 +261,12 @@ done:
 	return response, nil
 }
 
+// identityNotAccepted returns the error for a router whose identity is of the
+// key pair type t, which the config does not accept.
+func identityNotAccepted(t crop.KeyPairType) error {
+	return fmt.Errorf("%w: %s", state.ErrIdentityNotAccepted, t)
+}
+
 func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Frame, error) {
 	if state.step != 1 {
 		return nil, fmt.Errorf("wrong step for receiving peering request: %d", state.step)
@@ -284,8 +290,16 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 		return nil, fmt.Errorf("peering request IP (%s) does not match frame source (%s)", r.Address.IP, in.SrcIP())
 	}
 
-	// Check address integrity.
+	// Refuse an identity that the router does not accept before checking
+	// the address and the signature, which costs much more for post-quantum
+	// key pair types, so that a request of a refused type costs no
+	// verification.
 	remoteAddr := &r.Address
+	if !state.peering.instance.Config().AcceptsIdentity(remoteAddr.Type) {
+		return nil, identityNotAccepted(remoteAddr.Type)
+	}
+
+	// Check address integrity.
 	remoteKey, err := remoteAddr.VerifiedKey()
 	if err != nil {
 		return nil, fmt.Errorf("verify address: %w", err)
