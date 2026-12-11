@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 
+	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -84,9 +85,14 @@ func (pipe *protocolPipe) Addr() net.Addr {
 	}
 }
 
+// copyPipe copies what is written to a into b, a write at a time of up to a
+// link frame of the largest size, so that a writer of one link frame need not
+// wait for the other side to read it: both routers write their peering
+// requests before they read, which takes a transport that buffers one setup
+// message each way, as TCP's buffers do.
 func copyPipe(a, b net.Conn) {
+	buf := make([]byte, frame.MaxPooledSliceSize)
 	for {
-		buf := make([]byte, 1500)
 		n, err := a.Read(buf)
 		if err != nil {
 			_ = b.Close()

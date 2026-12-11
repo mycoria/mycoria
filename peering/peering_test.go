@@ -42,8 +42,16 @@ const pipeProtocol = "pipe"
 func pipePeerings(t *testing.T, c1, c2 *config.Config) (i1, i2 instance, p1, p2 *Peering) {
 	t.Helper()
 
-	i1 = getTestInstance(t, c1)
-	i2 = getTestInstance(t, c2)
+	return pipePeeringsOfType(t, c1, c2, m.AddressKeyToolID)
+}
+
+// pipePeeringsOfType is pipePeerings with identities of the key pair type
+// kpType.
+func pipePeeringsOfType(t *testing.T, c1, c2 *config.Config, kpType crop.KeyPairType) (i1, i2 instance, p1, p2 *Peering) {
+	t.Helper()
+
+	i1 = getTestInstanceOfType(t, c1, kpType)
+	i2 = getTestInstanceOfType(t, c2, kpType)
 	p1 = New(i1, nil)
 	p2 = New(i2, nil)
 	t.Cleanup(func() {
@@ -959,6 +967,42 @@ func TestHandshakeAdmitsDialedPeerToFullTable(t *testing.T) {
 			}
 			if !test.outgoing && !errors.Is(err, state.ErrTableFull) {
 				t.Fatalf("got %v, want %v", err, state.ErrTableFull)
+			}
+		})
+	}
+}
+
+// TestLinkSetupWithIdentityTypes checks that two routers with identities of
+// each key pair type that signs frames, offering every suite, set up a link
+// through the link reader, which bounds the frames of the setup to
+// maxSetupLength, and take each other into their tables with that type, so
+// that the setup messages of post-quantum identities fit the bound.
+func TestLinkSetupWithIdentityTypes(t *testing.T) {
+	t.Parallel()
+
+	// TODO(identities): add crop.KeyPairTypeMLDSA87ECDSAP521, whose setup
+	// messages are the largest, once frames are signed with its keys — waits
+	// on the decision that frameSignatureSize's TODO waits on.
+	for _, kpType := range []crop.KeyPairType{m.AddressKeyToolID, crop.KeyPairTypeMLDSA65Ed25519} {
+		t.Run(string(kpType), func(t *testing.T) {
+			t.Parallel()
+
+			// Offer every suite, which makes the setup messages largest.
+			every := config.Store{Router: config.Router{EncryptionSuites: m.SuiteNames()}}
+			i1, i2, p1, p2 := pipePeeringsOfType(t, config.MakeTestConfig(every), config.MakeTestConfig(every), kpType)
+			link, err := dialPipe(p2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "the link", func() bool { return p1.GetLink(i2.Identity().IP) != nil })
+			if link.Peer() != i1.Identity().IP {
+				t.Fatalf("link to %s, want %s", link.Peer(), i1.Identity().IP)
+			}
+			for _, pair := range []struct{ router, peer instance }{{i1, i2}, {i2, i1}} {
+				session := pair.router.State().GetSession(pair.peer.Identity().IP)
+				if session == nil || session.Address().Type != kpType {
+					t.Fatalf("peer not in the table with key pair type %s", kpType)
+				}
 			}
 		})
 	}
