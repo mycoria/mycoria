@@ -973,17 +973,14 @@ func TestHandshakeAdmitsDialedPeerToFullTable(t *testing.T) {
 }
 
 // TestLinkSetupWithIdentityTypes checks that two routers with identities of
-// each key pair type that signs frames, offering every suite, set up a link
+// each identity key pair type, offering every suite, set up a link
 // through the link reader, which bounds the frames of the setup to
 // maxSetupLength, and take each other into their tables with that type, so
 // that the setup messages of post-quantum identities fit the bound.
 func TestLinkSetupWithIdentityTypes(t *testing.T) {
 	t.Parallel()
 
-	// TODO(identities): add crop.KeyPairTypeMLDSA87ECDSAP521, whose setup
-	// messages are the largest, once frames are signed with its keys — waits
-	// on the decision that frameSignatureSize's TODO waits on.
-	for _, kpType := range []crop.KeyPairType{m.AddressKeyToolID, crop.KeyPairTypeMLDSA65Ed25519} {
+	for _, kpType := range []crop.KeyPairType{m.AddressKeyToolID, crop.KeyPairTypeMLDSA65Ed25519, crop.KeyPairTypeMLDSA87ECDSAP521} {
 		t.Run(string(kpType), func(t *testing.T) {
 			t.Parallel()
 

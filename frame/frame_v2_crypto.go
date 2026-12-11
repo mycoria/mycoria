@@ -1,8 +1,6 @@
 package frame
 
 import (
-	"crypto/ed25519"
-	"crypto/mldsa"
 	"errors"
 	"fmt"
 
@@ -114,13 +112,17 @@ func (f *FrameV2) Unseal(s *state.Session) error {
 
 // Sign signs the frame with the private key pair, which has no signature
 // options: with the frames' signature context, of everything before the
-// signature, with the TTL and the flow control flags zeroed, as switch hops
-// change them. It sets the signature length first, so that the signature
-// covers it, and moves the frame into a larger pooled slice when the
-// signature takes more room than the frame reserved. It fails for a frame
-// that is not of a signed message type, or signed already, for a key pair
-// type whose signatures frames cannot carry (see frameSignatureSize), and for
-// a signed frame over MaxFrameSize.
+// signature length, with the TTL and the flow control flags zeroed, as switch
+// hops change them. It then sets the signature length and the signature, and
+// moves the frame into a larger pooled slice when the signature takes more
+// room than the frame reserved. The signature does not cover its length, so
+// that keys whose signatures vary in length, such as those of
+// ML-DSA-87+ECDSA-P521 identities, sign frames too: Verify passes the
+// signature that the length marks to the key pair, which rejects one that it
+// does not end, as a length that moves bytes between the signature and the
+// appendix makes it. It fails for a frame that is not of a signed message
+// type, or signed already, and for a signed frame over MaxFrameSize, and
+// leaves the frame as it was.
 func (f *FrameV2) Sign(key crop.KeyPair) error {
 	if f.MessageType().Class() != MessageClassSigned {
 		return errors.New("frame is not of a signed message type")
@@ -131,19 +133,26 @@ func (f *FrameV2) Sign(key crop.KeyPair) error {
 	if key == nil {
 		return errors.New("no key")
 	}
-	sigSize, err := frameSignatureSize(key.Type())
-	if err != nil {
-		return err
-	}
 	kp, err := frameKeyPair(key)
 	if err != nil {
 		return err
 	}
 
+	done := f.putFieldsIntoCryptoState()
+	sig, err := kp.Sign(f.data[:f.dataEnd])
+	done()
+	switch {
+	case err != nil:
+		return err
+	case len(sig) == 0 || len(sig) > 0xFFFF:
+		// A zero length marks an unsigned frame.
+		return fmt.Errorf("signature of %d bytes does not fit the signature length", len(sig))
+	}
+
 	// Make room for the signature after its length: move the appendix.
 	sigIndex := f.dataEnd + frameV2SigLengthSize
 	appendix := len(f.data) - f.appendixIndex
-	end := sigIndex + sigSize + appendix
+	end := sigIndex + len(sig) + appendix
 	if end > MaxFrameSize {
 		return fmt.Errorf("signed frame of %d bytes exceeds %d", end, MaxFrameSize)
 	}
@@ -152,52 +161,18 @@ func (f *FrameV2) Sign(key crop.KeyPair) error {
 		return err
 	}
 	f.data = f.pooledData(end)
-	copy(f.data[sigIndex+sigSize:], f.data[f.appendixIndex:f.appendixIndex+appendix])
-	m.PutUint16(f.data[f.dataEnd:sigIndex], uint16(sigSize)) //nolint:gosec // frameSignatureSize's sizes are under 0xFFFF.
-
-	done := f.putFieldsIntoCryptoState()
-	sig, err := kp.Sign(f.data[:sigIndex])
-	done()
-	if err == nil && len(sig) != sigSize {
-		err = fmt.Errorf("signature of %d bytes, want %d", len(sig), sigSize)
-	}
-	if err != nil {
-		// Restore the frame as it was.
-		clear(f.data[f.dataEnd:sigIndex])
-		copy(f.data[f.appendixIndex:], f.data[sigIndex+sigSize:end])
-		f.data = f.data[:f.appendixIndex+appendix]
-		return err
-	}
+	copy(f.data[sigIndex+len(sig):], f.data[f.appendixIndex:f.appendixIndex+appendix])
+	m.PutUint16(f.data[f.dataEnd:sigIndex], uint16(len(sig))) //nolint:gosec // Checked above.
 	copy(f.data[sigIndex:], sig)
-	f.appendixIndex = sigIndex + sigSize
+	f.appendixIndex = sigIndex + len(sig)
 	return nil
 }
 
-// frameSignatureSize returns the size of the signatures that keys of the key
-// pair type make, which Sign puts into the signature length before it signs,
-// so that the signature covers its length.
-func frameSignatureSize(t crop.KeyPairType) (int, error) {
-	switch t {
-	case crop.KeyPairTypeEd25519:
-		return ed25519.SignatureSize, nil
-	case crop.KeyPairTypeMLDSA65Ed25519:
-		// RFC 10073: the ML-DSA signature, then the Ed25519 one.
-		return mldsa.MLDSA65().SignatureSize() + ed25519.SignatureSize, nil
-	case crop.KeyPairTypeMLDSA87ECDSAP521:
-		// TODO(identities): sign frames with ML-DSA-87+ECDSA-P521 keys, whose
-		// DER-encoded ECDSA signatures vary in length, so that their size is
-		// not known before the signature that covers it is made — waits on
-		// the maintainer's choice of how frames sign such signatures.
-		return 0, fmt.Errorf("frames cannot be signed with %s keys yet", t)
-	default:
-		return 0, fmt.Errorf("frames cannot be signed with %s keys", t)
-	}
-}
-
 // Verify verifies the signature of the frame with the public key, which has
-// no signature options; see Sign. It checks nothing of the key itself: pass
-// the key of a verified address, see m.PublicAddress.VerifiedKey. It fails
-// for a nil key.
+// no signature options; see Sign. It rejects an ECDSA signature with a high
+// s, which anyone can make from a valid one. It checks nothing of the key
+// itself: pass the key of a verified address, see m.PublicAddress.VerifiedKey.
+// It fails for a nil key.
 func (f *FrameV2) Verify(key crop.KeyPair) error {
 	if f.MessageType().Class() != MessageClassSigned {
 		return errors.New("frame is not of a signed message type")
@@ -212,7 +187,7 @@ func (f *FrameV2) Verify(key crop.KeyPair) error {
 
 	sigIndex := f.dataEnd + frameV2SigLengthSize
 	done := f.putFieldsIntoCryptoState()
-	err = kp.Verify(f.data[:sigIndex], f.data[sigIndex:f.appendixIndex])
+	err = kp.Verify(f.data[:f.dataEnd], f.data[sigIndex:f.appendixIndex])
 	done()
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrVerificationFailed, err)
@@ -221,11 +196,15 @@ func (f *FrameV2) Verify(key crop.KeyPair) error {
 }
 
 // frameKeyPair returns the key pair that signs or verifies frames with the
-// frames' signature context.
+// frames' signature context, and requires signatures in low-s form, as crop
+// signs them, so that a frame has no second valid signature of that kind.
 func frameKeyPair(key crop.KeyPair) (crop.KeyPair, error) {
-	signer, err := crop.WithSignatureOptions(key, crop.SignatureOptions{Context: []byte(signatureContext)})
+	signer, err := crop.WithSignatureOptions(key, crop.SignatureOptions{
+		Context:     []byte(signatureContext),
+		RequireLowS: true,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("set signature context: %w", err)
+		return nil, fmt.Errorf("set signature options: %w", err)
 	}
 	return signer, nil
 }

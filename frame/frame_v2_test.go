@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"encoding/asn1"
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"net/netip"
 	"slices"
 	"testing"
@@ -107,7 +111,7 @@ func TestFrameV2KnownAnswers(t *testing.T) {
 		suite   string
 		want    string
 	}{
-		{name: "signed", msgType: RouterPing, want: "020702000103002d0000019af232b200fd00000000000000000000000000000afd00000000000000000000000000000b01020354686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e20004046de5ad19930049b5899aa644b9ae4813415de06a0560ee288d5b9b712194da6efd37fbc7c4ffac3ec89a82ffb07f5f8f409299cd428830f07e4746bcedbcd0b617070656e646978"},
+		{name: "signed", msgType: RouterPing, want: "020702000103002d0000019af232b200fd00000000000000000000000000000afd00000000000000000000000000000b01020354686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e2000406b7dd4d8961d0ce4036fdc2939a0b57988dc8045c5ed633e3a72c229062f6d92c98f0d984d547156e58eebd5be49c4e13a6cc032520c7a66c6e69e4dfd5fc90b617070656e646978"},
 		{name: "sealed with ChaCha20-Poly1305", msgType: NetworkTraffic, suite: "LiteV1", want: "02070264080300410000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001d35fde02c3e5c80e6ab94bb1daabf2147ae2c3b5b382e352b04f48aec165b632bd5f28b9a61ed96fb602276f293f045a50cdb525d102269d2f8dccda16617070656e646978"},
 		{name: "sealed with AES-256-GCM", msgType: RouterCtrl, suite: "SolidV1", want: "020702640203004d0000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce392770cd99c332e380e376ab276a46efa9508ce0dfcae40000000000000001617070656e646978"},
 	}
@@ -824,62 +828,45 @@ func TestFrameSizeLimits(t *testing.T) {
 }
 
 // TestSignWithIdentityTypes checks that a frame is signed and verifies with a
-// key of each identity key pair type whose signatures frames carry, and that
-// the parsed frame holds a signature of the type's size, so that routers with
-// post-quantum identities can sign frames, also frames that the signature
-// moves into a larger pooled slice; that a key of another router does not
-// verify the frame; that a key whose signatures vary in length is refused,
-// as its signature cannot cover its length; and that a signature that would
-// take a frame over MaxFrameSize is refused. A refused signature leaves the
-// frame as it was.
+// key of each identity key pair type, and that the parsed frame holds the
+// whole signature and the appendix, so that routers of every suite sign
+// frames, also frames that the signature moves into a larger pooled slice,
+// and with keys whose signatures vary in length; that a key of another
+// router does not verify the frame; that a signature length that moves a
+// byte between the signature and the appendix, which the signature does not
+// cover, fails verification; and that a signature that would take a frame
+// over MaxFrameSize is refused, leaving the frame as it was.
 func TestSignWithIdentityTypes(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range []struct {
-		keyType crop.KeyPairType
-		ok      bool
-	}{
-		{keyType: crop.KeyPairTypeEd25519, ok: true},
-		{keyType: crop.KeyPairTypeMLDSA65Ed25519, ok: true},
-		{keyType: crop.KeyPairTypeMLDSA87ECDSAP521},
+	for _, keyType := range []crop.KeyPairType{
+		crop.KeyPairTypeEd25519,
+		crop.KeyPairTypeMLDSA65Ed25519,
+		crop.KeyPairTypeMLDSA87ECDSAP521,
 	} {
-		t.Run(string(tt.keyType), func(t *testing.T) {
+		t.Run(string(keyType), func(t *testing.T) {
 			t.Parallel()
 
-			key, err := crop.NewKeyPair(tt.keyType)
+			key, err := crop.NewKeyPair(keyType)
 			if err != nil {
 				t.Fatal(err)
 			}
-			other, err := crop.NewKeyPair(tt.keyType)
+			other, err := crop.NewKeyPair(keyType)
 			if err != nil {
 				t.Fatal(err)
 			}
 			b := newTestBuilder()
 			f := newTestFrame(t, b, RouterPing)
 			defer f.ReturnToPool()
-			before := bytes.Clone(f.data)
 
 			err = f.Sign(key)
-			if !tt.ok {
-				if err == nil {
-					t.Fatal("signed")
-				}
-				if !bytes.Equal(f.data, before) {
-					t.Fatal("a refused signature changed the frame")
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			received := transfer(t, f)
 			defer received.ReturnToPool()
-			size, err := frameSignatureSize(tt.keyType)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(received.Signature()) != size {
-				t.Fatalf("signature of %d bytes, want %d", len(received.Signature()), size)
+			if !bytes.Equal(received.Signature(), f.Signature()) || len(f.Signature()) <= frameV2SigLengthSize {
+				t.Fatalf("parsed a signature of %d bytes, want %d", len(received.Signature()), len(f.Signature()))
 			}
 			if !bytes.Equal(received.AppendixData(), testAppendix) {
 				t.Fatal("appendix changed")
@@ -892,9 +879,27 @@ func TestSignWithIdentityTypes(t *testing.T) {
 				t.Fatal("verified with another key")
 			}
 
+			for _, by := range []int{-1, 1} {
+				data, err := f.FrameDataWithMargins(0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data = slices.Clone(data)
+				length := data[f.dataEnd : f.dataEnd+frameV2SigLengthSize]
+				m.PutUint16(length, uint16(int(m.GetUint16(length))+by)) //nolint:gosec // A signature takes less than 0xFFFF bytes.
+				moved, err := parseFrame(b, data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if moved.Verify(key.ToPublic()) == nil {
+					t.Errorf("verified with a signature length off by %d", by)
+				}
+				moved.ReturnToPool()
+			}
+
 			// A frame that fits MaxFrameSize with an Ed25519 signature, but
 			// not with this one.
-			if size == frameV2SigSize {
+			if len(f.Signature()) == frameV2SigSize {
 				return
 			}
 			fixed := frameV2HeaderSize + frameV2SigLengthSize + frameV2SigSize + len(testData)
@@ -903,7 +908,7 @@ func TestSignWithIdentityTypes(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer large.ReturnToPool()
-			before = bytes.Clone(large.data)
+			before := bytes.Clone(large.data)
 			if large.Sign(key) == nil {
 				t.Fatal("signed a frame over MaxFrameSize")
 			}
@@ -912,4 +917,72 @@ func TestSignWithIdentityTypes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestVerifyRequiresLowS checks that a frame signed with an
+// ML-DSA-87+ECDSA-P521 key does not verify with the high-s twin of its
+// signature's ECDSA half, which anyone can make from the signature and which
+// the key pair accepts without RequireLowS, so that a frame has no second
+// signature of that kind.
+func TestVerifyRequiresLowS(t *testing.T) {
+	t.Parallel()
+
+	key, err := crop.NewKeyPair(crop.KeyPairTypeMLDSA87ECDSAP521)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newTestBuilder()
+	f := newTestFrame(t, b, RouterPing)
+	defer f.ReturnToPool()
+	err = f.Sign(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Make the twin: the ECDSA half follows the ML-DSA signature, in DER.
+	sig := f.Signature()
+	mldsaSize := mldsa.MLDSA87().SignatureSize()
+	var ecSig struct{ R, S *big.Int }
+	rest, err := asn1.Unmarshal(sig[mldsaSize:], &ecSig)
+	if err != nil || len(rest) != 0 {
+		t.Fatalf("ECDSA half: %v, %d bytes left", err, len(rest))
+	}
+	ecSig.S.Sub(elliptic.P521().Params().N, ecSig.S)
+	der, err := asn1.Marshal(ecSig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	twin := slices.Concat(sig[:mldsaSize], der)
+
+	// The twin verifies where low-s is not required.
+	lenient, err := crop.WithSignatureOptions(key.ToPublic(), crop.SignatureOptions{Context: []byte(signatureContext)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := f.putFieldsIntoCryptoState()
+	err = lenient.Verify(f.data[:f.dataEnd], twin)
+	done()
+	if err != nil {
+		t.Fatalf("twin does not verify without RequireLowS: %v", err)
+	}
+
+	length := make([]byte, frameV2SigLengthSize)
+	m.PutUint16(length, uint16(len(twin))) //nolint:gosec // A signature takes less than 0xFFFF bytes.
+	data := slices.Concat(f.data[:f.dataEnd], length, twin, testAppendix)
+	withTwin, err := parseFrame(b, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer withTwin.ReturnToPool()
+	if withTwin.Verify(key.ToPublic()) == nil {
+		t.Fatal("verified with a high-s signature")
+	}
+}
+
+// parseFrame returns the frame that data, the bytes of a frame, parse as, in a
+// pooled slice with the link layer's margins.
+func parseFrame(b *Builder, data []byte) (*FrameV2, error) {
+	pooled := b.GetPooledSlice(testOffset + len(data) + testOverhead)
+	n := testOffset + copy(pooled[testOffset:], data)
+	return b.ParseFrameV2(pooled[testOffset:n:n+testOverhead], pooled, testOffset)
 }

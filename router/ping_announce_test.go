@@ -212,11 +212,10 @@ func deliveringPeer(origin *m.Address, forwarders []*m.Address) netip.Addr {
 // attachment of each of maxAnnounceHops routers, and adds those routers to
 // its table, and refuses one with more before it checks any of their
 // signatures, adding none of them, so that an announcement makes a router
-// check at most maxAnnounceHops attachment signatures: from origins
-// with identities of both key pair types that sign frames, with hops of
-// every identity key pair type in turn, so that routers of every suite
-// forward announcements, and with hops of the type with the largest keys and
-// signatures, whose announcements must fit a frame.
+// check at most maxAnnounceHops attachment signatures: with hops of every
+// identity key pair type in turn, so that routers of every suite forward
+// announcements, and from an origin and with hops of the type with the
+// largest keys and signatures, whose announcements must fit a frame.
 func TestAnnouncementHops(t *testing.T) {
 	t.Parallel()
 
@@ -225,7 +224,7 @@ func TestAnnouncementHops(t *testing.T) {
 	for _, it := range types {
 		every = append(every, it.kpType)
 	}
-	classic, lite, solid := crop.KeyPairTypeEd25519, crop.KeyPairTypeMLDSA65Ed25519, crop.KeyPairTypeMLDSA87ECDSAP521
+	classic, solid := crop.KeyPairTypeEd25519, crop.KeyPairTypeMLDSA87ECDSAP521
 	for _, tt := range []struct {
 		name   string
 		origin crop.KeyPairType
@@ -233,7 +232,7 @@ func TestAnnouncementHops(t *testing.T) {
 	}{
 		{name: "ClassicV1", origin: classic, hops: []crop.KeyPairType{classic}},
 		{name: "every type", origin: classic, hops: every},
-		{name: "largest", origin: lite, hops: []crop.KeyPairType{solid}},
+		{name: "largest", origin: solid, hops: []crop.KeyPairType{solid}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
