@@ -124,8 +124,14 @@ func (s *Switch) escalateFrame(f frame.Frame) error {
 	return nil
 }
 
-// ForwardByLabel forwards a frame by the given switch label.
+// ForwardByLabel forwards a frame by the given switch label. It refuses a
+// frame larger than frame.MaxForwardedFrameSize with
+// frame.ErrTooLargeToForward.
 func (s *Switch) ForwardByLabel(f frame.Frame, nextHopLabel m.SwitchLabel) error {
+	if f.Size() > frame.MaxForwardedFrameSize {
+		return fmt.Errorf("%w: %d bytes", frame.ErrTooLargeToForward, f.Size())
+	}
+
 	// Get link by switch label.
 	link := s.instance.Peering().GetLinkByLabel(nextHopLabel)
 	if link == nil {

@@ -755,7 +755,11 @@ func TestCloneWithAppendixRefuses(t *testing.T) {
 // router takes a frame that it could not forward; and that a sealed frame
 // with a message of config.MaxTunMTU, the largest packet of a tun device, is
 // built and sealed with every suite, and a larger message refused, so that
-// the config's bound on the MTU and the frame's on the message agree.
+// the config's bound on the MTU and the frame's on the message agree; and
+// that such a frame with the largest switch block takes at most
+// MaxForwardedFrameSize bytes with every suite, as built and as parsed, and
+// exactly that with the suite whose cipher adds the most, so that routers
+// forward every sealed frame, while switches and routes refuse larger ones.
 func TestFrameSizeLimits(t *testing.T) {
 	t.Parallel()
 
@@ -790,8 +794,9 @@ func TestFrameSizeLimits(t *testing.T) {
 	largest.ReturnToPool()
 
 	packet := bytes.Repeat([]byte{0x60}, config.MaxTunMTU)
+	largestSealed := 0
 	for _, suite := range []string{m.LegacySuite, "LiteV1", "SolidV1"} {
-		f, err := b.NewFrameV2(testSrc, testDst, NetworkTraffic, testSwitchBlock, packet, nil)
+		f, err := b.NewFrameV2(testSrc, testDst, NetworkTraffic, make([]byte, 0xFF), packet, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", suite, err)
 		}
@@ -799,8 +804,18 @@ func TestFrameSizeLimits(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: seal the largest packet: %v", suite, err)
 		}
-		transfer(t, f).ReturnToPool()
+		parsed := transfer(t, f)
+		for _, size := range []int{f.Size(), parsed.Size()} {
+			if size > MaxForwardedFrameSize {
+				t.Errorf("%s: sealed frame of %d bytes, more than %d", suite, size, MaxForwardedFrameSize)
+			}
+		}
+		largestSealed = max(largestSealed, parsed.Size())
+		parsed.ReturnToPool()
 		f.ReturnToPool()
+	}
+	if largestSealed != MaxForwardedFrameSize {
+		t.Errorf("largest sealed frame takes %d bytes, want %d", largestSealed, MaxForwardedFrameSize)
 	}
 	_, err = b.NewFrameV2(testSrc, testDst, NetworkTraffic, nil, append(packet, 0x60), nil)
 	if err == nil {

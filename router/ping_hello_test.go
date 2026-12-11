@@ -261,6 +261,29 @@ func introduceTestRouters(t *testing.T, a, b *Router) {
 	}
 }
 
+// testFrameOfSize returns an unsigned ping frame from src to dst that takes
+// size bytes, as an appendix fills what its message does not.
+func testFrameOfSize(t *testing.T, src, dst netip.Addr, size int) frame.Frame {
+	t.Helper()
+
+	b := frame.NewFrameBuilder()
+	message := make([]byte, 1000)
+	f, err := b.NewFrameV2(src, dst, frame.RouterPing, nil, message, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendix := make([]byte, size-f.Size())
+	f.ReturnToPool()
+	f, err = b.NewFrameV2(src, dst, frame.RouterPing, nil, message, appendix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Size() != size {
+		t.Fatalf("frame takes %d bytes, want %d", f.Size(), size)
+	}
+	return f
+}
+
 // testWorker returns a worker context for calling handlers.
 func testWorker(t *testing.T) *mgr.WorkerCtx {
 	t.Helper()

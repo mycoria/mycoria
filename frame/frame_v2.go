@@ -513,6 +513,12 @@ func (f *FrameV2) copyInto(pooledSlice []byte, psDataOffset, size int) *FrameV2 
 	return c
 }
 
+// Size returns the number of bytes that the frame takes, from its header to
+// the end of its appendix.
+func (f *FrameV2) Size() int {
+	return len(f.data)
+}
+
 // RecvLink returns the receive link.
 func (f *FrameV2) RecvLink() LinkAccessor {
 	return f.recvLink

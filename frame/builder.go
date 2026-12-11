@@ -28,8 +28,9 @@ const (
 	fiveKByteSize    = 5000 + 100
 	nineKByteSize    = 9500 + 100
 	// sixtyFiveKByteSize holds a sealed frame with the largest message and
-	// switch block, with the largest margins.
-	sixtyFiveKByteSize = frameV2HeaderSize + 0xFF + 0xFFFF + 2*maxFrameMargin
+	// switch block, the largest frame that a router forwards, with the
+	// largest margins.
+	sixtyFiveKByteSize = MaxForwardedFrameSize + 2*maxFrameMargin
 	// maxFrameByteSize holds the largest frame, with the largest margins.
 	maxFrameByteSize = MaxFrameSize + 2*maxFrameMargin
 )

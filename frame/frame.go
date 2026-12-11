@@ -20,6 +20,18 @@ const (
 	// holds at most 2¹⁸ - 16 bytes, with the link frame's 12-byte header as
 	// additional data.
 	MaxFrameSize = 1<<18 - 16 - 12
+
+	// MaxForwardedFrameSize is the most bytes that a frame takes that a
+	// router forwards by switch label or by route: those of the largest
+	// sealed frame, with the largest switch block and message. Signed frames,
+	// such as pings between routers without keys, stay far below it. Only
+	// announcements, whose hop attachments take more, reach MaxFrameSize, and
+	// they go from peer to peer. A link's send queues bound the number of
+	// frames, not their bytes, and a forwarded frame keeps the slice that it
+	// was read into: larger frames, which take slices of four times the
+	// size, would let a peer that sends them towards a link that does not
+	// drain make a router hold four times the memory.
+	MaxForwardedFrameSize = frameV2HeaderSize + 0xFF + 0xFFFF
 )
 
 // Errors.
@@ -29,6 +41,7 @@ var (
 	ErrUnsupportedFrameVersion = errors.New("unsupported frame version")
 	ErrUnknownMessageType      = errors.New("unknown message type")
 	ErrVerificationFailed      = errors.New("verification failed")
+	ErrTooLargeToForward       = errors.New("frame too large to forward")
 )
 
 // Frame is a common interface to different frame versions.
@@ -70,6 +83,9 @@ type Frame interface {
 	// DstIP returns the frame destination IP.
 	DstIP() netip.Addr
 
+	// Size returns the number of bytes that the frame takes, from its header
+	// to the end of its appendix.
+	Size() int
 	// SwitchBlock returns the switch block.
 	SwitchBlock() []byte
 	// MessageData returns the message data: the message of a signed frame,
