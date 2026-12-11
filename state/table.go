@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
@@ -48,9 +49,23 @@ const (
 // of routers and none of them may be evicted.
 var ErrTableFull = errors.New("router table is full")
 
-// ErrIdentityNotAccepted is returned by AddRouter for a router whose identity
-// is of a suite that the config does not accept (router.identitySuites).
+// ErrIdentityNotAccepted is returned for a router whose identity is of a
+// suite that the config does not accept (router.identitySuites), by AddRouter
+// and by the checks that refuse such a router before verifying it; see
+// IdentityNotAccepted.
 var ErrIdentityNotAccepted = errors.New("identity of a suite that is not accepted")
+
+// IdentityNotAccepted returns ErrIdentityNotAccepted for an identity of the
+// key pair type t, which comes from another node. It names t only if crop
+// knows the type: an unknown one may be any string, as long as the message
+// that carries it, and would go into logs and into the refusal that the node
+// gets.
+func IdentityNotAccepted(t crop.KeyPairType) error {
+	if !t.IsValid() {
+		return fmt.Errorf("%w: unknown key pair type", ErrIdentityNotAccepted)
+	}
+	return fmt.Errorf("%w: %s", ErrIdentityNotAccepted, t)
+}
 
 // ErrRouterEvicted is returned for a signed frame that is checked on a
 // router's entry after it was evicted from the router table; see
@@ -90,7 +105,7 @@ func newPins(cfg *config.Config) map[netip.Addr]struct{} {
 // It is safe for concurrent use.
 func (state *State) AddRouter(address *m.PublicAddress, pastLimit bool) error {
 	if !state.instance.Config().AcceptsIdentity(address.Type) {
-		return fmt.Errorf("%w: %s", ErrIdentityNotAccepted, address.Type)
+		return IdentityNotAccepted(address.Type)
 	}
 	now := time.Now()
 

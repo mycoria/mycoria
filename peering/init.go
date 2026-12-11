@@ -261,10 +261,10 @@ done:
 	return response, nil
 }
 
-// identityNotAccepted returns the error for a router whose identity is of the
-// key pair type t, which the config does not accept.
+// identityNotAccepted returns state.IdentityNotAccepted(t), for the methods
+// of peeringRequestState, whose receiver hides the state package.
 func identityNotAccepted(t crop.KeyPairType) error {
-	return fmt.Errorf("%w: %s", state.ErrIdentityNotAccepted, t)
+	return state.IdentityNotAccepted(t)
 }
 
 func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Frame, error) {

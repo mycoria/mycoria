@@ -369,7 +369,7 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 	// the address and the signature, which costs much more for post-quantum
 	// key pair types, so that a ping of a refused type costs no verification.
 	if !r.instance.Config().AcceptsIdentity(addr.Type) {
-		return nil, fmt.Errorf("%w: %s", state.ErrIdentityNotAccepted, addr.Type)
+		return nil, state.IdentityNotAccepted(addr.Type)
 	}
 	key, err := addr.VerifiedKey()
 	if err != nil {

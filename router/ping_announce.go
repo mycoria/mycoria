@@ -462,7 +462,7 @@ func (h *AnnouncePingHandler) checkAnnouncePingAttachment(a *AnnouncePingAttachm
 	// the address and the signature, which costs much more for post-quantum
 	// key pair types, so that a hop of a refused type costs no verification.
 	if !h.r.instance.Config().AcceptsIdentity(a.Router.Type) {
-		return fmt.Errorf("%w: %s", state.ErrIdentityNotAccepted, a.Router.Type)
+		return state.IdentityNotAccepted(a.Router.Type)
 	}
 	key, err := a.Router.VerifiedKey()
 	if err != nil {

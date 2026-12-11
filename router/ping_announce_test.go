@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -343,23 +344,45 @@ func testBadHopSignature(t *testing.T, kpType crop.KeyPairType, known, otherID b
 // hop of a router whose identity's key pair type the receiver does not
 // accept is refused for its type, before its signature is checked, which a
 // bad signature shows, so that a node cannot make a router verify signatures
-// of key pair types that it refuses, which cost much more than Ed25519's.
+// of key pair types that it refuses, which cost much more than Ed25519's;
+// and that the refusal of an unknown key pair type, which the node chooses,
+// does not name it, so that the node cannot put text of its choice into the
+// router's logs.
 func TestAnnouncementWithRefusedHopIdentity(t *testing.T) {
 	t.Parallel()
 
-	receiver := newTestRouterWithConfig(t, &config.Config{Router: config.Router{IdentitySuites: []string{"ClassicV1"}}})
-	origin, hop := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeMLDSA87ECDSAP521)
-	f, body := testAnnouncement(t, receiver, origin, []*m.Address{hop})
-	defer f.ReturnToPool()
-	apx := f.AppendixData()
-	apx[len(apx)-1] ^= 1
+	unknown := crop.KeyPairType(strings.Repeat("A", 1000))
+	for _, test := range []struct {
+		name   string
+		kpType crop.KeyPairType
+	}{
+		{name: "refused suite"},
+		{name: "unknown key pair type", kpType: unknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 
-	_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body, hop.IP)
-	if !errors.Is(err, state.ErrIdentityNotAccepted) {
-		t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
-	}
-	if receiver.instance.State().GetSession(hop.IP) != nil {
-		t.Fatal("router of a refused identity got into the table")
+			receiver := newTestRouterWithConfig(t, &config.Config{Router: config.Router{IdentitySuites: []string{"ClassicV1"}}})
+			origin, hop := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeMLDSA87ECDSAP521)
+			if test.kpType != "" {
+				hop.Type = test.kpType
+			}
+			f, body := testAnnouncement(t, receiver, origin, []*m.Address{hop})
+			defer f.ReturnToPool()
+			apx := f.AppendixData()
+			apx[len(apx)-1] ^= 1
+
+			_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body, hop.IP)
+			if !errors.Is(err, state.ErrIdentityNotAccepted) {
+				t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
+			}
+			if strings.Contains(err.Error(), string(unknown)) {
+				t.Fatal("refusal names an unknown key pair type")
+			}
+			if receiver.instance.State().GetSession(hop.IP) != nil {
+				t.Fatal("router of a refused identity got into the table")
+			}
+		})
 	}
 }
 

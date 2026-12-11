@@ -298,36 +298,58 @@ func TestPeeringRefusesIdentitySuite(t *testing.T) {
 // TestPeeringRequestFromRefusedIdentity checks that a peering request from a
 // router whose identity is of a suite that the config does not accept is
 // refused before its address is verified, also an address that does not
-// verify, so that a request of a refused type costs no verification.
+// verify, so that a request of a refused type costs no verification; and
+// that the refusal of an unknown key pair type, which the sender chooses,
+// does not name it, so that the sender cannot put text of its choice into
+// the router's logs and its refusal.
 func TestPeeringRequestFromRefusedIdentity(t *testing.T) {
 	t.Parallel()
 
-	sender := New(getTestInstance(t, config.MakeTestConfig(config.Store{
-		Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
-	})), nil)
-	inst := sender.instance.(*testInstance) //nolint:forcetypeassert // The test instance.
-	id := *inst.IdentityStub
-	id.PublicKey = slices.Clone(id.PublicKey)
-	id.PublicKey[0] ^= 1
-	inst.IdentityStub = &id
-	receiver := New(getTestInstance(t, config.MakeTestConfig(config.Store{
-		Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret, IdentitySuites: []string{solidV1}},
-	})), nil)
+	unknown := crop.KeyPairType(strings.Repeat("A", 1000))
+	for _, test := range []struct {
+		name   string
+		kpType crop.KeyPairType
+	}{
+		{name: "address does not verify"},
+		{name: "unknown key pair type", kpType: unknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 
-	_, request, err := sender.createPeeringRequest(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateR, _, err := receiver.createPeeringRequest(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = stateR.handle(request)
-	if !errors.Is(err, state.ErrIdentityNotAccepted) {
-		t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
-	}
-	if receiver.instance.State().GetSession(id.IP) != nil {
-		t.Fatal("refused router got into the table")
+			sender := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+				Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
+			})), nil)
+			inst := sender.instance.(*testInstance) //nolint:forcetypeassert // The test instance.
+			id := *inst.IdentityStub
+			id.PublicKey = slices.Clone(id.PublicKey)
+			id.PublicKey[0] ^= 1
+			if test.kpType != "" {
+				id.Type = test.kpType
+			}
+			inst.IdentityStub = &id
+			receiver := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+				Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret, IdentitySuites: []string{solidV1}},
+			})), nil)
+
+			_, request, err := sender.createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateR, _, err := receiver.createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = stateR.handle(request)
+			if !errors.Is(err, state.ErrIdentityNotAccepted) {
+				t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
+			}
+			if strings.Contains(err.Error(), string(unknown)) {
+				t.Fatal("refusal names an unknown key pair type")
+			}
+			if receiver.instance.State().GetSession(id.IP) != nil {
+				t.Fatal("refused router got into the table")
+			}
+		})
 	}
 }
 

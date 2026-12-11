@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -912,34 +913,46 @@ func TestHelloNegotiatesSuite(t *testing.T) {
 // TestPingFromRefusedIdentity checks that a router refuses a signed ping from
 // a router it does not know whose identity is of a suite that its config does
 // not accept, so that such a router does not get into its table through a
-// ping; and that it refuses it before verifying the address, also one that
-// does not verify, so that a ping of a refused type costs no verification.
+// ping; that it refuses it before verifying the address, also one that does
+// not verify, so that a ping of a refused type costs no verification; and
+// that the refusal of an unknown key pair type, which the sender chooses,
+// does not name it, so that the sender cannot put text of its choice into
+// the router's logs.
 func TestPingFromRefusedIdentity(t *testing.T) {
 	t.Parallel()
 
+	unknown := crop.KeyPairType(strings.Repeat("A", 1000))
 	for _, test := range []struct {
 		name     string
 		breakKey bool
+		kpType   crop.KeyPairType
 	}{
-		{"address verifies", false},
-		{"address does not verify", true},
+		{name: "address verifies"},
+		{name: "address does not verify", breakKey: true},
+		{name: "unknown key pair type", kpType: unknown},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
 			sender := newTestRouter(t)
+			inst := sender.instance.(*testInstance) //nolint:forcetypeassert // The test router's instance.
+			id := *inst.identity
 			if test.breakKey {
-				inst := sender.instance.(*testInstance) //nolint:forcetypeassert // The test router's instance.
-				id := *inst.identity
 				id.PublicKey = slices.Clone(id.PublicKey)
 				id.PublicKey[0] ^= 1
-				inst.identity = &id
 			}
+			if test.kpType != "" {
+				id.Type = test.kpType
+			}
+			inst.identity = &id
 			receiver := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{Router: config.Router{IdentitySuites: []string{solidV1}}}))
 			senderIP := sender.instance.Identity().IP
 			_, _, err := receiver.parsePingMsg(testSignedPing(t, sender, receiver.instance.Identity().IP))
 			if !errors.Is(err, state.ErrIdentityNotAccepted) {
 				t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
+			}
+			if strings.Contains(err.Error(), string(unknown)) {
+				t.Fatal("refusal names an unknown key pair type")
 			}
 			if receiver.instance.State().GetSession(senderIP) != nil {
 				t.Fatal("refused router got into the table")
