@@ -252,12 +252,15 @@ func (state *State) cleanerWorker(w *mgr.WorkerCtx) error {
 
 // load adds the stored routers to the table, with their holds: at most its
 // limit, those held longest first. It leaves out routers whose identity the
-// config no longer accepts.
+// config no longer accepts, and routers whose IP does not derive from their
+// key, as in a corrupted or changed state file: the table would check that
+// router's frames, pings and peering requests against another key, and keep
+// out the real router until the entry is evicted.
 func (state *State) load(stored []*storage.StoredRouter) {
 	cfg := state.instance.Config()
 	stored = slices.DeleteFunc(stored, func(r *storage.StoredRouter) bool {
 		return r == nil || r.Address == nil || !r.Address.IP.IsValid() ||
-			!cfg.AcceptsIdentity(r.Address.Type)
+			!cfg.AcceptsIdentity(r.Address.Type) || r.Address.VerifyAddress() != nil
 	})
 	slices.SortFunc(stored, func(a, b *storage.StoredRouter) int {
 		return b.KeepUntil.Compare(a.KeepUntil)

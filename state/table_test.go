@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -32,13 +33,32 @@ func newTestTable(t *testing.T, limit int, friend netip.Addr) *State {
 func addHeld(t *testing.T, st *State, ip netip.Addr, until time.Time) *Session {
 	t.Helper()
 
-	err := st.AddRouter(&m.PublicAddress{IP: ip, Type: crop.KeyPairTypeEd25519}, true)
+	return addHeldAddress(t, st, &m.PublicAddress{IP: ip, Type: crop.KeyPairTypeEd25519}, until)
+}
+
+// addHeldAddress adds the router of the address to the table, held until
+// until.
+func addHeldAddress(t *testing.T, st *State, addr *m.PublicAddress, until time.Time) *Session {
+	t.Helper()
+
+	err := st.AddRouter(addr, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := st.GetSession(ip)
+	s := st.GetSession(addr.IP)
 	s.keepUntil.Store(until.UnixNano())
 	return s
+}
+
+// testAddress returns a new address of the key pair type, which verifies.
+func testAddress(t *testing.T, kpt crop.KeyPairType) *m.PublicAddress {
+	t.Helper()
+
+	addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), kpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &addr.PublicAddress
 }
 
 // TestTableEvictsLeastHeld checks that a full router table evicts for a new
@@ -293,11 +313,14 @@ func TestSaveAndLoad(t *testing.T) {
 	now := time.Now().Round(0)
 	info := &m.RouterInfo{Version: "v1.2.3"}
 	st := newTestTable(t, 3, netip.Addr{})
-	addHeld(t, st, testIP(0), now.Add(time.Hour))
-	addHeld(t, st, testIP(1), now.Add(-time.Hour))
-	addHeld(t, st, testIP(2), now.Add(7*24*time.Hour))
-	addHeld(t, st, testIP(3), now.Add(-2*time.Hour))
-	err := st.AddPublicRouterInfo(testIP(2), info)
+	addrs := make([]*m.PublicAddress, 4)
+	for i, until := range []time.Time{
+		now.Add(time.Hour), now.Add(-time.Hour), now.Add(7 * 24 * time.Hour), now.Add(-2 * time.Hour),
+	} {
+		addrs[i] = testAddress(t, crop.KeyPairTypeEd25519)
+		addHeldAddress(t, st, addrs[i], until)
+	}
+	err := st.AddPublicRouterInfo(addrs[2].IP, info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,10 +338,10 @@ func TestSaveAndLoad(t *testing.T) {
 	for _, r := range stored {
 		byIP[r.Address.IP] = r
 	}
-	if byIP[testIP(3)] != nil {
+	if byIP[addrs[3].IP] != nil {
 		t.Error("stored the router whose hold ran out first")
 	}
-	if r := byIP[testIP(2)]; r == nil || !r.KeepUntil.Equal(now.Add(7*24*time.Hour)) || r.PublicInfo != info {
+	if r := byIP[addrs[2].IP]; r == nil || !r.KeepUntil.Equal(now.Add(7*24*time.Hour)) || r.PublicInfo != info {
 		t.Errorf("stored %+v, want the hold and router info", r)
 	}
 
@@ -327,11 +350,48 @@ func TestSaveAndLoad(t *testing.T) {
 	loaded := New(&instanceStub{ConfigStub: &config.Config{
 		Router: config.Router{NetworkSize: 2},
 	}}, store)
-	if len(loaded.routers) != 2 || loaded.GetSession(testIP(1)) != nil {
+	if len(loaded.routers) != 2 || loaded.GetSession(addrs[1].IP) != nil {
 		t.Fatalf("loaded %d routers, want the two held longest", len(loaded.routers))
 	}
-	if got := loaded.GetSession(testIP(2)).keptUntil(); !got.Equal(now.Add(7 * 24 * time.Hour)) {
+	if got := loaded.GetSession(addrs[2].IP).keptUntil(); !got.Equal(now.Add(7 * 24 * time.Hour)) {
 		t.Fatalf("loaded hold %v, want the stored one", got)
+	}
+}
+
+// TestLoadDropsUnverifiedRouters checks that the state leaves out a stored
+// router whose IP does not derive from its key, such as one whose entry holds
+// another router's key, and keeps those that verify, so that a corrupted or
+// changed state file cannot make the table check a router's messages against
+// another key; and that the real router can then be added.
+func TestLoadDropsUnverifiedRouters(t *testing.T) {
+	t.Parallel()
+
+	valid := testAddress(t, crop.KeyPairTypeEd25519)
+	victim := testAddress(t, crop.KeyPairTypeEd25519)
+	other := testAddress(t, crop.KeyPairTypeEd25519)
+	swapped := *victim
+	swapped.PublicKey = other.PublicKey
+	changedEasing := *other
+	changedEasing.Easing++
+
+	st := newTestTable(t, 10, netip.Addr{})
+	st.load([]*storage.StoredRouter{{Address: valid}, {Address: &swapped}, {Address: &changedEasing}})
+	if st.GetSession(valid.IP) == nil {
+		t.Error("left out a router that verifies")
+	}
+	if st.GetSession(victim.IP) != nil {
+		t.Error("loaded a router with another router's key")
+	}
+	if st.GetSession(other.IP) != nil {
+		t.Error("loaded a router whose easing was changed")
+	}
+
+	err := st.AddRouter(victim, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := st.GetSession(victim.IP); s == nil || !slices.Equal(s.address.PublicKey, victim.PublicKey) {
+		t.Error("the real router was not added with its key")
 	}
 }
 
@@ -534,8 +594,8 @@ func TestDropEncryptionSession(t *testing.T) {
 func TestIdentitySuites(t *testing.T) {
 	t.Parallel()
 
-	classic := &m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}
-	solid := &m.PublicAddress{IP: testIP(2), Type: crop.SolidV1.KeyPairType()}
+	classic := testAddress(t, crop.KeyPairTypeEd25519)
+	solid := testAddress(t, crop.SolidV1.KeyPairType())
 	newState := func() *State {
 		return New(&instanceStub{
 			IdentityStub: &m.Address{IP: testRouterA},
