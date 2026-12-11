@@ -79,14 +79,15 @@ func newPins(cfg *config.Config) map[netip.Addr]struct{} {
 // it has no entry yet. The address must be verified, and so must the
 // signature of the input that brings the router, with the address's key, so
 // that input that any node can make up from a router's public address adds
-// no router. When the table holds its
-// limit of routers, the router is added only if routers whose holds ran out
-// are evicted for it, see makeRoom, or if it is pinned or pastLimit is set:
-// for the peer of a handshake on a connection that this router opened, and
-// for a router that answers a hello that this router sent. It returns
-// ErrTableFull if not. It refuses a router whose identity is of a suite that
-// router.identitySuites leaves out, with ErrIdentityNotAccepted. It is safe
-// for concurrent use.
+// no router, and the input's signed time, if it has one, with
+// CheckNewRouterTime, so that a replay of old input does not either. When
+// the table holds its limit of routers, the router is added only if routers
+// whose holds ran out are evicted for it, see makeRoom, or if it is pinned or
+// pastLimit is set: for the peer of a handshake on a connection that this
+// router opened, and for a router that answers a hello that this router sent.
+// It returns ErrTableFull if not. It refuses a router whose identity is of a
+// suite that router.identitySuites leaves out, with ErrIdentityNotAccepted.
+// It is safe for concurrent use.
 func (state *State) AddRouter(address *m.PublicAddress, pastLimit bool) error {
 	if !state.instance.Config().AcceptsIdentity(address.Type) {
 		return fmt.Errorf("%w: %s", ErrIdentityNotAccepted, address.Type)

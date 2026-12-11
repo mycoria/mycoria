@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 )
 
@@ -63,6 +64,38 @@ func (s *Session) checkSignedTime(seqTime, now time.Time) error {
 	}
 	s.latest = seqTime
 	s.hold(seqTime.Add(maxTimeSkew + replayMargin))
+	return nil
+}
+
+// CheckNewRouterTime checks the sequence time of a signed frame from the
+// router, which is not in the table yet and whose signature verified, before
+// the router is added: it refuses a frame dated more than maxTimeSkew from now
+// or before this router started, as Session.CheckSignedTime does, so that a
+// replay of an old ping or peering request of the router, which any node that
+// kept one can send, does not add the router to the table. It records how far
+// a refused frame is dated from this router's clock, as CheckSignedTime does;
+// see State.observeClock. It returns ErrTooOldFrame or ErrTooNewFrame,
+// wrapped with how far the frame is dated from now, or ErrFrameBeforeStart.
+// It is safe for concurrent use.
+func (state *State) CheckNewRouterTime(router netip.Addr, seqTime time.Time) error {
+	now := time.Now()
+	err := state.checkNewRouterTime(seqTime, now)
+	if err != nil {
+		state.observeClock(router, seqTime, now, err)
+	}
+	return err
+}
+
+// checkNewRouterTime is CheckNewRouterTime at now, without recording.
+func (state *State) checkNewRouterTime(seqTime, now time.Time) error {
+	switch {
+	case seqTime.Before(now.Add(-maxTimeSkew)):
+		return fmt.Errorf("%w: dated %s", ErrTooOldFrame, describeOffset(now.Sub(seqTime)))
+	case seqTime.After(now.Add(maxTimeSkew)):
+		return fmt.Errorf("%w: dated %s", ErrTooNewFrame, describeOffset(now.Sub(seqTime)))
+	case seqTime.Before(state.floor(now)):
+		return ErrFrameBeforeStart
+	}
 	return nil
 }
 

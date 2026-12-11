@@ -21,8 +21,10 @@ func testIP(i int) netip.Addr {
 // router only until a replay of its frames would be refused anyway; that a
 // frame dated before the router started is refused, as the table holds no
 // latest times after a restart; that a refusal for the time says how far the
-// frame is dated from the clock, so that a wrong clock can be found; and that
-// a refused frame changes nothing.
+// frame is dated from the clock, so that a wrong clock can be found; that a
+// refused frame changes nothing; and that the check of a frame of a router
+// that is not in the table yet refuses the same frames, so that a replay of an
+// old frame does not add the router.
 func TestReplayCheckTime(t *testing.T) {
 	t.Parallel()
 
@@ -56,6 +58,13 @@ func TestReplayCheckTime(t *testing.T) {
 			}
 			if test.want != nil && (!s.latest.IsZero() || !s.keptUntil().IsZero()) {
 				t.Fatal("refused frame changed the entry")
+			}
+			err = s.state.checkNewRouterTime(test.time, now)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("new router: got %v, want %v", err, test.want)
+			}
+			if test.dated != "" && !strings.HasSuffix(err.Error(), test.dated) {
+				t.Fatalf("new router: got %q, want it to end in %q", err, test.dated)
 			}
 		})
 	}

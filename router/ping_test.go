@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/state"
 )
 
 // TestPingMessageKnownAnswers pins the encoding of ping messages: a signed
@@ -211,6 +214,40 @@ func TestPingWithBadSignatureAddsNoRouter(t *testing.T) {
 	}
 	if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
 		t.Fatal("router of a ping with a bad signature got into the table")
+	}
+}
+
+// TestOldPingAddsNoRouter checks that a signed ping from a router that the
+// receiver does not know, dated more than the allowed skew before or after
+// its clock, is refused for its time and leaves the router out of the table,
+// so that a replay of an old ping of the router, which any node that kept one
+// can send, does not add it.
+func TestOldPingAddsNoRouter(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name   string
+		offset time.Duration
+		want   error
+	}{
+		{"old", -16 * time.Minute, state.ErrTooOldFrame},
+		{"ahead", 16 * time.Minute, state.ErrTooNewFrame},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			sender := newTestRouter(t)
+			receiver := newTestRouter(t)
+			f := testSignedPingAt(t, sender, receiver.instance.Identity().IP, time.Now().Add(test.offset))
+
+			_, _, err := receiver.parsePingMsg(f)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("got %v, want %v", err, test.want)
+			}
+			if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
+				t.Fatal("router of a ping outside the time window got into the table")
+			}
+		})
 	}
 }
 

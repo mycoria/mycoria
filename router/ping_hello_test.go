@@ -676,6 +676,13 @@ func TestHelloResponderPassesFullTable(t *testing.T) {
 func testSignedPing(t *testing.T, from *Router, dst netip.Addr) frame.Frame {
 	t.Helper()
 
+	return testSignedPingAt(t, from, dst, time.Now())
+}
+
+// testSignedPingAt is testSignedPing with the signed time at.
+func testSignedPingAt(t *testing.T, from *Router, dst netip.Addr, at time.Time) frame.Frame {
+	t.Helper()
+
 	id := from.instance.Identity()
 	data, err := from.pingMessage(sendPingOpts{
 		msgType:  frame.RouterPing,
@@ -690,7 +697,7 @@ func testSignedPing(t *testing.T, from *Router, dst netip.Addr) frame.Frame {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.SetSequenceTime(time.Now())
+	f.SetSequenceTime(at)
 	err = f.Sign(id.KeyPair)
 	if err != nil {
 		t.Fatal(err)

@@ -356,6 +356,64 @@ func TestPeeringRequestWithBadSignature(t *testing.T) {
 	}
 }
 
+// TestOldPeeringRequestAddsNoRouter checks that a peering request from a
+// router that the receiver does not know, dated more than the allowed skew
+// before or after its clock, is refused for its time and leaves the router out
+// of the table, so that a replay of an old request of the router, which any
+// node that kept one can send, does not add it.
+func TestOldPeeringRequestAddsNoRouter(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name   string
+		offset time.Duration
+		want   error
+	}{
+		{"old", -16 * time.Minute, state.ErrTooOldFrame},
+		{"ahead", 16 * time.Minute, state.ErrTooNewFrame},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			newPeering := func() *Peering {
+				return New(getTestInstance(t, config.MakeTestConfig(config.Store{
+					Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
+				})), nil)
+			}
+			sender, receiver := newPeering(), newPeering()
+			_, request, err := sender.createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateR, _, err := receiver.createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Make the request again, signed at another time.
+			old, err := frame.NewFrameBuilder().NewFrameV2(
+				request.SrcIP(), request.DstIP(), request.MessageType(), nil, bytes.Clone(request.MessageData()), nil,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old.SetTTL(1)
+			old.SetSequenceTime(time.Now().Add(test.offset))
+			err = old.Sign(sender.instance.Identity().KeyPair)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = stateR.handle(old)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("got %v, want %v", err, test.want)
+			}
+			if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
+				t.Fatal("router of a request outside the time window got into the table")
+			}
+		})
+	}
+}
+
 // TestPeeringWithPostQuantumIdentities checks that routers with identities of
 // the ClassicV1 and the LiteV1 key pair type peer with each other, whichever
 // dials, and take each other into their tables with the key pair type of the

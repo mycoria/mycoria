@@ -342,16 +342,20 @@ func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ping header address data invalid: %w", err)
 	}
-	// Check the ping's signature with the address's key before adding the
-	// router, so that a ping that does not come from the router, which any
-	// node can make up from the router's public address, changes no state:
-	// it would take a place in the router table, also in a full one while a
-	// hello to the router is pending. Unseal checks the signature again,
-	// with the session, along with the signed time: a replay of an old ping
-	// of the router still adds the router, and only then fails.
+	// Check the ping's signature with the address's key, and its signed
+	// time, before adding the router, so that a ping that does not come from
+	// the router, which any node can make up from the router's public
+	// address, and a replay of an old ping of the router change no state:
+	// they would take a place in the router table, also in a full one while
+	// a hello to the router is pending. Unseal checks both again, with the
+	// session, and the time against the router's latest one.
 	err = f.Verify(key)
 	if err != nil {
 		return nil, fmt.Errorf("verify ping from new router: %w", err)
+	}
+	err = r.instance.State().CheckNewRouterTime(f.SrcIP(), f.SequenceTime())
+	if err != nil {
+		return nil, fmt.Errorf("ping from new router: %w", err)
 	}
 	// Admit a router that answers a hello of this router also to a full
 	// router table, so that the local user can reach new routers.
