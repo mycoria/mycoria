@@ -348,14 +348,16 @@ func makeAddressDigestData(keyToolID crop.KeyPairType, pubKeyData []byte) []byte
 	return buf
 }
 
-// AddressStorage is an address in a storable format.
+// AddressStorage is an address in a storable format. Its yaml tags use
+// omitempty, which is omitzero for these fields: the YAML libraries panic on
+// omitzero.
 type AddressStorage struct {
-	IP         string           `json:"ip,omitzero"      yaml:"ip,omitzero"`
-	Hash       crop.Hash        `json:"hash,omitzero"    yaml:"hash,omitzero"`
-	Type       crop.KeyPairType `json:"type,omitzero"    yaml:"type,omitzero"`
-	PublicKey  string           `json:"public,omitzero"  yaml:"public,omitzero"`
-	PrivateKey string           `json:"private,omitzero" yaml:"private,omitzero"`
-	Easing     uint64           `json:"easing,omitzero"  yaml:"easing,omitzero"`
+	IP         string           `json:"ip,omitzero"      yaml:"ip,omitempty"`
+	Hash       crop.Hash        `json:"hash,omitzero"    yaml:"hash,omitempty"`
+	Type       crop.KeyPairType `json:"type,omitzero"    yaml:"type,omitempty"`
+	PublicKey  string           `json:"public,omitzero"  yaml:"public,omitempty"`
+	PrivateKey string           `json:"private,omitzero" yaml:"private,omitempty"`
+	Easing     uint64           `json:"easing,omitzero"  yaml:"easing,omitempty"`
 }
 
 // Store returns the address in a storable format.
