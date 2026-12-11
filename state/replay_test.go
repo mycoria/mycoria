@@ -192,6 +192,51 @@ func TestReplayCheckOrder(t *testing.T) {
 	}
 }
 
+// TestFirstHopDelivery checks that a router's hop frame is taken once per
+// peer that delivers it, and only while it is dated as the router's latest
+// accepted frame, and not after the router was evicted, so that a peer cannot
+// replay the router's latest announcement, while the copies that other peers
+// deliver are still taken.
+func TestFirstHopDelivery(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	later := now.Add(time.Millisecond)
+	a, b, c := testIP(1), testIP(2), testIP(3)
+	s := testSession(time.Time{})
+	steps := []struct {
+		name   string
+		accept time.Time // a time that the replay check accepts first
+		time   time.Time
+		peer   netip.Addr
+		want   bool
+	}{
+		{name: "first copy", accept: now, time: now, peer: a, want: true},
+		{name: "replay", time: now, peer: a, want: false},
+		{name: "copy from another peer", time: now, peer: b, want: true},
+		{name: "earlier than the latest", time: now.Add(-time.Millisecond), peer: c, want: false},
+		{name: "copy after a later frame", accept: later, time: now, peer: c, want: false},
+		{name: "later frame from the first peer", time: later, peer: a, want: true},
+		{name: "replay of the later frame", time: later, peer: a, want: false},
+	}
+	for _, step := range steps {
+		if !step.accept.IsZero() {
+			err := s.checkSignedTime(step.accept, now)
+			if err != nil {
+				t.Fatalf("%s: %v", step.name, err)
+			}
+		}
+		if got := s.FirstHopDelivery(step.time, step.peer); got != step.want {
+			t.Fatalf("%s: got %v, want %v", step.name, got, step.want)
+		}
+	}
+
+	s.evicted = true
+	if s.FirstHopDelivery(later, b) {
+		t.Fatal("took a copy for an evicted router")
+	}
+}
+
 // TestSignedFrameHoldsRouter checks that an accepted signed frame holds the
 // router until a replay of the frame would be refused as too old, also after
 // the clock is set back by up to replayMargin, counted from the frame's time,

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -65,6 +66,35 @@ func (s *Session) checkSignedTime(seqTime, now time.Time) error {
 	s.latest = seqTime
 	s.hold(seqTime.Add(maxTimeSkew + replayMargin))
 	return nil
+}
+
+// FirstHopDelivery reports whether the peer is the first to deliver the
+// router's hop frame dated seqTime, which the replay check accepted, and
+// records that it did. A hop frame, such as an announcement, reaches a router
+// through every peer that forwards it, and the replay check accepts its
+// copies as immediate duplicates: accepting one copy per peer keeps a peer
+// from making the router handle and forward the router's latest announcement
+// again by replaying it, and still takes the copies that other peers
+// deliver. It refuses a frame that is not dated as the router's latest
+// accepted frame, as one dated later followed it, so that it records only
+// the latest time, and as many peers as deliver it. It is safe for
+// concurrent use.
+func (s *Session) FirstHopDelivery(seqTime time.Time, peer netip.Addr) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.evicted || !seqTime.Equal(s.latest) {
+		return false
+	}
+	if !seqTime.Equal(s.hopTime) {
+		s.hopTime = seqTime
+		s.hopPeers = s.hopPeers[:0]
+	}
+	if slices.Contains(s.hopPeers, peer) {
+		return false
+	}
+	s.hopPeers = append(s.hopPeers, peer)
+	return true
 }
 
 // CheckNewRouterTime checks the sequence time of a signed frame from the

@@ -55,6 +55,10 @@ type Session struct {
 	// latest is the latest sequence time accepted from the router; see
 	// checkSignedTime.
 	latest time.Time
+	// hopTime is the sequence time of the router's hop frame that the peers
+	// in hopPeers delivered; see FirstHopDelivery.
+	hopTime  time.Time
+	hopPeers []netip.Addr
 	// evicted is whether the session was evicted from the router table; see
 	// evict.
 	evicted bool

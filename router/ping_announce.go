@@ -124,8 +124,19 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingH
 		return errors.New("announce ping requires recv link for handling")
 	}
 
+	// Accept one copy of an announcement per peer, before parsing its hops,
+	// whose signatures cost up to a millisecond each to verify for routers
+	// with post-quantum identities: parsePingMsg accepts copies of the
+	// origin's latest announcement, which every peer that forwards it
+	// delivers, so that a peer could otherwise replay it until a newer one
+	// comes and make this router verify, sign and forward it each time.
+	session := h.r.instance.State().GetSession(f.SrcIP())
+	if session == nil || !session.FirstHopDelivery(f.SequenceTime(), recvLink.Peer()) {
+		return errors.New("announcement delivered by this peer before, or superseded")
+	}
+
 	// Parse announement ping, including appendix data.
-	msg, hops, err := h.parseAnnouncePing(f, data)
+	msg, hops, err := h.parseAnnouncePing(f, data, recvLink.Peer())
 	if err != nil {
 		// If the announcement is looping, ignore it.
 		if errors.Is(err, errAnnouncementIsLooping) {
@@ -133,16 +144,6 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingH
 		}
 
 		return fmt.Errorf("parse announce ping: %w", err)
-	}
-
-	// If there are no hops, check if the source matches the peer.
-	if len(hops) == 0 && f.SrcIP() != recvLink.Peer() {
-		return errors.New("announce ping has no appendix, but source does not match peer")
-	}
-
-	// If there are hops, the last hop must match the peer.
-	if len(hops) > 0 && hops[0].Router != recvLink.Peer() {
-		return errors.New("last announce ping attachment does not match peer")
 	}
 
 	// Add router info to state.
@@ -342,7 +343,17 @@ func announceSigningContext(src netip.Addr, signedAt time.Time, frameSig []byte)
 	return vh.Sum(nil)
 }
 
-func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) (*AnnouncePingMsg, []m.SwitchHop, error) {
+// parseAnnouncePing returns the message and the hops of the announcement f,
+// with the ping data pingData, which the peer delivered: the hops in the
+// order of the attachments, the peer's first. It returns
+// errAnnouncementIsLooping for an announcement that this router forwarded
+// before. It decodes every attachment, and checks their number, that this
+// router is not among them and that the peer added the outermost one, or
+// sent the announcement if it has none, before it verifies any attachment,
+// as the signature of a router with a post-quantum identity costs up to a
+// millisecond to verify, so that an announcement that fails those checks
+// costs no verification.
+func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, peer netip.Addr) (*AnnouncePingMsg, []m.SwitchHop, error) {
 	// Parse announce msg.
 	msg := &AnnouncePingMsg{}
 	err := cbor.Unmarshal(pingData, msg)
@@ -350,10 +361,13 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 		return nil, nil, fmt.Errorf("unmarshal message data: %w", err)
 	}
 
-	// Parse switch path.
-	hops := make([]m.SwitchHop, 0, 10) // TODO: Can we estimate this better?
+	// Decode the attachments.
+	type signedAttachment struct {
+		attached    *AnnouncePingAttachment
+		signed, sig []byte
+	}
+	var attachments []signedAttachment
 	apx := f.AppendixData()
-	signingContext := h.signingContext(f)
 	for i := 1; len(apx) > 0; i++ {
 		if i > maxAnnounceHops {
 			return nil, nil, fmt.Errorf("announcement with more than %d hops", maxAnnounceHops)
@@ -370,22 +384,36 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 			return nil, nil, errAnnouncementIsLooping
 		}
 
-		// Check the attachment's signature, and add its router if new.
-		err = h.checkAnnouncePingAttachment(attached, signed, sig, signingContext)
-		if err != nil {
-			return nil, nil, fmt.Errorf("attachment of %s at layer %d: %w", attached.Router.IP, i, err)
-		}
-
-		// Add hop to list.
-		hops = append(hops, m.SwitchHop{
-			Router:       attached.Router.IP,
-			Delay:        attached.Delay,
-			ForwardLabel: attached.ForwardLabel,
-			ReturnLabel:  attached.ReturnLabel,
-		})
+		attachments = append(attachments, signedAttachment{attached, signed, sig})
 
 		// Set apx to next attachment.
 		apx = attached.NextAttachment
+	}
+
+	// Check that the peer added the outermost attachment, or sent the
+	// announcement if it has none.
+	switch {
+	case len(attachments) == 0 && f.SrcIP() != peer:
+		return nil, nil, errors.New("announce ping has no appendix, but source does not match peer")
+	case len(attachments) > 0 && attachments[0].attached.Router.IP != peer:
+		return nil, nil, errors.New("last announce ping attachment does not match peer")
+	}
+
+	// Check the attachments' signatures, add their routers if new, and
+	// return their hops.
+	hops := make([]m.SwitchHop, 0, len(attachments))
+	signingContext := h.signingContext(f)
+	for i, a := range attachments {
+		err = h.checkAnnouncePingAttachment(a.attached, a.signed, a.sig, signingContext)
+		if err != nil {
+			return nil, nil, fmt.Errorf("attachment of %s at layer %d: %w", a.attached.Router.IP, i+1, err)
+		}
+		hops = append(hops, m.SwitchHop{
+			Router:       a.attached.Router.IP,
+			Delay:        a.attached.Delay,
+			ForwardLabel: a.attached.ForwardLabel,
+			ReturnLabel:  a.attached.ReturnLabel,
+		})
 	}
 
 	return msg, hops, nil
