@@ -190,9 +190,13 @@ func (p *Peering) AddLink(link Link) error {
 	return nil
 }
 
-// handshakeInProgress returns whether a handshake with the router is in
-// progress; see startHandshake.
-func (p *Peering) handshakeInProgress(router netip.Addr) bool {
+// HandshakeInProgress returns whether a peering handshake with the router is
+// in progress; see startHandshake. From its step 2 on, the handshake sets up
+// keys with the key exchange of the router's session, which nothing else
+// should change until the handshake ends. It is safe for concurrent use, but
+// its answer can change as soon as it returns: a handshake that starts right
+// after it returned false can still meet what the caller does next.
+func (p *Peering) HandshakeInProgress(router netip.Addr) bool {
 	p.linksLock.RLock()
 	defer p.linksLock.RUnlock()
 
@@ -210,6 +214,9 @@ func (p *Peering) handshakeInProgress(router netip.Addr) bool {
 // router has signed this connection's challenge, opposite this router, so
 // that relaying the router's frames reserves it only for an attacker that one
 // of the two routers dialled, which could relay a link between them as well.
+// While a handshake that such an attacker stalls runs, until the setup
+// deadline ends it, the two routers also ignore each other's hellos; see
+// HandshakeInProgress.
 func (p *Peering) startHandshake(router netip.Addr) error {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()

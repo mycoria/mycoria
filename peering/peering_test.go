@@ -144,7 +144,7 @@ func TestStartHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.handshakeInProgress(router) {
+	if !p.HandshakeInProgress(router) {
 		t.Fatal("reserved router not in progress")
 	}
 	err = p.startHandshake(router)
@@ -153,7 +153,7 @@ func TestStartHandshake(t *testing.T) {
 	}
 
 	p.endHandshake(router)
-	if p.handshakeInProgress(router) {
+	if p.HandshakeInProgress(router) {
 		t.Fatal("released router in progress")
 	}
 
@@ -166,7 +166,7 @@ func TestStartHandshake(t *testing.T) {
 	if !errors.As(err, &linked) || linked.router != router || !errors.Is(err, ErrAlreadyLinked) {
 		t.Fatalf("handshake with linked router: got %v, want %v naming %s", err, ErrAlreadyLinked, router)
 	}
-	if p.handshakeInProgress(router) {
+	if p.HandshakeInProgress(router) {
 		t.Fatal("refused handshake reserved the router")
 	}
 }
@@ -232,7 +232,7 @@ func TestHandshakeGate(t *testing.T) {
 	// checks B's frames in the order that B dated them.
 	first, second := newHandshake(), newHandshake()
 	firstResponse, secondResponse := step1(first), step1(second)
-	if pA.handshakeInProgress(routerB) {
+	if pA.HandshakeInProgress(routerB) {
 		t.Fatal("peering request reserved the router")
 	}
 
@@ -240,7 +240,7 @@ func TestHandshakeGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !pA.handshakeInProgress(routerB) {
+	if !pA.HandshakeInProgress(routerB) {
 		t.Fatal("peering response did not reserve the router")
 	}
 	latest := iA.State().ReplayInfo(routerB).Latest
@@ -320,11 +320,11 @@ func TestSetupReleasesRouter(t *testing.T) {
 				t.Fatalf("setup error: %v", err)
 			}
 
-			if p2.handshakeInProgress(i1.Identity().IP) {
+			if p2.HandshakeInProgress(i1.Identity().IP) {
 				t.Fatal("dialling router still reserved")
 			}
 			waitFor(t, "the listening router's release", func() bool {
-				return !p1.handshakeInProgress(i2.Identity().IP)
+				return !p1.HandshakeInProgress(i2.Identity().IP)
 			})
 		})
 	}
@@ -546,7 +546,7 @@ func TestSplicedServersReserveNothing(t *testing.T) {
 	if err == nil {
 		t.Fatal("response without a key exchange accepted")
 	}
-	if pA.handshakeInProgress(iB.Identity().IP) {
+	if pA.HandshakeInProgress(iB.Identity().IP) {
 		t.Fatal("spliced response reserved the router")
 	}
 }
@@ -708,7 +708,7 @@ func TestSetupTimesOut(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("setup timed out before step 2")
 	}
-	if p1.handshakeInProgress(i2.Identity().IP) {
+	if p1.HandshakeInProgress(i2.Identity().IP) {
 		t.Fatal("router still reserved after the setup timed out")
 	}
 	routerSession := i1.State().GetSession(i2.Identity().IP)
@@ -864,7 +864,7 @@ func TestServerDropsFailedKeyExchange(t *testing.T) {
 		t.Fatal("low-order key exchange accepted")
 	}
 	// The failure comes after the reservation, at the key exchange.
-	if !a.peering.handshakeInProgress(routerB) {
+	if !a.peering.HandshakeInProgress(routerB) {
 		t.Fatalf("handshake failed before the key exchange: %v", err)
 	}
 	a.cancelKeyExchange()

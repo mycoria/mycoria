@@ -35,6 +35,9 @@ type HelloPingHandler struct {
 	r *Router
 	// send sends a ping; a test can replace it.
 	send func(sendPingOpts) error
+	// handshakeInProgress returns whether a peering handshake with the
+	// router is in progress; a test can replace it.
+	handshakeInProgress func(router netip.Addr) bool
 
 	sendLock sync.Mutex
 
@@ -59,8 +62,11 @@ var _ PingHandler = &HelloPingHandler{}
 // NewHelloPingHandler returns a new hello ping handler.
 func NewHelloPingHandler(r *Router) *HelloPingHandler {
 	return &HelloPingHandler{
-		r:      r,
-		send:   r.sendPingMsg,
+		r:    r,
+		send: r.sendPingMsg,
+		handshakeInProgress: func(router netip.Addr) bool {
+			return r.instance.Peering().HandshakeInProgress(router)
+		},
 		active: make(map[netip.Addr]*helloPingState),
 	}
 }
@@ -277,6 +283,21 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 		return nil
 	}
 
+	// Ignore a hello from a router that a peering handshake with this router
+	// is in progress with: the handshake sets up keys with the key exchange
+	// of the router's session, which the hello's would replace and clean up,
+	// so that the handshake fails. The handshake sets up the keys that the
+	// hello asks for, and the hello times out. A handshake that stalls, as
+	// when the other router or a router that relays it stops answering,
+	// blocks hellos with the router until the setup deadline ends it.
+	if h.handshakeInProgress(f.SrcIP()) {
+		w.Debug(
+			"ignoring hello during a peering handshake",
+			"router", f.SrcIP(),
+		)
+		return nil
+	}
+
 	// Do key exchange.
 	session := h.r.instance.State().GetSession(f.SrcIP())
 	if session == nil {
@@ -356,6 +377,30 @@ func (h *HelloPingHandler) handlePingHelloResponse(w *mgr.WorkerCtx, f frame.Fra
 	// Do so after the keys are set, as pending and the waiters' check of the
 	// keys rely on it.
 	defer h.finish(f.SrcIP(), pingState)
+
+	// Drop the response while a peering handshake with the router is in
+	// progress: setting the hello's session would replace the router's
+	// session, whose key exchange the handshake sets up keys with, so that
+	// the handshake fails. A completed handshake sets up keys at both
+	// routers. Where a hello and a handshake overlap otherwise, the two
+	// routers can end with different keys until keys that do not open are
+	// replaced, as for a lost hello response: when the router answered the
+	// hello after its side of the handshake ended; when it answered before
+	// its side started, and this router handles the response after its own
+	// side ended; and before step 2, where the handshake reserves the router,
+	// when the response replaces the session, and with it the key exchange
+	// that this router started as the handshake's client, so that the
+	// handshake fails until the next dial. As HandshakeInProgress can change
+	// right after it is checked, a handshake that starts during the hello's
+	// own key setup can fail too.
+	if h.handshakeInProgress(f.SrcIP()) {
+		pingState.encSession.InitKeyClientCancel()
+		w.Debug(
+			"dropping hello response during a peering handshake",
+			"router", f.SrcIP(),
+		)
+		return nil
+	}
 
 	// Finalize key exchange and set it.
 	err := pingState.encSession.InitKeyClientComplete(response.KeyExchange, response.KeyExchangeType)

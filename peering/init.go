@@ -295,7 +295,7 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// request's signature, so that the refused request leaves the replay
 	// state alone: its time could make the next frames of the handshake in
 	// progress look delayed. The router is reserved at step 2.
-	if state.peering.handshakeInProgress(r.Address.IP) {
+	if state.peering.HandshakeInProgress(r.Address.IP) {
 		return nil, ErrHandshakeInProgress
 	}
 
@@ -412,7 +412,7 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	}
 
 	// Refuse a second handshake before checking the signature, as at step 1.
-	if state.peering.handshakeInProgress(state.remoteIP) {
+	if state.peering.HandshakeInProgress(state.remoteIP) {
 		return nil, ErrHandshakeInProgress
 	}
 
@@ -605,7 +605,9 @@ func (state *peeringRequestState) finalize() (*state.EncryptionSession, error) {
 	}
 	// Record that the router's keys are set up, which holds the router and
 	// starts the time after which unused keys are dropped; the key exchange
-	// set them up in place. A hello or an error ping that replaced them
+	// set them up in place. Hellos leave them alone while the handshake is in
+	// progress, but for one that set up its keys while the handshake started,
+	// see HandshakeInProgress. An error ping that replaced them
 	// before the derivation above made it fail, as the replacement holds no
 	// keys of this exchange, and the setup fails. One that replaced them
 	// since stays, and the link's keys work regardless: their ciphers keep

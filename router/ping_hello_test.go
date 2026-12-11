@@ -169,6 +169,7 @@ func TestHelloResponseFailureCancels(t *testing.T) {
 			t.Parallel()
 
 			h := NewHelloPingHandler(nil)
+			h.handshakeInProgress = func(netip.Addr) bool { return false }
 			src := netip.MustParseAddr("fd00::1")
 			encSession, reply, replyType := startTestHello(t, suite)
 			notify := make(chan struct{})
@@ -239,6 +240,8 @@ func newTestRouterWithConfig(t *testing.T, cfg *config.Config) *Router {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Test routers have no peering, and so no handshakes.
+	r.HelloPing.handshakeInProgress = func(netip.Addr) bool { return false }
 	return r
 }
 
@@ -920,5 +923,124 @@ func TestHelloPingRequestKnownAnswer(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decoded, request) {
 		t.Fatalf("decoded %+v, want %+v", decoded, request)
+	}
+}
+
+// TestHelloDuringPeeringHandshake checks that a router ignores a hello from a
+// router that a peering handshake with it is in progress with, and drops the
+// response to its own hello to such a router, leaving the router's session
+// and the handshake's key exchange in it alone: the one that a handshake's
+// server completed at step 2, from which it derives the link's keys, and the
+// one that a handshake's client started at step 1; that a dropped response
+// wakes the hello's waiters and cancels the hello's own key exchange; and that
+// it serves and completes hellos otherwise.
+func TestHelloDuringPeeringHandshake(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name            string
+		serverHandshake bool
+		clientHandshake bool
+	}{
+		{name: "no handshake"},
+		{name: "server in handshake", serverHandshake: true},
+		{name: "client in handshake", clientHandshake: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := newTestRouter(t), newTestRouter(t)
+			introduceTestRouters(t, client, server)
+			clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
+			w := testWorker(t)
+			client.HelloPing.handshakeInProgress = func(router netip.Addr) bool { return tt.clientHandshake && router == serverIP }
+			server.HelloPing.handshakeInProgress = func(router netip.Addr) bool { return tt.serverHandshake && router == clientIP }
+			clientSession := client.instance.State().GetSession(serverIP).Encryption()
+			serverSession := server.instance.State().GetSession(clientIP).Encryption()
+
+			// The handshake's key exchanges, as far as they are at step 2.
+			var handshakeOffers []state.KeyShare
+			if tt.clientHandshake {
+				offers, err := clientSession.InitKeyClientStart([]string{m.DefaultSuite})
+				if err != nil {
+					t.Fatal(err)
+				}
+				handshakeOffers = offers
+			}
+			if tt.serverHandshake {
+				offers, err := newTestClientSession().InitKeyClientStart([]string{m.DefaultSuite})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = serverSession.InitKeyServer(offers, []string{m.DefaultSuite})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var response []byte
+			server.HelloPing.send = func(opts sendPingOpts) error {
+				response = opts.pingData
+				return client.HelloPing.handlePingHelloResponse(
+					w, testPingFrame(t, serverIP, clientIP, opts.pingData),
+					&PingHeader{PingID: opts.pingID, FollowUp: true}, opts.pingData,
+				)
+			}
+			client.HelloPing.send = func(opts sendPingOpts) error {
+				return server.HelloPing.handlePingHelloRequest(
+					w, testPingFrame(t, clientIP, serverIP, opts.pingData),
+					&PingHeader{PingID: opts.pingID}, opts.pingData,
+				)
+			}
+			notify, err := client.HelloPing.Send(serverIP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if server.instance.State().GetSession(clientIP).Encryption() != serverSession {
+				t.Fatal("server replaced its session")
+			}
+
+			switch {
+			case tt.serverHandshake:
+				if response != nil {
+					t.Fatal("server served a hello during its handshake")
+				}
+				_, err := serverSession.DeriveSessionFromKX("test")
+				if err != nil {
+					t.Fatalf("handshake's key exchange gone at the server: %v", err)
+				}
+
+			case tt.clientHandshake:
+				if client.instance.State().GetSession(serverIP).Encryption() != clientSession {
+					t.Fatal("client set up a hello's session during its handshake")
+				}
+				select {
+				case <-notify:
+				default:
+					t.Fatal("dropped response left the hello's waiters waiting")
+				}
+				var hello HelloPingResponse
+				err := cbor.Unmarshal(response, &hello)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if client.HelloPing.getActive(serverIP).encSession.InitKeyClientComplete(hello.KeyExchange, hello.KeyExchangeType) == nil {
+					t.Fatal("dropped hello's key exchange not cancelled")
+				}
+				reply, replyType, err := newTestServerSession().InitKeyServer(handshakeOffers, []string{m.DefaultSuite})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = clientSession.InitKeyClientComplete(reply, replyType)
+				if err != nil {
+					t.Fatalf("handshake's key exchange gone at the client: %v", err)
+				}
+
+			default:
+				if !serverSession.IsSetUp() || !client.instance.State().GetSession(serverIP).Encryption().IsSetUp() {
+					t.Fatal("hello set up no keys")
+				}
+			}
+		})
 	}
 }
