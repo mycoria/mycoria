@@ -152,8 +152,9 @@ func (h *PingPongHandler) Send(dstIP netip.Addr, peer bool, retryPingID uint64) 
 // sealed when the router has keys with it, as a sealed ping takes about a
 // hundred bytes and no signature, while a signed one carries the router's
 // key and signature, kilobytes with a post-quantum identity; signed
-// otherwise, and for a retry, as a router that lost the keys drops a sealed
-// ping without an answer, but answers a signed one.
+// otherwise, and for a retry, as a router that lost the keys answers a sealed
+// ping not with a pong, only with a "no encryption keys" error, which makes
+// this router drop its keys, but answers a signed one with a pong.
 func (h *PingPongHandler) pingMessageType(dstIP netip.Addr, retry bool) frame.MessageType {
 	if retry {
 		return frame.RouterPing

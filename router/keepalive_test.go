@@ -172,6 +172,83 @@ func TestKeepAliveSealed(t *testing.T) {
 	}
 }
 
+// TestSealedPingWithoutKeysGetsNoKeysError checks that a sealed ping that
+// does not open as the receiver has no keys with its sender, as after the
+// receiver lost them, or does not know the sender, is answered with a signed
+// "no encryption keys" error, as sealed traffic is, which makes the sender
+// drop its keys, so that a link that carries only keepalives sets up new
+// keys; and that it is not answered while a hello to the sender is pending,
+// whose response sets up the keys.
+func TestSealedPingWithoutKeysGetsNoKeysError(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		known   bool
+		pending bool
+	}{
+		{"keys lost", true, false},
+		{"sender unknown", false, false},
+		{"keys lost, hello pending", true, true},
+		{"sender unknown, hello pending", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
+			err := sender.instance.State().AddRouter(&receiver.instance.Identity().PublicAddress, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.known {
+				err = receiver.instance.State().AddRouter(&sender.instance.Identity().PublicAddress, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			client, _ := testKeys(t, senderIP, receiverIP)
+			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
+			if test.pending {
+				receiver.HelloPing.setActive(senderIP, &helloPingState{
+					notify:  make(chan struct{}),
+					expires: time.Now().Add(helloTimeout),
+				})
+			}
+			sentErrors := recordErrors(receiver)
+
+			data, err := sender.pingMessage(sendPingOpts{
+				msgType:  frame.RouterCtrl,
+				pingID:   newPingID(),
+				pingType: pingPongPingType,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := sender.instance.FrameBuilder().NewFrameV2(senderIP, receiverIP, frame.RouterCtrl, nil, data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(sender.instance.State().GetSession(receiverIP))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = receiver.handlePing(testWorker(t), f)
+			if err == nil {
+				t.Fatal("handled a sealed ping without keys")
+			}
+			want := 1
+			if test.pending {
+				want = 0
+			}
+			if got := sentErrors(senderIP, pingCodeErrorNoEncryptionKeys); got != want {
+				t.Fatalf("sent %d \"no encryption keys\" errors, want %d", got, want)
+			}
+		})
+	}
+}
+
 // TestPruneKeepAliveStates checks that the keepalive states of links that
 // are gone are removed, and those of current links kept, so that the worker
 // does not keep closed links.

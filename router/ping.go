@@ -103,6 +103,10 @@ func (r *Router) handlePing(w *mgr.WorkerCtx, f frame.Frame) error {
 	// Parse ping header.
 	hdr, data, err := r.parsePingMsg(f)
 	if err != nil {
+		answerErr := r.answerPingWithoutKeys(w, f, err)
+		if answerErr != nil {
+			return errors.Join(err, answerErr)
+		}
 		return err
 	}
 
@@ -281,6 +285,29 @@ func (r *Router) pingMessage(opts sendPingOpts) ([]byte, error) {
 	return msg, nil
 }
 
+// errSealedPingFromUnknownRouter is returned for a sealed ping from a router
+// that is not in the table.
+var errSealedPingFromUnknownRouter = errors.New("sealed ping from unknown router")
+
+// answerPingWithoutKeys answers a sealed ping that failed with err, as sealed
+// traffic is answered, if it failed as this router has no keys with its
+// router: see answerMissingKeys and answerUnknownSender. Without it, a router
+// that seals its pings with keys that this router lost, as on a link that
+// carries only keepalives, never learns so and never sets up new keys.
+func (r *Router) answerPingWithoutKeys(w *mgr.WorkerCtx, f frame.Frame, err error) error {
+	switch {
+	case errors.Is(err, errSealedPingFromUnknownRouter):
+		return r.answerUnknownSender(f.SrcIP())
+	case errors.Is(err, state.ErrEncryptionNotSetUp):
+		session := r.instance.State().GetSession(f.SrcIP())
+		if session == nil {
+			return r.answerUnknownSender(f.SrcIP())
+		}
+		return r.answerMissingKeys(w, f.SrcIP(), session)
+	}
+	return nil
+}
+
 func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err error) {
 	// Get (or create) session.
 	session := r.instance.State().GetSession(f.SrcIP())
@@ -290,7 +317,7 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 		// key exchange with the router, and its message is unauthenticated
 		// until it opens.
 		if f.MessageType().IsEncrypted() {
-			return nil, nil, errors.New("sealed ping from unknown router")
+			return nil, nil, errSealedPingFromUnknownRouter
 		}
 		session, err = r.sessionFromPingHeader(f)
 		if err != nil {
