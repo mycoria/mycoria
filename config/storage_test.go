@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/mycoria/mycoria/m"
 )
@@ -53,5 +53,34 @@ func TestLoadYAML(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestLoadYAMLAsWritten checks that a YAML config loads as its author wrote
+// it: text that looks like a number keeps its digits, yes is true, and a
+// UTF-8 byte order mark, which some editors write, is skipped, so that no
+// setting changes or goes missing without an error.
+func TestLoadYAMLAsWritten(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := "\ufeffrouter:\n" +
+		"  listen: [\"tcp:47369\"]\n" +
+		"  universe: u1\n" +
+		"  universeSecret: 007\n" +
+		"  autoConnect: yes\n" +
+		"system:\n" +
+		"  tunName: 0123\n"
+	err := os.WriteFile(path, []byte(data), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Router.UniverseSecret != "007" || !c.Router.AutoConnect || c.System.TunName != "0123" {
+		t.Errorf("loaded universeSecret %q, autoConnect %v, tunName %q; want 007, true, 0123",
+			c.Router.UniverseSecret, c.Router.AutoConnect, c.System.TunName)
 	}
 }

@@ -8,7 +8,7 @@ import (
 	"runtime/debug"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/peering"
