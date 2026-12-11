@@ -116,24 +116,28 @@ func TestFrameV2KnownAnswers(t *testing.T) {
 		{name: "sealed with AES-256-GCM", msgType: RouterCtrl, suite: "SolidV1", want: "020702640203004d0000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce392770cd99c332e380e376ab276a46efa9508ce0dfcae40000000000000001617070656e646978"},
 	}
 	for _, tt := range tests {
-		b := newTestBuilder()
-		f := newTestFrame(t, b, tt.msgType)
-		f.SetTTL(7)
-		f.SetFlowFlag(FlowControlFlagHoldFlow)
-		var err error
-		if tt.suite == "" {
-			f.SetSequenceTime(time.UnixMilli(1_765_000_000_000))
-			err = f.Sign(testKey())
-		} else {
-			err = f.seal(newKnownSession(t, tt.suite, testSrc, testDst), tt.msgType.IsPriority())
-		}
-		if err != nil {
-			t.Fatalf("%s: %s", tt.name, err)
-		}
-		if got := hex.EncodeToString(f.data); got != tt.want {
-			t.Errorf("%s: frame %s, want %s", tt.name, got, tt.want)
-		}
-		f.ReturnToPool()
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			b := newTestBuilder()
+			f := newTestFrame(t, b, tt.msgType)
+			f.SetTTL(7)
+			f.SetFlowFlag(FlowControlFlagHoldFlow)
+			var err error
+			if tt.suite == "" {
+				f.SetSequenceTime(time.UnixMilli(1_765_000_000_000))
+				err = f.Sign(testKey())
+			} else {
+				err = f.seal(newKnownSession(t, tt.suite, testSrc, testDst), tt.msgType.IsPriority())
+			}
+			if err != nil {
+				t.Fatalf("%s: %s", tt.name, err)
+			}
+			if got := hex.EncodeToString(f.data); got != tt.want {
+				t.Errorf("%s: frame %s, want %s", tt.name, got, tt.want)
+			}
+			f.ReturnToPool()
+		})
 	}
 }
 
@@ -394,10 +398,14 @@ func TestParseFrameV2Rejects(t *testing.T) {
 		{"unknown message type", func() []byte { d := bytes.Clone(signed.data); d[4] = 99; return d }(), ErrUnknownMessageType},
 	}
 	for _, tt := range tests {
-		_, err := b.ParseFrameV2(tt.data, nil, 0)
-		if !errors.Is(err, tt.want) {
-			t.Errorf("%s: got %v, want %v", tt.name, err, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := b.ParseFrameV2(tt.data, nil, 0)
+			if !errors.Is(err, tt.want) {
+				t.Errorf("%s: got %v, want %v", tt.name, err, tt.want)
+			}
+		})
 	}
 }
 
@@ -579,7 +587,8 @@ func (c failingCipher) Seal(_, _, _ []byte) ([]byte, uint64, error) {
 // longer open its frames; that the frame itself opens; that an ack within the
 // limit leaves the keys alone; and that a forged frame with a lagging ack,
 // which does not open, leaves them too, so that no one but the router can
-// make the receiver drop them through an ack.
+// make the receiver drop them through an ack. The steps run in order on one
+// pair of sessions.
 func TestUnsealDropsKeysWhenAckLags(t *testing.T) {
 	t.Parallel()
 
@@ -643,29 +652,34 @@ func TestSealDropsKeysThatNeedRenewal(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
+		name string
 		err  error
 		drop bool
 	}{
-		{errors.New("message too large"), false},
-		{crop.ErrLimitReached, true},
+		{"other error", errors.New("message too large"), false},
+		{"key needs renewal", crop.ErrLimitReached, true},
 	} {
-		_, sAB, _, sBA := newTestSessions(t)
-		a, b := sBA.Address().IP, sAB.Address().IP
-		enc := sAB.Encryption()
-		(&state.EncryptionSessionTestHelper{EncryptionSession: enc}).WrapCipher(false, func(c crop.SessionCipher) crop.SessionCipher {
-			return failingCipher{SessionCipher: c, err: tt.err}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, sAB, _, sBA := newTestSessions(t)
+			a, b := sBA.Address().IP, sAB.Address().IP
+			enc := sAB.Encryption()
+			(&state.EncryptionSessionTestHelper{EncryptionSession: enc}).WrapCipher(false, func(c crop.SessionCipher) crop.SessionCipher {
+				return failingCipher{SessionCipher: c, err: tt.err}
+			})
+			f, err := newTestBuilder().NewFrameV2(a, b, NetworkTraffic, nil, testData, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(sAB)
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("got %v, want %v", err, tt.err)
+			}
+			if dropped := sAB.Encryption() != enc || !enc.IsSetUp(); dropped != tt.drop {
+				t.Fatalf("%v: keys dropped %v, want %v", tt.err, dropped, tt.drop)
+			}
 		})
-		f, err := newTestBuilder().NewFrameV2(a, b, NetworkTraffic, nil, testData, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = f.Seal(sAB)
-		if !errors.Is(err, tt.err) {
-			t.Fatalf("got %v, want %v", err, tt.err)
-		}
-		if dropped := sAB.Encryption() != enc || !enc.IsSetUp(); dropped != tt.drop {
-			t.Fatalf("%v: keys dropped %v, want %v", tt.err, dropped, tt.drop)
-		}
 	}
 }
 

@@ -76,19 +76,24 @@ func TestSuiteOfKeyPairType(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
+		name    string
 		keyType crop.KeyPairType
 		want    string
 	}{
-		{crop.KeyPairTypeEd25519, classicV1},
-		{crop.LiteV1.KeyPairType(), liteV1},
-		{crop.SolidV1.KeyPairType(), solidV1},
-		{"", ""},
-		{"Ed448", ""},
+		{"ClassicV1", crop.KeyPairTypeEd25519, classicV1},
+		{"LiteV1", crop.LiteV1.KeyPairType(), liteV1},
+		{"SolidV1", crop.SolidV1.KeyPairType(), solidV1},
+		{"no type", "", ""},
+		{"type of no suite", "Ed448", ""},
 	} {
-		got, ok := SuiteOfKeyPairType(tt.keyType)
-		if got != tt.want || ok != (tt.want != "") {
-			t.Errorf("SuiteOfKeyPairType(%q) = %q, %v, want %q", tt.keyType, got, ok, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, ok := SuiteOfKeyPairType(tt.keyType)
+			if got != tt.want || ok != (tt.want != "") {
+				t.Errorf("SuiteOfKeyPairType(%q) = %q, %v, want %q", tt.keyType, got, ok, tt.want)
+			}
+		})
 	}
 }
 

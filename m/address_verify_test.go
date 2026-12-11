@@ -226,27 +226,32 @@ func TestBuildBlocksTooLarge(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
+		name string
 		hops int
 		ok   bool
 	}{
-		{hops: 86, ok: true}, // 85 labels of 3 bytes: 255 bytes.
-		{hops: 87, ok: false},
-		{hops: 99, ok: false},
+		{name: "fills the block", hops: 86, ok: true}, // 85 labels of 3 bytes: 255 bytes.
+		{name: "one hop too many", hops: 87, ok: false},
+		{name: "most hops of an announcement", hops: 99, ok: false},
 	}
 	for _, tt := range tests {
-		path := SwitchPath{Hops: make([]SwitchHop, tt.hops)}
-		for i := range path.Hops {
-			if i > 0 {
-				path.Hops[i].ReturnLabel = MaxPrivateSwitchLabel + 1
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := SwitchPath{Hops: make([]SwitchHop, tt.hops)}
+			for i := range path.Hops {
+				if i > 0 {
+					path.Hops[i].ReturnLabel = MaxPrivateSwitchLabel + 1
+				}
+				if i < tt.hops-1 {
+					path.Hops[i].ForwardLabel = MaxPrivateSwitchLabel + 1
+				}
 			}
-			if i < tt.hops-1 {
-				path.Hops[i].ForwardLabel = MaxPrivateSwitchLabel + 1
+			err := path.BuildBlocks()
+			if (err == nil) != tt.ok {
+				t.Errorf("%d hops: got %v, want ok %v", tt.hops, err, tt.ok)
 			}
-		}
-		err := path.BuildBlocks()
-		if (err == nil) != tt.ok {
-			t.Errorf("%d hops: got %v, want ok %v", tt.hops, err, tt.ok)
-		}
+		})
 	}
 }
 

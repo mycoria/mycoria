@@ -563,7 +563,8 @@ func TestSplicedServersReserveNothing(t *testing.T) {
 // triggers peering only if the link was up for minTriggerUptime, and that
 // removing a link whose setup failed, which was never listed, triggers
 // nothing, so that a router that fails each handshake, or completes it and
-// closes the link, is not dialled again at once.
+// closes the link, is not dialled again at once. The steps run in order on
+// one Peering.
 func TestRemoveLinkTriggersPeering(t *testing.T) {
 	t.Parallel()
 
@@ -611,17 +612,22 @@ func TestSetupErrorLevel(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
+		name string
 		err  error
 		want slog.Level
 	}{
-		{fmt.Errorf("peering step 1: %w", &alreadyLinkedError{router: netip.MustParseAddr("fd00::1")}), slog.LevelDebug},
-		{fmt.Errorf("peering step 1: %w", ErrHandshakeInProgress), slog.LevelDebug},
-		{ErrAlreadyLinked, slog.LevelDebug},
-		{errors.New("universe mismatch"), slog.LevelWarn},
+		{"linked to the router", fmt.Errorf("peering step 1: %w", &alreadyLinkedError{router: netip.MustParseAddr("fd00::1")}), slog.LevelDebug},
+		{"handshake in progress", fmt.Errorf("peering step 1: %w", ErrHandshakeInProgress), slog.LevelDebug},
+		{"ErrAlreadyLinked", ErrAlreadyLinked, slog.LevelDebug},
+		{"other failure", errors.New("universe mismatch"), slog.LevelWarn},
 	} {
-		if got := setupErrorLevel(test.err); got != test.want {
-			t.Errorf("%v: got %v, want %v", test.err, got, test.want)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := setupErrorLevel(test.err); got != test.want {
+				t.Errorf("%v: got %v, want %v", test.err, got, test.want)
+			}
+		})
 	}
 }
 
@@ -995,11 +1001,18 @@ func TestLinkSetupWithIdentityTypes(t *testing.T) {
 			if link.Peer() != i1.Identity().IP {
 				t.Fatalf("link to %s, want %s", link.Peer(), i1.Identity().IP)
 			}
-			for _, pair := range []struct{ router, peer instance }{{i1, i2}, {i2, i1}} {
-				session := pair.router.State().GetSession(pair.peer.Identity().IP)
-				if session == nil || session.Address().Type != kpType {
-					t.Fatalf("peer not in the table with key pair type %s", kpType)
-				}
+			for _, pair := range []struct {
+				name         string
+				router, peer instance
+			}{{"listener", i1, i2}, {"dialer", i2, i1}} {
+				t.Run(pair.name, func(t *testing.T) {
+					t.Parallel()
+
+					session := pair.router.State().GetSession(pair.peer.Identity().IP)
+					if session == nil || session.Address().Type != kpType {
+						t.Fatalf("peer not in the table with key pair type %s", kpType)
+					}
+				})
 			}
 		})
 	}

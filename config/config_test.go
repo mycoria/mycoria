@@ -107,16 +107,21 @@ func TestNetworkSize(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
+		name string
 		set  int
 		want int
 	}{
-		{0, DefaultNetworkSize},
-		{500, 500},
+		{"unset", 0, DefaultNetworkSize},
+		{"set", 500, 500},
 	} {
-		c := MakeTestConfig(Store{Router: Router{NetworkSize: test.set}})
-		if got := c.NetworkSize(); got != test.want {
-			t.Errorf("router.networkSize %d: got %d, want %d", test.set, got, test.want)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := MakeTestConfig(Store{Router: Router{NetworkSize: test.set}})
+			if got := c.NetworkSize(); got != test.want {
+				t.Errorf("router.networkSize %d: got %d, want %d", test.set, got, test.want)
+			}
+		})
 	}
 
 	_, err := Store{Router: Router{NetworkSize: -1}}.parse(true)
@@ -133,25 +138,30 @@ func TestTunMTUBounds(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
+		name string
 		mtu  int
 		want int
 	}{
-		{mtu: 0, want: DefaultTunMTU},
-		{mtu: MinTunMTU, want: MinTunMTU},
-		{mtu: MaxTunMTU, want: MaxTunMTU},
-		{mtu: MinTunMTU - 1},
-		{mtu: MaxTunMTU + 1},
-		{mtu: -1},
-		{mtu: math.MaxInt},
+		{name: "unset", mtu: 0, want: DefaultTunMTU},
+		{name: "minimum", mtu: MinTunMTU, want: MinTunMTU},
+		{name: "maximum", mtu: MaxTunMTU, want: MaxTunMTU},
+		{name: "below the minimum", mtu: MinTunMTU - 1},
+		{name: "above the maximum", mtu: MaxTunMTU + 1},
+		{name: "negative", mtu: -1},
+		{name: "largest int", mtu: math.MaxInt},
 	} {
-		c, err := Store{System: System{TunMTU: tt.mtu}}.parse(true)
-		switch {
-		case tt.want == 0 && err == nil:
-			t.Errorf("MTU %d: taken", tt.mtu)
-		case tt.want != 0 && err != nil:
-			t.Errorf("MTU %d: %v", tt.mtu, err)
-		case tt.want != 0 && c.TunMTU() != tt.want:
-			t.Errorf("MTU %d: got %d, want %d", tt.mtu, c.TunMTU(), tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c, err := Store{System: System{TunMTU: tt.mtu}}.parse(true)
+			switch {
+			case tt.want == 0 && err == nil:
+				t.Errorf("MTU %d: taken", tt.mtu)
+			case tt.want != 0 && err != nil:
+				t.Errorf("MTU %d: %v", tt.mtu, err)
+			case tt.want != 0 && c.TunMTU() != tt.want:
+				t.Errorf("MTU %d: got %d, want %d", tt.mtu, c.TunMTU(), tt.want)
+			}
+		})
 	}
 }

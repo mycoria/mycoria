@@ -15,6 +15,10 @@ import (
 
 var testRequest = "hello world"
 
+// TestProtocol checks that two routers link through a peering protocol and
+// exchange a frame, that linked peers are pinned in each other's tables, and
+// that a former peer is no longer pinned once the links close, but held for a
+// week. The steps run in order on one pair of routers.
 func TestProtocol(t *testing.T) {
 	t.Parallel()
 

@@ -39,7 +39,8 @@ var testData = []byte("The quick brown fox jumps over the lazy dog. ")
 // they set up works both ways. The dialing router offers its suites, and the
 // other picks the first of its own preference that is offered: not the
 // dialing router's first or last offer, not the first of the default
-// preference and not the suite of their Ed25519 identities.
+// preference and not the suite of their Ed25519 identities. The messages go
+// in turn both ways on one pair of link sessions.
 func TestPeeringInit(t *testing.T) {
 	t.Parallel()
 
@@ -526,15 +527,22 @@ func TestPeeringWithPostQuantumIdentities(t *testing.T) {
 				}
 			}
 
-			for _, pair := range []struct{ router, peer *Peering }{{dialer, other}, {other, dialer}} {
-				peer := pair.peer.instance.Identity()
-				session := pair.router.instance.State().GetSession(peer.IP)
-				if session == nil {
-					t.Fatalf("%s not in the table", peer.Type)
-				}
-				if session.Address().Type != peer.Type {
-					t.Fatalf("peer taken with key type %s, want %s", session.Address().Type, peer.Type)
-				}
+			for _, pair := range []struct {
+				name         string
+				router, peer *Peering
+			}{{"dialer", dialer, other}, {"other", other, dialer}} {
+				t.Run(pair.name, func(t *testing.T) {
+					t.Parallel()
+
+					peer := pair.peer.instance.Identity()
+					session := pair.router.instance.State().GetSession(peer.IP)
+					if session == nil {
+						t.Fatalf("%s not in the table", peer.Type)
+					}
+					if session.Address().Type != peer.Type {
+						t.Fatalf("peer taken with key type %s, want %s", session.Address().Type, peer.Type)
+					}
+				})
 			}
 		})
 	}

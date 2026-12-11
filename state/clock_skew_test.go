@@ -17,7 +17,8 @@ import (
 // TestClockSkewWarnsAboutRouter checks that a router whose signed frame is
 // refused for its time is warned about at most once per clockSkewWindow, and
 // routers at most once per clockSkewWarnInterval, so that neither a router
-// with a wrong clock nor routers with new identities flood the log.
+// with a wrong clock nor routers with new identities flood the log. The steps
+// run in order on one clock skew tracker.
 func TestClockSkewWarnsAboutRouter(t *testing.T) {
 	t.Parallel()
 
@@ -53,16 +54,21 @@ func TestDescribeOffset(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
+		name   string
 		offset time.Duration
 		want   string
 	}{
-		{16 * time.Minute, "16m0s before this router's clock"},
-		{-16 * time.Minute, "16m0s after this router's clock"},
-		{math.MinInt64, time.Duration(math.MaxInt64).String() + " after this router's clock"},
+		{"before", 16 * time.Minute, "16m0s before this router's clock"},
+		{"after", -16 * time.Minute, "16m0s after this router's clock"},
+		{"most negative", math.MinInt64, time.Duration(math.MaxInt64).String() + " after this router's clock"},
 	} {
-		if got := describeOffset(test.offset); got != test.want {
-			t.Errorf("describeOffset(%d) = %q, want %q", test.offset, got, test.want)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := describeOffset(test.offset); got != test.want {
+				t.Errorf("describeOffset(%d) = %q, want %q", test.offset, got, test.want)
+			}
+		})
 	}
 }
 

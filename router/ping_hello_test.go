@@ -827,20 +827,27 @@ func TestCrossingHellosSetUpTheSameKeys(t *testing.T) {
 			}
 		}
 
-		for _, dir := range []struct{ from, to *Router }{{low, high}, {high, low}} {
-			fromIP, toIP := dir.from.instance.Identity().IP, dir.to.instance.Identity().IP
-			f, err := dir.from.instance.FrameBuilder().NewFrameV2(fromIP, toIP, frame.NetworkTraffic, nil, make([]byte, 44), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = f.Seal(dir.from.instance.State().GetSession(toIP))
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = f.Unseal(dir.to.instance.State().GetSession(fromIP))
-			if err != nil {
-				t.Fatalf("lower first %v: frame from %s did not open: %v", lowerFirst, fromIP, err)
-			}
+		for _, dir := range []struct {
+			name     string
+			from, to *Router
+		}{{"low to high", low, high}, {"high to low", high, low}} {
+			t.Run(dir.name, func(t *testing.T) {
+				t.Parallel()
+
+				fromIP, toIP := dir.from.instance.Identity().IP, dir.to.instance.Identity().IP
+				f, err := dir.from.instance.FrameBuilder().NewFrameV2(fromIP, toIP, frame.NetworkTraffic, nil, make([]byte, 44), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = f.Seal(dir.from.instance.State().GetSession(toIP))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = f.Unseal(dir.to.instance.State().GetSession(fromIP))
+				if err != nil {
+					t.Fatalf("lower first %v: frame from %s did not open: %v", lowerFirst, fromIP, err)
+				}
+			})
 		}
 	}
 }

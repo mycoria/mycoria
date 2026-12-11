@@ -168,6 +168,7 @@ func TestStateRefusesFramesBeforeStart(t *testing.T) {
 
 // TestReplayCheckOrder checks that a router's signed frame is accepted once
 // and only after the latest one, so that a recorded frame cannot be replayed.
+// The steps run in order on one session.
 func TestReplayCheckOrder(t *testing.T) {
 	t.Parallel()
 
@@ -196,7 +197,7 @@ func TestReplayCheckOrder(t *testing.T) {
 // peer that delivers it, and only while it is dated as the router's latest
 // accepted frame, and not after the router was evicted, so that a peer cannot
 // replay the router's latest announcement, while the copies that other peers
-// deliver are still taken.
+// deliver are still taken. The steps run in order on one session.
 func TestFirstHopDelivery(t *testing.T) {
 	t.Parallel()
 

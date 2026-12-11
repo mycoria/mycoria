@@ -344,34 +344,39 @@ func TestSessionKnownAnswers(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
+		name    string
 		suite   string
 		purpose string
 		prio    bool
 		want    string
 	}{
-		{m.LegacySuite, framesPurpose, true, "000000017efa7f6d9d168ae622ac562a134a5b99cc32010dffa76170c08cd429690cd79958cf13f84f60ca14e8951672c85c7a5ef8eec39358a95b07f3b25cc9bb"},
-		{m.LegacySuite, framesPurpose, false, "00000001f5305d87bbb001c2b06604f177d617a339dcd945d4a9d044ff8962d7986dfa978c4af7f610e90bc74fede59b9f686a53cafcf18f88c19ee8eea3e6700a"},
-		{m.LegacySuite, linkFrames, false, "00000001acb804d96f0b136d04d7e1ca10edc091f746d188c1b70c823663c57edbb90b6bf7b85a49d1bc5f36da54bca49d8c0b151e18ee45562a5f0e9a71d1b916"},
-		{liteV1, framesPurpose, true, "0000000165fb930088b04bcbe023f917c4718c2f054f00733e32f6533f4176cfc37b154711e460ae184714a539f889c37b419cdbf1718029456a897f4c2ad0246c"},
-		{liteV1, framesPurpose, false, "00000001d35fde02c3e5c80e6ab94bb1daabf2147ae2c3b5b382e352b04f48aec165b632bd5f28b9a61ed96fb602276f29d4207b647aa4421a05771a57a02aefb1"},
-		{liteV1, linkFrames, false, "00000001bd45797aa9d30c89a2d6630f8ba2bf8c0d7d2a7b494fc3d7dd44d5b7471189d59c7bb33856e4794b73a7365302274e99fd36f6b34ae226bef100a959c7"},
-		{solidV1, framesPurpose, true, "00000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce39277044ed4e896640bda29297798b4ad9288ce0dfcae40000000000000001"},
-		{solidV1, framesPurpose, false, "000000017cec25b0ce0a9be034b3d1ecca689d37c781d6efaba4a85da6222d693ffd3fef2b7c2c1030453527d23ac63e907a56de152031d2b437e53b560dd999e49afaa02b0000000000000001"},
-		{solidV1, linkFrames, false, "0000000193d83b1af367b5a7b25f6b57501b76558099bdd1b80f21c3cb367b738373b3a816167f30f2dd10cabd99ab953c72656ffa62c8aed1541bca81e94c3383a17a769c0000000000000001"},
+		{"ClassicV1 priority frames", m.LegacySuite, framesPurpose, true, "000000017efa7f6d9d168ae622ac562a134a5b99cc32010dffa76170c08cd429690cd79958cf13f84f60ca14e8951672c85c7a5ef8eec39358a95b07f3b25cc9bb"},
+		{"ClassicV1 regular frames", m.LegacySuite, framesPurpose, false, "00000001f5305d87bbb001c2b06604f177d617a339dcd945d4a9d044ff8962d7986dfa978c4af7f610e90bc74fede59b9f686a53cafcf18f88c19ee8eea3e6700a"},
+		{"ClassicV1 link frames", m.LegacySuite, linkFrames, false, "00000001acb804d96f0b136d04d7e1ca10edc091f746d188c1b70c823663c57edbb90b6bf7b85a49d1bc5f36da54bca49d8c0b151e18ee45562a5f0e9a71d1b916"},
+		{"LiteV1 priority frames", liteV1, framesPurpose, true, "0000000165fb930088b04bcbe023f917c4718c2f054f00733e32f6533f4176cfc37b154711e460ae184714a539f889c37b419cdbf1718029456a897f4c2ad0246c"},
+		{"LiteV1 regular frames", liteV1, framesPurpose, false, "00000001d35fde02c3e5c80e6ab94bb1daabf2147ae2c3b5b382e352b04f48aec165b632bd5f28b9a61ed96fb602276f29d4207b647aa4421a05771a57a02aefb1"},
+		{"LiteV1 link frames", liteV1, linkFrames, false, "00000001bd45797aa9d30c89a2d6630f8ba2bf8c0d7d2a7b494fc3d7dd44d5b7471189d59c7bb33856e4794b73a7365302274e99fd36f6b34ae226bef100a959c7"},
+		{"SolidV1 priority frames", solidV1, framesPurpose, true, "00000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce39277044ed4e896640bda29297798b4ad9288ce0dfcae40000000000000001"},
+		{"SolidV1 regular frames", solidV1, framesPurpose, false, "000000017cec25b0ce0a9be034b3d1ecca689d37c781d6efaba4a85da6222d693ffd3fef2b7c2c1030453527d23ac63e907a56de152031d2b437e53b560dd999e49afaa02b0000000000000001"},
+		{"SolidV1 link frames", solidV1, linkFrames, false, "0000000193d83b1af367b5a7b25f6b57501b76558099bdd1b80f21c3cb367b738373b3a816167f30f2dd10cabd99ab953c72656ffa62c8aed1541bca81e94c3383a17a769c0000000000000001"},
 	} {
-		suite, _ := m.GetSuite(tc.suite)
-		keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s, err := NewEncryptionSessionWithKeys(testRouterA, testRouterB, tc.suite, tc.purpose, keyMaker)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sealed := sealTestMessage(t, s, tc.prio)
-		if got := hex.EncodeToString(sealed); got != tc.want {
-			t.Errorf("%s, %s, prio %v: sealed %s, want %s", tc.suite, tc.purpose, tc.prio, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			suite, _ := m.GetSuite(tc.suite)
+			keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewEncryptionSessionWithKeys(testRouterA, testRouterB, tc.suite, tc.purpose, keyMaker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealed := sealTestMessage(t, s, tc.prio)
+			if got := hex.EncodeToString(sealed); got != tc.want {
+				t.Errorf("%s, %s, prio %v: sealed %s, want %s", tc.suite, tc.purpose, tc.prio, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -636,17 +641,21 @@ func TestKeysFailed(t *testing.T) {
 	}
 	start := time.Now()
 	for _, tt := range tests {
-		k := &keyState{}
-		k.opened.Store(tt.opened)
-		var reports []int
-		for i, at := range tt.at {
-			if k.failed(start.Add(second(int(at)))) {
-				reports = append(reports, i)
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			k := &keyState{}
+			k.opened.Store(tt.opened)
+			var reports []int
+			for i, at := range tt.at {
+				if k.failed(start.Add(second(int(at)))) {
+					reports = append(reports, i)
+				}
 			}
-		}
-		if !slices.Equal(reports, tt.reports) {
-			t.Errorf("%s: reported at failures %v, want %v", tt.name, reports, tt.reports)
-		}
+			if !slices.Equal(reports, tt.reports) {
+				t.Errorf("%s: reported at failures %v, want %v", tt.name, reports, tt.reports)
+			}
+		})
 	}
 }
 
@@ -681,22 +690,26 @@ func TestOpenReportsKeysThatDoNotOpen(t *testing.T) {
 		{"keys that never opened", other, true},
 		{"keys that opened", receiver, false},
 	} {
-		var reported bool
-		for i := range keysFailFrames {
-			if i == keysFailFrames-1 {
-				(&EncryptionSessionTestHelper{EncryptionSession: tt.receiver}).BackdateOpenFailures(keysFailTime)
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var reported bool
+			for i := range keysFailFrames {
+				if i == keysFailFrames-1 {
+					(&EncryptionSessionTestHelper{EncryptionSession: tt.receiver}).BackdateOpenFailures(keysFailTime)
+				}
+				sealed := sealTestMessage(t, sender, false)
+				sealed[len(sealed)-1] ^= 1
+				_, err := tt.receiver.Open(false, nil, sealed, testAdditionalData)
+				if !errors.Is(err, crop.ErrDecryptionFailed) {
+					t.Fatalf("%s: got %v, want %v", tt.name, err, crop.ErrDecryptionFailed)
+				}
+				reported = reported || errors.Is(err, ErrKeysDoNotOpen)
 			}
-			sealed := sealTestMessage(t, sender, false)
-			sealed[len(sealed)-1] ^= 1
-			_, err := tt.receiver.Open(false, nil, sealed, testAdditionalData)
-			if !errors.Is(err, crop.ErrDecryptionFailed) {
-				t.Fatalf("%s: got %v, want %v", tt.name, err, crop.ErrDecryptionFailed)
+			if reported != tt.want {
+				t.Errorf("%s: reported %v, want %v", tt.name, reported, tt.want)
 			}
-			reported = reported || errors.Is(err, ErrKeysDoNotOpen)
-		}
-		if reported != tt.want {
-			t.Errorf("%s: reported %v, want %v", tt.name, reported, tt.want)
-		}
+		})
 	}
 }
 
@@ -747,19 +760,23 @@ func TestAckBehind(t *testing.T) {
 		{"older ack after a recent one", false, []uint64{10, 9}, false},
 		{"other class", true, []uint64{0}, false},
 	} {
-		client, server := newSessionPair()
-		err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		(&EncryptionSessionTestHelper{EncryptionSession: client}).SetHighestSealed(false, ackLagLimit+10)
-		var got bool
-		for _, ack := range tt.acks {
-			got = client.AckBehind(tt.prio, ack)
-		}
-		if got != tt.want {
-			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := newSessionPair()
+			err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			(&EncryptionSessionTestHelper{EncryptionSession: client}).SetHighestSealed(false, ackLagLimit+10)
+			var got bool
+			for _, ack := range tt.acks {
+				got = client.AckBehind(tt.prio, ack)
+			}
+			if got != tt.want {
+				t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+			}
+		})
 	}
 	if sessionOfA().AckBehind(false, 0) {
 		t.Error("a session without keys takes an ack as behind")
@@ -803,21 +820,25 @@ func TestChooseOffer(t *testing.T) {
 		{"too many offers", manyOffers(maxOffers + 1), []string{liteV1}, "", false},
 	}
 	for _, tt := range tests {
-		got, err := chooseOffer(tt.offers, tt.preference)
-		switch {
-		case tt.want != "":
-			if err != nil || got.Type != tt.want || string(got.Key) != "key of "+tt.want {
-				t.Errorf("%s: chose %+v, %v, want the offer of %s", tt.name, got, err, tt.want)
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := chooseOffer(tt.offers, tt.preference)
+			switch {
+			case tt.want != "":
+				if err != nil || got.Type != tt.want || string(got.Key) != "key of "+tt.want {
+					t.Errorf("%s: chose %+v, %v, want the offer of %s", tt.name, got, err, tt.want)
+				}
+			case tt.noCommon:
+				if !errors.Is(err, ErrNoCommonSuite) {
+					t.Errorf("%s: got %+v, %v, want %v", tt.name, got, err, ErrNoCommonSuite)
+				}
+			default:
+				if err == nil || errors.Is(err, ErrNoCommonSuite) {
+					t.Errorf("%s: got %+v, %v, want a refusal", tt.name, got, err)
+				}
 			}
-		case tt.noCommon:
-			if !errors.Is(err, ErrNoCommonSuite) {
-				t.Errorf("%s: got %+v, %v, want %v", tt.name, got, err, ErrNoCommonSuite)
-			}
-		default:
-			if err == nil || errors.Is(err, ErrNoCommonSuite) {
-				t.Errorf("%s: got %+v, %v, want a refusal", tt.name, got, err)
-			}
-		}
+		})
 	}
 }
 

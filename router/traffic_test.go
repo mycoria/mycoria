@@ -182,15 +182,19 @@ func TestCheckPolicyReportsOpener(t *testing.T) {
 		{"opened here", false, true},
 		{"opened there", true, false},
 	} {
-		port := uint16(1000)
-		if test.inbound {
-			port++
-		}
-		_, _, first := r.checkPolicy(w, test.inbound, key(port), 10)
-		_, _, reply := r.checkPolicy(w, !test.inbound, key(port), 10)
-		if first != test.wantFirst || reply != test.wantFirst {
-			t.Errorf("%s: opened here %v, then %v on the reply, want %v", test.name, first, reply, test.wantFirst)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			port := uint16(1000)
+			if test.inbound {
+				port++
+			}
+			_, _, first := r.checkPolicy(w, test.inbound, key(port), 10)
+			_, _, reply := r.checkPolicy(w, !test.inbound, key(port), 10)
+			if first != test.wantFirst || reply != test.wantFirst {
+				t.Errorf("%s: opened here %v, then %v on the reply, want %v", test.name, first, reply, test.wantFirst)
+			}
+		})
 	}
 }
 

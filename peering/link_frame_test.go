@@ -80,19 +80,23 @@ func TestLinkFrameKnownAnswers(t *testing.T) {
 		{liteV1, "0000004d026400000000000000000001bd45797aa9d30c89a2d6630f8ba2bf8c0d7d2a7b494fc3d7dd44d5b7471189d59c7bb33856e4794b73a736530280812c0105f6b246610e5cc00a731e22"},
 		{solidV1, "0000005902640000000000000000000193d83b1af367b5a7b25f6b57501b76558099bdd1b80f21c3cb367b738373b3a816167f30f2dd10cabd99ab953c4531b396660688496266d008e56fcf9aa17a769c0000000000000001"},
 	} {
-		suite, _ := m.GetSuite(tt.suite)
-		keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s, err := state.NewEncryptionSessionWithKeys(testRouterA, testRouterB, tt.suite, linkFramesPurpose, keyMaker)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lf := sealTestLinkFrame(t, s, testData)
-		if got := hex.EncodeToString(lf); got != tt.want {
-			t.Errorf("%s: link frame %s, want %s", tt.suite, got, tt.want)
-		}
+		t.Run(tt.suite, func(t *testing.T) {
+			t.Parallel()
+
+			suite, _ := m.GetSuite(tt.suite)
+			keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := state.NewEncryptionSessionWithKeys(testRouterA, testRouterB, tt.suite, linkFramesPurpose, keyMaker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lf := sealTestLinkFrame(t, s, testData)
+			if got := hex.EncodeToString(lf); got != tt.want {
+				t.Errorf("%s: link frame %s, want %s", tt.suite, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -325,54 +329,59 @@ func TestReadLinkFrameLength(t *testing.T) {
 	p := New(inst, nil)
 	largest := uint32(frame.MaxPooledSliceSize - FrameOverhead)
 	for _, tt := range []struct {
+		name     string
 		length   uint32
 		keys     bool
 		wantRead bool
 		wantErr  error
 	}{
-		{length: 0},
-		{length: linkLengthSize - 1},
-		{length: linkLengthSize},
-		{length: linkLengthSize + 1, wantRead: true},
-		{length: maxSetupLength, wantRead: true},
-		{length: maxSetupLength + 1, wantErr: ErrNetworkReadError},
-		{length: maxSetupLength + 1, keys: true, wantRead: true},
-		{length: largest, keys: true, wantRead: true},
-		{length: largest + 1, keys: true, wantErr: ErrNetworkReadError},
-		{length: ^uint32(0), keys: true, wantErr: ErrNetworkReadError},
+		{name: "zero", length: 0},
+		{name: "shorter than the length field", length: linkLengthSize - 1},
+		{name: "only the length field", length: linkLengthSize},
+		{name: "one byte after the length field", length: linkLengthSize + 1, wantRead: true},
+		{name: "setup maximum", length: maxSetupLength, wantRead: true},
+		{name: "over the setup maximum", length: maxSetupLength + 1, wantErr: ErrNetworkReadError},
+		{name: "over the setup maximum with keys", length: maxSetupLength + 1, keys: true, wantRead: true},
+		{name: "largest", length: largest, keys: true, wantRead: true},
+		{name: "over the largest", length: largest + 1, keys: true, wantErr: ErrNetworkReadError},
+		{name: "largest uint32", length: ^uint32(0), keys: true, wantErr: ErrNetworkReadError},
 	} {
-		c1, c2 := net.Pipe()
-		link := newLinkBase(c1, nil, false, p)
-		if tt.keys {
-			link.encSession, _ = newTestLinkSessions(t, solidV1)
-		}
-		// Send the whole link frame where it fits a pooled slice, so that a
-		// link frame read past a bound shows as read rather than as a
-		// reader waiting for more; then close, so that no reader waits.
-		size := linkLengthSize
-		if tt.length > linkLengthSize && tt.length <= largest+1 {
-			size = int(tt.length)
-		}
-		sent := bytes.Repeat([]byte{0x55}, size)
-		m.PutUint32(sent, tt.length)
-		go func() {
-			_, _ = c2.Write(sent)
-			_ = c2.Close()
-		}()
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-		data, err := link.readLengthAndData(inst.FrameBuilder())
-		_ = c1.Close()
-		_ = c2.Close()
-		switch {
-		case tt.wantRead && err != nil:
-			t.Fatalf("length %d, keys %v: %s", tt.length, tt.keys, err)
-		case tt.wantRead && (!bytes.Equal(data, sent) || cap(data) < len(data)+FrameOverhead):
-			t.Fatalf("length %d, keys %v: read %d bytes with room for %d", tt.length, tt.keys, len(data), cap(data)-len(data))
-		case !tt.wantRead && err == nil:
-			t.Fatalf("length %d, keys %v: read", tt.length, tt.keys)
-		case tt.wantErr != nil && !errors.Is(err, tt.wantErr):
-			t.Fatalf("length %d, keys %v: got %v, want %v", tt.length, tt.keys, err, tt.wantErr)
-		}
+			c1, c2 := net.Pipe()
+			link := newLinkBase(c1, nil, false, p)
+			if tt.keys {
+				link.encSession, _ = newTestLinkSessions(t, solidV1)
+			}
+			// Send the whole link frame where it fits a pooled slice, so that a
+			// link frame read past a bound shows as read rather than as a
+			// reader waiting for more; then close, so that no reader waits.
+			size := linkLengthSize
+			if tt.length > linkLengthSize && tt.length <= largest+1 {
+				size = int(tt.length)
+			}
+			sent := bytes.Repeat([]byte{0x55}, size)
+			m.PutUint32(sent, tt.length)
+			go func() {
+				_, _ = c2.Write(sent)
+				_ = c2.Close()
+			}()
+
+			data, err := link.readLengthAndData(inst.FrameBuilder())
+			_ = c1.Close()
+			_ = c2.Close()
+			switch {
+			case tt.wantRead && err != nil:
+				t.Fatalf("length %d, keys %v: %s", tt.length, tt.keys, err)
+			case tt.wantRead && (!bytes.Equal(data, sent) || cap(data) < len(data)+FrameOverhead):
+				t.Fatalf("length %d, keys %v: read %d bytes with room for %d", tt.length, tt.keys, len(data), cap(data)-len(data))
+			case !tt.wantRead && err == nil:
+				t.Fatalf("length %d, keys %v: read", tt.length, tt.keys)
+			case tt.wantErr != nil && !errors.Is(err, tt.wantErr):
+				t.Fatalf("length %d, keys %v: got %v, want %v", tt.length, tt.keys, err, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -381,7 +390,8 @@ func TestReadLinkFrameLength(t *testing.T) {
 // error: a read that breaks off, a link frame that does not open, and a frame
 // that does not parse, opened or plain. Otherwise every invalid link frame
 // that a peer sends costs a new slice of up to 256 KiB, and the plaintext of
-// one that opened stays in memory until the garbage collector frees it.
+// one that opened stays in memory until the garbage collector frees it. The
+// cases run in order on one frame builder, whose pool they check.
 func TestReadFrameReturnsPooledSlice(t *testing.T) {
 	t.Parallel()
 
@@ -461,40 +471,45 @@ func TestLinkClosesWhenKeysNeedRenewal(t *testing.T) {
 	inst := getTestInstance(t, config.MakeTestConfig(config.Store{}))
 	p := New(inst, nil)
 	for _, tt := range []struct {
+		name  string
 		err   error
 		close bool
 	}{
-		{errors.New("message too large"), false},
-		{crop.ErrLimitReached, true},
+		{"other error", errors.New("message too large"), false},
+		{"key needs renewal", crop.ErrLimitReached, true},
 	} {
-		c1, c2 := net.Pipe()
-		link := newLinkBase(c1, nil, true, p)
-		client, _ := newTestLinkSessions(t, m.LegacySuite)
-		(&state.EncryptionSessionTestHelper{EncryptionSession: client}).WrapCipher(false, func(c crop.SessionCipher) crop.SessionCipher {
-			return failingCipher{SessionCipher: c, err: tt.err}
-		})
-		link.encSession = client
-		p.mgr.Go("link writer", link.writer)
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-		f, err := inst.FrameBuilder().NewFrameV2(testRouterA, testRouterB, frame.RouterPing, nil, testData, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = link.Send(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-link.closed:
-			if !tt.close {
-				t.Fatalf("%v: link closed", tt.err)
+			c1, c2 := net.Pipe()
+			link := newLinkBase(c1, nil, true, p)
+			client, _ := newTestLinkSessions(t, m.LegacySuite)
+			(&state.EncryptionSessionTestHelper{EncryptionSession: client}).WrapCipher(false, func(c crop.SessionCipher) crop.SessionCipher {
+				return failingCipher{SessionCipher: c, err: tt.err}
+			})
+			link.encSession = client
+			p.mgr.Go("link writer", link.writer)
+
+			f, err := inst.FrameBuilder().NewFrameV2(testRouterA, testRouterB, frame.RouterPing, nil, testData, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-		case <-time.After(200 * time.Millisecond):
-			if tt.close {
-				t.Fatalf("%v: link not closed", tt.err)
+			err = link.Send(f)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		link.Close(nil)
-		_ = c2.Close()
+			select {
+			case <-link.closed:
+				if !tt.close {
+					t.Fatalf("%v: link closed", tt.err)
+				}
+			case <-time.After(200 * time.Millisecond):
+				if tt.close {
+					t.Fatalf("%v: link not closed", tt.err)
+				}
+			}
+			link.Close(nil)
+			_ = c2.Close()
+		})
 	}
 }

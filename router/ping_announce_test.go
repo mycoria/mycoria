@@ -454,6 +454,7 @@ func (l testLink) Latency() uint16            { return 1 }
 // announcement once per peer that delivers it, so that a peer cannot make it
 // verify, sign and forward the origin's latest announcement again by
 // replaying it, while the copies that other peers deliver are still handled.
+// The steps run in order on one receiving router.
 func TestAnnouncementReplayFromPeer(t *testing.T) {
 	t.Parallel()
 

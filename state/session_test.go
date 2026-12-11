@@ -42,14 +42,18 @@ func TestReceiveTracker(t *testing.T) {
 		{name: "older than the window", seqs: append(seqs(1, 100, 1), 30), wantAck: 100, wantRate: 100},
 	}
 	for _, tt := range tests {
-		rt := &receiveTracker{received: fullReceived}
-		for _, seq := range tt.seqs {
-			rt.record(seq)
-		}
-		ack, rate := rt.ack()
-		if ack != tt.wantAck || rate != tt.wantRate {
-			t.Errorf("%s: ack %d, rate %d; want %d, %d", tt.name, ack, rate, tt.wantAck, tt.wantRate)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &receiveTracker{received: fullReceived}
+			for _, seq := range tt.seqs {
+				rt.record(seq)
+			}
+			ack, rate := rt.ack()
+			if ack != tt.wantAck || rate != tt.wantRate {
+				t.Errorf("%s: ack %d, rate %d; want %d, %d", tt.name, ack, rate, tt.wantAck, tt.wantRate)
+			}
+		})
 	}
 }
 

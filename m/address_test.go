@@ -87,6 +87,8 @@ func TestOldAddresses(t *testing.T) {
 
 	for name, storedAddr := range oldAddresses {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			addr, err := AddressFromStorage(storedAddr)
 			if err != nil {
 				t.Fatal(err)
