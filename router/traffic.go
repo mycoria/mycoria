@@ -115,24 +115,16 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 	return nil
 }
 
-// answerUnknownSender answers a sealed frame from src, which has no entry in
-// the router table, with "no encryption keys". A router that this router
-// forgot, as after a restart, may still send with the keys that they set up
-// before, and never drop them while it sends; the error makes it set up new
-// ones. It sends none while a hello to src is pending, whose response sets
-// them up, and none if src has an entry after the hello: a response handled
-// since added it, and set up the keys that the frame may use.
 // answerMissingKeys answers a sealed frame of the router src, whose session
-// this is, that did not open as this router has no keys with it, with a "no
-// encryption keys"
-// error, so that the router drops the keys that it seals with and the next
-// frame between the routers sets up new ones. A router that answered a hello
-// may send frames with the new keys before its response arrives or while it
-// is handled. Answering those with "no encryption keys" would make it drop
-// the keys that the response sets up. Check the keys after the hello, as the
-// response can set them up after Unseal and end the hello before the check.
-// If the response is lost, this router drops the frames until the hello times
-// out, as it cannot send to the router before then either.
+// this is, that did not open as this router has no keys with it, with "no
+// encryption keys", so that the router drops the keys that it seals with and
+// the next frame between the routers sets up new ones. A router that answered
+// a hello may send frames with the new keys before its response arrives or
+// while it is handled. Answering those with "no encryption keys" would make
+// it drop the keys that the response sets up. Check the keys after the hello,
+// as the response can set them up after Unseal and end the hello before the
+// check. If the response is lost, this router drops the frames until the
+// hello times out, as it cannot send to the router before then either.
 func (r *Router) answerMissingKeys(w *mgr.WorkerCtx, src netip.Addr, session *state.Session) error {
 	if r.HelloPing.pending(src) || session.Encryption().IsSetUp() {
 		w.Debug(
@@ -148,6 +140,13 @@ func (r *Router) answerMissingKeys(w *mgr.WorkerCtx, src netip.Addr, session *st
 	return nil
 }
 
+// answerUnknownSender answers a sealed frame from src, which has no entry in
+// the router table, with "no encryption keys". A router that this router
+// forgot, as after a restart, may still send with the keys that they set up
+// before, and never drop them while it sends; the error makes it set up new
+// ones. It sends none while a hello to src is pending, whose response sets
+// them up, and none if src has an entry after the hello: a response handled
+// since added it, and set up the keys that the frame may use.
 func (r *Router) answerUnknownSender(src netip.Addr) error {
 	if r.HelloPing.pending(src) || r.instance.State().GetSession(src) != nil {
 		return nil
