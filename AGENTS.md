@@ -204,8 +204,12 @@ Other nodes run older releases, and routers keep their config and state across u
   gets a test that feeds it the attack: the short frame, the forged signature, the unknown
   hash name, the replay.
 - Use table-driven subtests, and call `t.Parallel()` in every test and subtest that does not
-  change process-wide state. Tests need no root, no network and no TUN device: peering tests
-  connect through pipes (`NewConnectedPipeStacks`).
+  change process-wide state. A table whose cases are steps in order on one shared object,
+  such as a replay window, a session pair or a builder whose pool the test checks, stays a
+  plain loop: running such steps as parallel subtests would make them race or test nothing.
+  Its test's doc comment says so, e.g. "The steps run in order on one session." Tests need
+  no root, no network and no TUN device: peering tests connect through pipes
+  (`NewConnectedPipeStacks`).
 - New tests use only the standard library's `testing` package; the older tests that use
   testify's `assert` move to it when they change.
 - A test's doc comment states the invariant it guards and the failure it prevents, in the
