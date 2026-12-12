@@ -149,9 +149,19 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Domain mappings resolve through the DNS server, which runs on the TUN
+	// device that system.disableTun leaves out.
+	dnsServer := d.instance.DNS()
+	if dnsServer == nil {
+		data.StatusCode = http.StatusServiceUnavailable
+		data.Error = "Domain mappings need the TUN device, which system.disableTun turns off."
+		d.render(w, r, "mapping-open", data)
+		return
+	}
+
 	// Check if domain is used somewhere else already.
 	// Check source.
-	mappedRouter, lookupSource := d.instance.DNS().Lookup(data.MapDomainCleaned)
+	mappedRouter, lookupSource := dnsServer.Lookup(data.MapDomainCleaned)
 	switch lookupSource {
 	case dns.SourceNone:
 		// Continue without previously mapped router.
