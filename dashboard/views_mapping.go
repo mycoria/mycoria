@@ -97,6 +97,11 @@ func (d *Dashboard) mappingsManage(w http.ResponseWriter, r *http.Request) {
 	d.mappingsPage(w, r)
 }
 
+// mappingOpenTemplate is the page that opens a domain mapping.
+const mappingOpenTemplate = "mapping-open"
+
+// openMappingData is the data of the page that opens a domain mapping. Error
+// pages leave RequestToken nil, and the page shows no form then.
 type openMappingData struct {
 	*RequestToken
 
@@ -105,9 +110,8 @@ type openMappingData struct {
 	MapRouter        string
 	MappedRouter     string
 
-	StatusCode int
-	Error      string
-	Warning    string
+	Error   string
+	Warning string
 }
 
 func (d *Dashboard) mappingManualOpen(w http.ResponseWriter, r *http.Request) {
@@ -126,16 +130,14 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 
 	// Check domain.
 	if !strings.HasSuffix(data.MapDomain, config.DefaultDotTLD) {
-		data.StatusCode = http.StatusBadRequest
 		data.Error = "Invalid domain. Must end with .myco"
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusBadRequest, data)
 		return
 	}
 	cleanedDomain, ok := config.CleanDomain(data.MapDomain)
 	if !ok {
-		data.StatusCode = http.StatusBadRequest
 		data.Error = "Invalid domain."
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusBadRequest, data)
 		return
 	}
 	data.MapDomainCleaned = cleanedDomain
@@ -143,9 +145,8 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 	// Check router IP.
 	routerIP, err := netip.ParseAddr(data.MapRouter)
 	if err != nil || !m.RoutingAddressPrefix.Contains(routerIP) {
-		data.StatusCode = http.StatusBadRequest
 		data.Error = "Invalid Mycoria router address."
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusBadRequest, data)
 		return
 	}
 
@@ -153,9 +154,8 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 	// device that system.disableTun leaves out.
 	dnsServer := d.instance.DNS()
 	if dnsServer == nil {
-		data.StatusCode = http.StatusServiceUnavailable
 		data.Error = "Domain mappings need the TUN device, which system.disableTun turns off."
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusServiceUnavailable, data)
 		return
 	}
 
@@ -167,19 +167,19 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 		// Continue without previously mapped router.
 	case dns.SourceInternal:
 		data.Error = "Domain is reserved for internal use."
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusConflict, data)
 		return
 	case dns.SourceResolveConfig:
 		data.Error = "Domain is already used by resolve configuration."
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusConflict, data)
 		return
 	case dns.SourceForbidden:
 		data.Error = "Domain can have dangerous side-effects and may not be used."
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusForbidden, data)
 		return
 	case dns.SourceFriend:
 		data.Error = "Domain is already used by configured friend."
-		d.render(w, r, "mapping-open", data)
+		d.renderStatus(w, r, mappingOpenTemplate, http.StatusConflict, data)
 		return
 	case dns.SourceMapping:
 		if routerIP == mappedRouter {
@@ -201,7 +201,7 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data.RequestToken = rToken
-	d.render(w, r, "mapping-open", data)
+	d.render(w, r, mappingOpenTemplate, data)
 }
 
 func (d *Dashboard) mappingOpenSet(w http.ResponseWriter, r *http.Request) {

@@ -21,6 +21,7 @@
   </div>
   {{ end }}
 
+  {{ if .Page.RequestToken }}
   <div>
     <form action="" method="POST">
       <!-- Hidden Fields -->
@@ -34,8 +35,9 @@
       </button>
     </form>
   </div>
+  {{ end }}
   
-  {{ if ne .Page.MapDomain .Page.MapDomainCleaned }}
+  {{ if and .Page.MapDomainCleaned (ne .Page.MapDomain .Page.MapDomainCleaned) }}
   <div class="d-flex justify-content-center">
     <div class="alert alert-info my-5 bg-transparent text-body-emphasis" role="alert">
       <strong>{{ .Page.MapDomain }}</strong>

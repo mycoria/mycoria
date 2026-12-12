@@ -15,39 +15,49 @@ import (
 	"github.com/mycoria/mycoria/router"
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/storage"
+	"github.com/mycoria/mycoria/tun"
 )
 
-// tunlessInstance is an instance with system.disableTun: it has no DNS
-// server, and no other modules that the tests need.
-type tunlessInstance struct {
+// acceptHTML and acceptText are the Accept headers of the requests for a page
+// as HTML and as text.
+const (
+	acceptHTML = "text/html"
+	acceptText = "text/plain"
+)
+
+// testInstance is an instance with only a config, an identity and, unless
+// it stands for one with system.disableTun, a DNS server.
+type testInstance struct {
 	config   *config.Config
 	identity *m.Address
+	dns      *dns.Server
 }
 
-func (i *tunlessInstance) Version() string           { return "test" }
-func (i *tunlessInstance) Config() *config.Config    { return i.config }
-func (i *tunlessInstance) Identity() *m.Address      { return i.identity }
-func (i *tunlessInstance) Storage() storage.Storage  { return nil }
-func (i *tunlessInstance) State() *state.State       { return nil }
-func (i *tunlessInstance) API() *httpapi.API         { return nil }
-func (i *tunlessInstance) DNS() *dns.Server          { return nil }
-func (i *tunlessInstance) Router() *router.Router    { return nil }
-func (i *tunlessInstance) Peering() *peering.Peering { return nil }
+func (i *testInstance) Version() string           { return "test" }
+func (i *testInstance) Config() *config.Config    { return i.config }
+func (i *testInstance) Identity() *m.Address      { return i.identity }
+func (i *testInstance) Storage() storage.Storage  { return nil }
+func (i *testInstance) State() *state.State       { return nil }
+func (i *testInstance) API() *httpapi.API         { return nil }
+func (i *testInstance) DNS() *dns.Server          { return i.dns }
+func (i *testInstance) TunDevice() *tun.Device    { return nil }
+func (i *testInstance) Router() *router.Router    { return nil }
+func (i *testInstance) Peering() *peering.Peering { return nil }
 
-// TestMappingOpenPageWithoutTUN checks that the page that opens a domain
-// mapping says that mappings need the TUN device when system.disableTun
-// leaves out the DNS server, rather than failing on the missing server.
-func TestMappingOpenPageWithoutTUN(t *testing.T) {
+// TestMappingOpenPageErrors checks that the page that opens a domain mapping
+// answers each invalid request, and a router whose system.disableTun leaves
+// out the DNS server that mappings need, with the error, the HTTP status of
+// the error and a complete page without the form, as HTML and as text.
+func TestMappingOpenPageErrors(t *testing.T) {
 	t.Parallel()
 
 	identity, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	routerIP := m.RoutingAddressPrefix.Addr().Next().String()
 	d := &Dashboard{
 		mgr: mgr.New("dashboard"),
-		instance: &tunlessInstance{
+		instance: &testInstance{
 			config:   config.MakeTestConfig(config.Store{System: config.System{DisableTun: true}}),
 			identity: identity,
 		},
@@ -57,13 +67,130 @@ func TestMappingOpenPageWithoutTUN(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/open/test.myco/"+routerIP+"/", nil)
-	req.SetPathValue("domain", "test.myco")
-	req.SetPathValue("router", routerIP)
-	req.Header.Set("Accept", "text/html")
-	rec := httptest.NewRecorder()
-	d.mappingOpenPage(rec, req)
-	if !strings.Contains(rec.Body.String(), "Domain mappings need the TUN device") {
-		t.Errorf("page does not say that mappings need the TUN device:\n%s", rec.Body.String())
+	routerIP := m.RoutingAddressPrefix.Addr().Next().String()
+	tests := []struct {
+		name   string
+		domain string
+		router string
+		status int
+		err    string
+	}{
+		{name: "not .myco", domain: "test.com", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain. Must end with .myco"},
+		{name: "invalid domain", domain: "te st.myco", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain."},
+		{name: "invalid router", domain: "test.myco", router: "192.0.2.1", status: http.StatusBadRequest, err: "Invalid Mycoria router address."},
+		{name: "no TUN", domain: "test.myco", router: routerIP, status: http.StatusServiceUnavailable, err: "Domain mappings need the TUN device"},
+	}
+	for _, tt := range tests {
+		for _, accept := range []string{acceptHTML, acceptText} {
+			t.Run(tt.name+" "+accept, func(t *testing.T) {
+				t.Parallel()
+
+				req := httptest.NewRequest(http.MethodGet, "/open/x.myco/"+routerIP+"/", nil)
+				req.SetPathValue("domain", tt.domain)
+				req.SetPathValue("router", tt.router)
+				req.Header.Set("Accept", accept)
+				rec := httptest.NewRecorder()
+				d.mappingOpenPage(rec, req)
+
+				body := rec.Body.String()
+				if rec.Code != tt.status {
+					t.Errorf("got status %d, want %d", rec.Code, tt.status)
+				}
+				if !strings.Contains(body, "Error: "+tt.err) {
+					t.Errorf("page does not say %q:\n%s", tt.err, body)
+				}
+				if accept == acceptHTML && !strings.Contains(body, "</html>") {
+					t.Errorf("page is cut off:\n%s", body)
+				}
+				if strings.Contains(body, "<form") {
+					t.Errorf("error page has the form:\n%s", body)
+				}
+				// A domain that does not clean has no other form to show.
+				if strings.Contains(body, "internationalized") {
+					t.Errorf("error page has the note on internationalized domains:\n%s", body)
+				}
+			})
+		}
+	}
+}
+
+// TestMappingOpenPageLookup checks that the page that opens a domain mapping
+// answers a domain that the DNS server resolves otherwise with the error and
+// its HTTP status, without the form, and a new or a mapped domain with the
+// form that sets the mapping, as HTML and as text.
+func TestMappingOpenPageLookup(t *testing.T) {
+	t.Parallel()
+
+	identity, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerIP := m.RoutingAddressPrefix.Addr().Next()
+	mappedIP := routerIP.Next()
+	inst := &testInstance{
+		config: config.MakeTestConfig(config.Store{
+			FriendConfigs: []config.FriendConfig{{Name: "friend", IP: m.ExperimentsPrefix.Addr().Next().String()}},
+			ResolveConfig: map[string]string{"resolved.myco": routerIP.String()},
+		}),
+		identity: identity,
+	}
+	mappings := storage.NewMemStorage()
+	err = mappings.SaveMapping("mapped.myco", mappedIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst.dns, err = dns.New(inst, nil, mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Dashboard{mgr: mgr.New("dashboard"), instance: inst}
+	err = d.loadTemplates(templateFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		domain string
+		status int
+		text   string // What the page says, in HTML and in text.
+		form   bool   // Whether the HTML page has the form that sets the mapping.
+	}{
+		{name: "internal", domain: "router.myco", status: http.StatusConflict, text: "Error: Domain is reserved for internal use."},
+		{name: "resolve config", domain: "resolved.myco", status: http.StatusConflict, text: "Error: Domain is already used by resolve configuration."},
+		{name: "forbidden", domain: "wpad.myco", status: http.StatusForbidden, text: "Error: Domain can have dangerous side-effects"},
+		{name: "friend", domain: "friend.myco", status: http.StatusConflict, text: "Error: Domain is already used by configured friend."},
+		{name: "new", domain: "new.myco", status: http.StatusOK, text: "New: new.myco", form: true},
+		{name: "mapped", domain: "mapped.myco", status: http.StatusOK, text: "Change: mapped.myco", form: true},
+	}
+	for _, tt := range tests {
+		for _, accept := range []string{acceptHTML, acceptText} {
+			t.Run(tt.name+" "+accept, func(t *testing.T) {
+				t.Parallel()
+
+				req := httptest.NewRequest(http.MethodGet, "/open/"+tt.domain+"/"+routerIP.String()+"/", nil)
+				req.SetPathValue("domain", tt.domain)
+				req.SetPathValue("router", routerIP.String())
+				req.Header.Set("Accept", accept)
+				rec := httptest.NewRecorder()
+				d.mappingOpenPage(rec, req)
+
+				body := rec.Body.String()
+				if rec.Code != tt.status {
+					t.Errorf("got status %d, want %d", rec.Code, tt.status)
+				}
+				if !strings.Contains(body, tt.text) {
+					t.Errorf("page does not say %q:\n%s", tt.text, body)
+				}
+				html := accept == acceptHTML
+				if html && !strings.Contains(body, "</html>") {
+					t.Errorf("page is cut off:\n%s", body)
+				}
+				wantForm := html && tt.form
+				if strings.Contains(body, "<form") != wantForm {
+					t.Errorf("page has the form: %v, want %v:\n%s", !wantForm, wantForm, body)
+				}
+			})
+		}
 	}
 }
