@@ -338,22 +338,19 @@ func WriteIdentity(path string, stored m.AddressStorage, replace bool) error {
 	return nil
 }
 
-// UseStateDir sets system.statePath to state.json in the state directory dir,
-// which it creates with mode 0700 if needed, unless the config sets
-// system.statePath, which is deprecated: then it logs so and keeps it.
-func (c *Config) UseStateDir(dir string) error {
-	if c.System.StatePath != "" {
-		slog.Warn("system.statePath is deprecated: remove it to keep the state in state.json in the state directory (--state-dir)", "statePath", c.System.StatePath)
-		return nil
-	}
+// UseStateDir sets the state file to state.json in the state directory dir,
+// which it creates with mode 0700 if needed, also if the config sets the
+// deprecated system.statePath, whose folder the caller takes as dir. It
+// returns the absolute path of dir.
+func (c *Config) UseStateDir(dir string) (string, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
-		return fmt.Errorf("state directory: %w", err)
+		return "", fmt.Errorf("state directory: %w", err)
 	}
 	err = os.MkdirAll(dir, 0o700)
 	if err != nil {
-		return fmt.Errorf("create state directory: %w: pass --state-dir with a directory that the router can write to", err)
+		return "", fmt.Errorf("create state directory: %w: pass --state-dir with a directory that the router can write to", err)
 	}
 	c.System.StatePath = filepath.Join(dir, "state.json")
-	return nil
+	return dir, nil
 }

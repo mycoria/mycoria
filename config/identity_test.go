@@ -577,9 +577,10 @@ func TestWriteIdentityReplace(t *testing.T) {
 }
 
 // TestUseStateDir checks that the router keeps its state in state.json in the
-// state directory, which UseStateDir creates with mode 0700, unless the
-// deprecated system.statePath names a file, which it keeps, so that configs
-// from before state directories keep their state.
+// state directory, which UseStateDir creates with mode 0700, also if the
+// deprecated system.statePath names a file, whose folder the caller passes as
+// the state directory; and that a directory that cannot be created stops the
+// start with a hint about --state-dir.
 func TestUseStateDir(t *testing.T) {
 	t.Parallel()
 
@@ -588,9 +589,12 @@ func TestUseStateDir(t *testing.T) {
 
 		dir := filepath.Join(t.TempDir(), "state")
 		c := MakeTestConfig(Store{})
-		err := c.UseStateDir(dir)
+		got, err := c.UseStateDir(dir)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if got != dir {
+			t.Errorf("returned %s, want %s", got, dir)
 		}
 		if want := filepath.Join(dir, "state.json"); c.System.StatePath != want {
 			t.Errorf("state path %s, want %s", c.System.StatePath, want)
@@ -610,7 +614,7 @@ func TestUseStateDir(t *testing.T) {
 		parent := t.TempDir()
 		readOnlyDir(t, parent)
 		c := MakeTestConfig(Store{})
-		err := c.UseStateDir(filepath.Join(parent, "state"))
+		_, err := c.UseStateDir(filepath.Join(parent, "state"))
 		if err == nil || !strings.Contains(err.Error(), "pass --state-dir") {
 			t.Fatalf("got error %v, want one that names --state-dir", err)
 		}
@@ -620,18 +624,13 @@ func TestUseStateDir(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		set := filepath.Join(dir, "old.json")
-		c := MakeTestConfig(Store{System: System{StatePath: set}})
-		err := c.UseStateDir(filepath.Join(dir, "state"))
+		c := MakeTestConfig(Store{System: System{StatePath: filepath.Join(dir, "old", "state.json")}})
+		_, err := c.UseStateDir(filepath.Join(dir, "state"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c.System.StatePath != set {
-			t.Errorf("state path %s, want system.statePath %s", c.System.StatePath, set)
-		}
-		_, err = os.Stat(filepath.Join(dir, "state"))
-		if !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("created the state directory: %v", err)
+		if want := filepath.Join(dir, "state", "state.json"); c.System.StatePath != want {
+			t.Errorf("state path %s, want %s in the state directory", c.System.StatePath, want)
 		}
 	})
 }

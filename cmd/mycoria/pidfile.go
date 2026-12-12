@@ -1,0 +1,145 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// unknownPID is what readPID returns for a PID file without a PID.
+const unknownPID = "unknown"
+
+// errLocked is what lockFile and lockDir return when another process holds
+// the lock.
+var errLocked = errors.New("locked by another process")
+
+// stateLock keeps a second router off the router's state while it runs.
+type stateLock struct {
+	dir  *os.File // The locked state directory, on Unix; else nil.
+	file *os.File // The locked PID file.
+}
+
+// Close releases the lock.
+func (l *stateLock) Close() error {
+	err := l.file.Close()
+	if l.dir != nil {
+		err = errors.Join(err, l.dir.Close())
+	}
+	return err
+}
+
+// pidFileName is the name of the PID file in the state directory.
+const pidFileName = "mycoria.pid"
+
+// lockState locks the state directory dir and writes the process ID into its
+// PID file, mycoria.pid, so that a second router on the same state refuses
+// to start instead of overwriting the state and announcing the same address
+// twice; it also fails early if the router cannot write there. If another
+// process holds the lock, the error names the PID in the file.
+//
+// On Unix, lockState locks the directory itself as well as the PID file, so
+// that deleting the PID file, as one does with a file that looks stale,
+// cannot let a second router in; Windows keeps an open file from being
+// deleted. The locks last until Close or until the process ends, also when
+// it crashes, so that the file left behind never blocks a start: the lock,
+// not the file, tells whether a router runs. They do not keep a router with
+// the same identity off another state directory.
+func lockState(dir string) (*stateLock, error) {
+	var (
+		l       = &stateLock{}
+		pidPath = filepath.Join(dir, pidFileName)
+		openErr *fs.PathError
+		err     error
+	)
+	l.dir, err = lockDir(dir)
+	switch {
+	case errors.Is(err, errLocked):
+		return nil, lockedError(dir, readPIDFile(pidPath))
+	case errors.As(err, &openErr):
+		return nil, fmt.Errorf("lock state directory: %w: the router needs access to %s", err, dir)
+	case err != nil:
+		return nil, fmt.Errorf("lock state directory %s: %w: its file system must support file locks", dir, err)
+	}
+
+	l.file, err = os.OpenFile(pidPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		closeDir(l)
+		return nil, pidFileError(pidPath, err)
+	}
+	err = lockFile(l.file)
+	switch {
+	case errors.Is(err, errLocked):
+		pid := readPID(l.file)
+		_ = l.Close() // Only read.
+		return nil, lockedError(dir, pid)
+	case err != nil:
+		_ = l.Close() // Not written.
+		return nil, fmt.Errorf("lock PID file %s: %w: its file system must support file locks", pidPath, err)
+	}
+
+	err = l.file.Truncate(0)
+	if err == nil {
+		_, err = l.file.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+	}
+	if err != nil {
+		_ = l.Close() // Releases the locks; the write error says what failed.
+		return nil, fmt.Errorf("write PID file %s: %w: the router needs to write to %s", pidPath, err, dir)
+	}
+	return l, nil
+}
+
+// lockedError returns the error for a state directory dir that the router
+// with the process ID pid holds. It points a second router to a config
+// directory of its own too, as one with the same identity would announce the
+// same address twice.
+func lockedError(dir, pid string) error {
+	return fmt.Errorf("another router runs on the state directory %s (PID %s): stop it; "+
+		"a second router needs a config and a state directory of its own, as with --dir, so that it has an identity of its own", dir, pid)
+}
+
+// closeDir releases the lock on the state directory of l, if it holds one.
+func closeDir(l *stateLock) {
+	if l.dir != nil {
+		_ = l.dir.Close() // Only locked.
+	}
+}
+
+// pidFileError returns the error for a PID file at path that does not open,
+// with a hint for the cause.
+func pidFileError(path string, err error) error {
+	info, statErr := os.Stat(path)
+	if statErr == nil && info.IsDir() {
+		return fmt.Errorf("open PID file: %s is a directory: remove it", path)
+	}
+	return fmt.Errorf("open PID file: %w: the router needs write access to %s", err, filepath.Dir(path))
+}
+
+// readPIDFile returns the process ID in the PID file at path, or unknownPID.
+func readPIDFile(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return unknownPID
+	}
+	defer f.Close() //nolint:errcheck // Only read.
+	return readPID(f)
+}
+
+// readPID returns the process ID in the PID file f, or unknownPID if it
+// holds none, as when its router is starting.
+func readPID(f *os.File) string {
+	data, err := io.ReadAll(io.NewSectionReader(f, 0, 32))
+	if err != nil {
+		return unknownPID
+	}
+	// Print only a number: the file could hold anything.
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return unknownPID
+	}
+	return strconv.Itoa(pid)
+}

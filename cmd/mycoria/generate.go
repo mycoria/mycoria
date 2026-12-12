@@ -167,7 +167,7 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 	}
 
 	// Writes to the terminal: a failed write must not stop the command.
-	statePath := filepath.Join(stateDir, "state.json")
+	statePath := filepath.Join(stateDir, stateFileName)
 	written, err := writeNewConfig(p.configFile, suite)
 	switch {
 	case err != nil:

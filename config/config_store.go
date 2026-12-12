@@ -129,9 +129,11 @@ type System struct { //nolint:maligned
 	DisableTun bool   `json:"disableTun,omitempty" yaml:"disableTun,omitempty"`
 
 	APIListen string `json:"apiListen,omitempty" yaml:"apiListen,omitempty"`
-	// StatePath is the file in which the router keeps its state. The
-	// setting system.statePath is deprecated: without it, the router keeps
-	// its state in state.json in the state directory (--state-dir).
+	// StatePath is the file in which the router keeps its state: state.json
+	// in the state directory (--state-dir), which UseStateDir sets. The
+	// setting system.statePath is deprecated: it sets the state directory
+	// to its folder, cannot be set together with --state-dir or --dir, and
+	// must name a file called state.json.
 	StatePath string `json:"statePath,omitempty" yaml:"statePath,omitempty"`
 
 	DisableChromiumWorkaround bool `json:"disableChromiumWorkaround,omitempty" yaml:"disableChromiumWorkaround,omitempty"`

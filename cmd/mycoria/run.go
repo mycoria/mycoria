@@ -17,6 +17,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mycoria/mycoria"
+	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/m"
 )
 
 func init() {
@@ -54,12 +56,9 @@ func run(cmd *cobra.Command, args []string) error {
 	c.SetDevMode(*devMode)
 
 	// Get log level.
-	level := slog.LevelInfo
-	if logLevel != nil && *logLevel != "" {
-		// TODO: Is this really the best way to do this?
-		if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
-			return fmt.Errorf("invalid log level: %w: use debug, info, warn or error", err)
-		}
+	level, err := logLevelOf(*logLevel)
+	if err != nil {
+		return err
 	}
 
 	// Setup logging.
@@ -99,22 +98,13 @@ func run(cmd *cobra.Command, args []string) error {
 	slog.SetDefault(slog.New(logHandler))
 	slog.SetLogLoggerLevel(level)
 
-	// Load the identity and find the state.
-	identity, err := c.LoadIdentity(p.configDir, *identityFlag)
-	if err != nil {
-		return fmt.Errorf("failed to load identity: %w", err)
-	}
-	stateDir := ""
-	if c.System.StatePath == "" {
-		stateDir, err = p.stateDirOrDefault()
-		if err != nil {
-			return err
-		}
-	}
-	err = c.UseStateDir(stateDir)
+	identity, lock, err := lockStateAndLoadIdentity(c, p, *identityFlag)
 	if err != nil {
 		return err
 	}
+	// Keeps the lock referenced, and so held, until the router stopped: an
+	// unreferenced os.File is closed when it is garbage collected.
+	defer lock.Close() //nolint:errcheck // Closing only releases the lock.
 
 	// Setup up everything.
 	myco, err := mycoria.New(Version, c, identity)
@@ -203,4 +193,43 @@ func printStackTo(writer io.Writer, msg string) {
 	if err != nil {
 		slog.Error("failed to write stack trace", "err", err)
 	}
+}
+
+// logLevelOf returns the log level that --log names: info if it is empty.
+func logLevelOf(name string) (slog.Level, error) {
+	level := slog.LevelInfo
+	if name == "" {
+		return level, nil
+	}
+	err := level.UnmarshalText([]byte(name))
+	if err != nil {
+		return 0, fmt.Errorf("invalid log level: %w: use debug, info, warn or error", err)
+	}
+	return level, nil
+}
+
+// lockStateAndLoadIdentity finds the router's state directory, which the
+// config's deprecated system.statePath may set, locks it against a second
+// router, and only then loads the router's identity, so that a second router
+// on the same state stops before it changes anything, such as moving
+// router.address. The caller closes the lock when the router stopped.
+func lockStateAndLoadIdentity(c *config.Config, p paths, identityPath string) (*m.Address, io.Closer, error) {
+	stateDir, err := p.stateDirOf(c.System.StatePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	stateDir, err = c.UseStateDir(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err := lockState(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	identity, err := c.LoadIdentity(p.configDir, identityPath)
+	if err != nil {
+		_ = lock.Close() // The router does not start.
+		return nil, nil, fmt.Errorf("failed to load identity: %w", err)
+	}
+	return identity, lock, nil
 }

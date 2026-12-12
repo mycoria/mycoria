@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -116,7 +115,7 @@ func TestWriteGenerated(t *testing.T) {
 	if id := loadIdentity(); id.IP != first.IP {
 		t.Fatalf("loaded %s, want %s", id.IP, first.IP)
 	}
-	if runtime.GOOS != "windows" {
+	if !onWindows {
 		for path, want := range map[string]os.FileMode{
 			identityPath: 0o600, p.configFile: 0o600, p.configDir: 0o700, stateDir: 0o700,
 		} {
@@ -525,26 +524,5 @@ func TestPathDefaults(t *testing.T) {
 	_, err = paths{configDir: "c"}.stateDirOrDefault()
 	if err == nil || !strings.Contains(err.Error(), "set --state-dir") || strings.Contains(err.Error(), "--dir") {
 		t.Errorf("got error %v without a home directory, want one that names only --state-dir", err)
-	}
-}
-
-// readOnlyDir makes dir read-only until the test ends, or skips the test
-// where that does not keep it from writing into dir, as for root or on
-// Windows.
-func readOnlyDir(t *testing.T, dir string) {
-	t.Helper()
-
-	err := os.Chmod(dir, 0o500) //nolint:gosec // A directory needs the execute bit to be read.
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(dir, 0o700) //nolint:gosec // Lets t.TempDir remove it; a failure shows there.
-	})
-	probe := filepath.Join(dir, "probe")
-	err = os.WriteFile(probe, nil, 0o600)
-	if err == nil {
-		_ = os.Remove(probe) // Only a probe.
-		t.Skip("a read-only directory is writable here")
 	}
 }

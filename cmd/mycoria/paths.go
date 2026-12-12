@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 
@@ -76,6 +77,39 @@ func (p paths) stateDirOrDefault() (string, error) {
 	// directory, or else withConfigDefaults found the home directory.
 	return defaultDir("state", "--state-dir")
 }
+
+// stateDirOf returns the state directory: the one that --state-dir or --dir
+// sets, else the folder of statePath, the config's deprecated
+// system.statePath, if it is set, else ~/.mycoria. A statePath together with
+// a directory flag is an error, as is one whose file is not named
+// state.json, the state directory's state file, as the router would start
+// without its state, such as its domain mappings, and leave it behind.
+func (p paths) stateDirOf(statePath string) (string, error) {
+	switch {
+	case statePath == "":
+		return p.stateDirOrDefault()
+	case p.stateDir != "":
+		hint := "remove system.statePath from the config"
+		target := filepath.Join(p.stateDir, stateFileName)
+		abs, err := filepath.Abs(target)
+		if err != nil || abs != filepath.Clean(statePath) {
+			hint += fmt.Sprintf(", and to keep the router's state, such as its domain mappings, move %s to %s first", statePath, target)
+		}
+		return "", fmt.Errorf("system.statePath %s and --state-dir or --dir both set the state directory: %s", statePath, hint)
+	case filepath.Base(statePath) != stateFileName:
+		// Not a rename in place: another router's statePath may name
+		// state.json in the same folder.
+		return "", fmt.Errorf("system.statePath %s: the router keeps its state in %s in the state directory: "+
+			"move the file to %s in a directory of its own, and replace system.statePath with --state-dir and that directory",
+			statePath, stateFileName, stateFileName)
+	}
+	dir := filepath.Dir(statePath)
+	slog.Warn("system.statePath is deprecated: it sets the state directory to "+dir+": remove it from the config and pass --state-dir "+dir, "statePath", statePath)
+	return dir, nil
+}
+
+// stateFileName is the name of the state file in the state directory.
+const stateFileName = "state.json"
 
 // loadConfig loads the config file of the paths; if there is none, the error
 // names the command that generates one.
