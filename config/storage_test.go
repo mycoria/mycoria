@@ -3,12 +3,35 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
 
 	"github.com/mycoria/mycoria/m"
 )
+
+// TestLoadConfigUnknownType checks that a config file of a type that
+// LoadConfig does not read fails with an error that names the file and the
+// types it reads.
+func TestLoadConfigUnknownType(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "mycoria.conf")
+	err := os.WriteFile(path, []byte("router: {}\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadConfig(path)
+	if err == nil {
+		t.Fatal("loaded")
+	}
+	for _, named := range []string{path, ".yaml"} {
+		if !strings.Contains(err.Error(), named) {
+			t.Errorf("error %q does not name %q", err, named)
+		}
+	}
+}
 
 // TestLoadYAML checks that a config with the router's address, of every
 // suite's identity type, marshals to YAML, as the dashboard shows it, and

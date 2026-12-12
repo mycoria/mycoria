@@ -17,7 +17,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mycoria/mycoria"
-	"github.com/mycoria/mycoria/config"
 )
 
 func init() {
@@ -34,9 +33,21 @@ var (
 )
 
 func run(cmd *cobra.Command, args []string) error {
-	c, err := config.LoadConfig(*configFile)
+	// Every error from here on carries its own hint, which the usage would
+	// hide.
+	cmd.SilenceUsage = true
+
+	p, err := resolvePaths(*dirFlag, *configDirFlag, *stateDirFlag, *configFile)
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		return err
+	}
+	p, err = p.withConfigDefaults()
+	if err != nil {
+		return err
+	}
+	c, err := loadConfig(p)
+	if err != nil {
+		return err
 	}
 
 	// Modify config.
@@ -47,7 +58,7 @@ func run(cmd *cobra.Command, args []string) error {
 	if logLevel != nil && *logLevel != "" {
 		// TODO: Is this really the best way to do this?
 		if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
-			return fmt.Errorf("invalid log level: %w", err)
+			return fmt.Errorf("invalid log level: %w: use debug, info, warn or error", err)
 		}
 	}
 
@@ -88,8 +99,25 @@ func run(cmd *cobra.Command, args []string) error {
 	slog.SetDefault(slog.New(logHandler))
 	slog.SetLogLoggerLevel(level)
 
+	// Load the identity and find the state.
+	identity, err := c.LoadIdentity(p.configDir, *identityFlag)
+	if err != nil {
+		return fmt.Errorf("failed to load identity: %w", err)
+	}
+	stateDir := ""
+	if c.System.StatePath == "" {
+		stateDir, err = p.stateDirOrDefault()
+		if err != nil {
+			return err
+		}
+	}
+	err = c.UseStateDir(stateDir)
+	if err != nil {
+		return err
+	}
+
 	// Setup up everything.
-	myco, err := mycoria.New(Version, c)
+	myco, err := mycoria.New(Version, c, identity)
 	if err != nil {
 		return fmt.Errorf("failed to initialize mycoria: %w", err)
 	}
@@ -98,7 +126,7 @@ func run(cmd *cobra.Command, args []string) error {
 	slog.Info(
 		"starting mycoria",
 		"version", Version,
-		"id", c.Router.Address.IP,
+		"id", identity.IP,
 	)
 
 	// Finalize and start all workers.

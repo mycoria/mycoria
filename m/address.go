@@ -18,10 +18,11 @@ import (
 	"github.com/mycoria/crop"
 )
 
-// Default Cryptography.
-// TODO(identities): make new addresses from the key pair type of the suite
-// that the config selects for the router's identity, rather than from
-// LegacySuite's Ed25519 — waits on a config option for the identity's suite.
+// Address cryptography: AddressDigestAlg derives addresses from keys, and
+// AddressKeyToolID is the key pair type of LegacySuite's identities, of which
+// GeneratePrivacyAddress and GenerateRoutableAddress make addresses; the
+// variants whose names end in OfType make addresses of every suite's
+// identity type, as `mycoria config generate --suite` does.
 const (
 	AddressDigestAlg = crop.BLAKE3
 	AddressKeyToolID = crop.KeyPairTypeEd25519

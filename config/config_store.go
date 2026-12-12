@@ -18,8 +18,19 @@ type Store struct {
 
 // Router defines all configuration regarding the overlay network itself.
 type Router struct { //nolint:maligned
-	// Address it the identity of the router.
+	// Address is the router's identity in configs from before identity
+	// files, which makes the setting router.address deprecated: the router
+	// moves it into the identity file of its suite in the config directory
+	// when it starts. It does not start if it cannot write that file, or if
+	// the file holds another identity. See Config.LoadIdentity.
 	Address m.AddressStorage `json:"address,omitempty" yaml:"address,omitempty"`
+
+	// Suite selects the router's own identity: the file
+	// identity-<suite in lower case>.json in the config directory, which
+	// `mycoria config generate --suite <suite>` writes. If it is not set,
+	// the router uses the one identity file in the config directory. The
+	// --identity flag names an identity file instead.
+	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
 
 	// Universe holds the "universe" the router is in.
 	Universe       string `json:"universe,omitempty"       yaml:"universe,omitempty"`
@@ -79,12 +90,7 @@ type Router struct { //nolint:maligned
 	// IdentitySuites lists the suites of other routers' identities that the
 	// router accepts: it refuses routers whose identity is of another suite,
 	// and forgets them at startup. The router's own identity need not be of
-	// one of them. It is every supported suite if not set. Routers have
-	// ClassicV1 identities only, so a list without ClassicV1 accepts no
-	// router.
-	//
-	// TODO(identities): drop the note on ClassicV1 — waits on identities of
-	// the other suites.
+	// one of them. It is every supported suite if not set.
 	IdentitySuites []string `json:"identitySuites,omitempty" yaml:"identitySuites,omitempty"`
 
 	// NetworkSize is how many routers the router keeps state of, in memory
@@ -123,6 +129,9 @@ type System struct { //nolint:maligned
 	DisableTun bool   `json:"disableTun,omitempty" yaml:"disableTun,omitempty"`
 
 	APIListen string `json:"apiListen,omitempty" yaml:"apiListen,omitempty"`
+	// StatePath is the file in which the router keeps its state. The
+	// setting system.statePath is deprecated: without it, the router keeps
+	// its state in state.json in the state directory (--state-dir).
 	StatePath string `json:"statePath,omitempty" yaml:"statePath,omitempty"`
 
 	DisableChromiumWorkaround bool `json:"disableChromiumWorkaround,omitempty" yaml:"disableChromiumWorkaround,omitempty"`

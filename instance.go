@@ -44,12 +44,10 @@ type Instance struct {
 	router  *router.Router
 }
 
-// New returns a new mycoria router instance.
-func New(version string, c *config.Config) (*Instance, error) {
-	identity, err := m.AddressFromStorage(c.Router.Address)
-	if err != nil {
-		return nil, fmt.Errorf("load identity: %w", err)
-	}
+// New returns a new mycoria router instance with the identity, see
+// config.Config.LoadIdentity.
+func New(version string, c *config.Config, identity *m.Address) (*Instance, error) {
+	var err error
 
 	// Create instance to pass it to modules.
 	instance := &Instance{

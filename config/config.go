@@ -117,6 +117,12 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 	if err != nil {
 		return nil, err
 	}
+	if c.Router.Suite != "" {
+		_, ok := m.GetSuite(c.Router.Suite)
+		if !ok {
+			return nil, fmt.Errorf("router.suite: %q is not supported - use one of: %s", c.Router.Suite, strings.Join(m.SuiteNames(), ", "))
+		}
+	}
 	if c.Router.NetworkSize < 0 {
 		return nil, errors.New("router.networkSize must not be negative")
 	}

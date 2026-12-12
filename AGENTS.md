@@ -26,7 +26,7 @@ network, so what they send each other cannot change in place.
 |---|---|
 | root (`instance.go`) | `Instance`: builds the modules, then starts and stops them through `mgr.Group` |
 | `cmd/mycoria` | the CLI (`run`, `config generate`, `version`) and `build`, which sets the version |
-| `config` | the config file (`Store`, YAML or JSON) and its parsed form, `Config` |
+| `config` | the config file (`Store`, YAML or JSON) and its parsed form, `Config`; identity files (`identity.go`) |
 | `m` | the shared model: addresses and their verification (`address.go`), address ranges and geo markers, the routing table (`table.go`), switch labels, peering URLs |
 | `frame` | frames: the `FrameV2` layout, sealing and signing (`frame_v2_crypto.go`), message types, the pooled `Builder` |
 | `peering` | links to peers: listeners, the handshake (`init.go`), link encryption (`link_frame.go`) |

@@ -26,7 +26,7 @@ func LoadConfig(filename string) (*Config, error) {
 	case strings.HasSuffix(filename, ".yaml"):
 		err = yaml.Unmarshal(data, store)
 	default:
-		return nil, errors.New("unknown config file type")
+		return nil, fmt.Errorf("unknown type of config file %s: name it .yaml, .yml or .json", filename)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal %s: %w", filename, err)
