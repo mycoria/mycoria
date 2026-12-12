@@ -24,9 +24,11 @@ import (
 func init() {
 	configCmd.AddCommand(generateCmd)
 	generateCmd.Flags().StringVar(&generateSuite, "suite", m.DefaultSuite,
-		"set the suite of the identity to generate: "+strings.Join(m.SuiteNames(), ", "))
+		"set the suite of the identity to generate: "+strings.Join(m.SuiteNames(), ", ")+
+			"; without it, and without --identity and --replace, the suite of the one identity file in the config directory, if there is one")
 	generateCmd.Flags().BoolVar(&generateReplace, "replace", false,
-		"replace an existing identity file of the suite, which deletes its private key and with it the router's address")
+		"replace an existing identity file, which deletes its private key and with it the router's address: the file that --identity names, whatever its suite, "+
+			"else the one of the suite that --suite sets; without --suite, that is the default suite, also if the config directory holds an identity of another suite, which it leaves")
 }
 
 var (
@@ -35,6 +37,7 @@ var (
 		Long: "Generate a new identity of a suite (--suite), and a config if there is none. " +
 			"Writes the identity into identity-<suite>.json in the config directory (--config-dir, or --dir; default ~/.mycoria), or into the file that --identity names, " +
 			"and the config into config.yaml there unless it exists, and creates the config and the state directory. " +
+			"Without --suite, --identity and --replace, the suite is that of the one identity file in the config directory, if there is one, so that the router keeps its address. " +
 			"Refuses to replace an identity file unless --replace is given, as it holds the private key of the router's address; " +
 			"if the identity file exists and the config does not, writes only the config. " +
 			"Does not read an existing config: if its router.address holds another identity of the suite, the router refuses to start until one of them is removed. " +
@@ -72,9 +75,19 @@ func generate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	suiteName := generateSuite
+	// Only to keep an identity: --replace generates a new one, of the
+	// default suite unless --suite names another.
+	if !cmd.Flags().Changed("suite") && *identityFlag == "" && !generateReplace {
+		suiteName, err = suiteOfConfigDir(p.configDir)
+		if err != nil {
+			return err
+		}
+		suite, _ = m.GetSuite(suiteName) // A name of m.SuiteNames.
+	}
 	identityPath := *identityFlag
 	if identityPath == "" {
-		identityPath = config.IdentityFile(p.configDir, generateSuite)
+		identityPath = config.IdentityFile(p.configDir, suiteName)
 	}
 
 	// Refuse what writeGenerated refuses before the slow parts.
@@ -83,13 +96,23 @@ func generate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	keep, err := keepIdentity(identityPath, p.configFile, generateReplace)
+	configDirSuite := ""
+	if *identityFlag == "" {
+		configDirSuite = suiteName
+	}
+	keep, err := keepIdentity(identityPath, p.configFile, configDirSuite, generateReplace)
 	switch {
 	case err != nil:
 		return err
 	case keep:
-		// Write only the config, without the slow parts.
-		return writeGenerated(os.Stdout, p, stateDir, identityPath, generateSuite, nil, false)
+		// Write only the config, without the slow parts. A kept file that
+		// --identity names may hold an identity of any suite: without
+		// --suite, the config leaves router.suite out, so that the router
+		// uses the file whatever its suite.
+		if *identityFlag != "" && !cmd.Flags().Changed("suite") {
+			suiteName = ""
+		}
+		return writeGenerated(os.Stdout, p, stateDir, identityPath, suiteName, nil, false)
 	}
 
 	var (
@@ -120,15 +143,43 @@ func generate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to generate address: %w", err)
 	}
 
-	return writeGenerated(os.Stdout, p, stateDir, identityPath, generateSuite, addr, generateReplace)
+	return writeGenerated(os.Stdout, p, stateDir, identityPath, suiteName, addr, generateReplace)
+}
+
+// suiteOfConfigDir returns the suite of the identity that generate writes
+// when --suite, --identity and --replace are not given: the suite of the one identity
+// file in the config directory dir, so that generate keeps a router's
+// identity of another suite than the default, such as the ClassicV1 identity
+// of a router whose config held it, instead of giving the router a new
+// address; else m.DefaultSuite. With several identity files, it fails with a
+// hint to pass --suite.
+func suiteOfConfigDir(dir string) (string, error) {
+	var found []string
+	for _, suite := range m.SuiteNames() {
+		_, err := os.Lstat(config.IdentityFile(dir, suite))
+		if err == nil {
+			found = append(found, suite)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return m.DefaultSuite, nil
+	case 1:
+		return found[0], nil
+	default:
+		return "", fmt.Errorf("the config directory %s holds identities of %s: pass --suite with the suite of the one to keep, or of a new one",
+			dir, strings.Join(found, ", "))
+	}
 }
 
 // keepIdentity reports whether generate keeps the identity file at
 // identityPath and writes only the config: if the identity file exists, the
 // config file does not, and replace is not set. If both exist and replace is
 // not set, it returns the error for an existing identity, before the slow
-// parts of generate.
-func keepIdentity(identityPath, configFile string, replace bool) (bool, error) {
+// parts of generate; configDirSuite is the suite of identityPath if it is
+// the config directory's identity file of that suite, see
+// identityExistsError.
+func keepIdentity(identityPath, configFile, configDirSuite string, replace bool) (bool, error) {
 	if replace {
 		return false, nil
 	}
@@ -138,7 +189,7 @@ func keepIdentity(identityPath, configFile string, replace bool) (bool, error) {
 	}
 	_, err = os.Lstat(configFile)
 	if err == nil {
-		return false, identityExistsError(identityPath)
+		return false, identityExistsError(identityPath, configDirSuite)
 	}
 	return true, nil
 }
@@ -151,8 +202,10 @@ func keepIdentity(identityPath, configFile string, replace bool) (bool, error) {
 //
 // If addr is nil, it keeps the identity file at identityPath, which exists,
 // and writes only the config, with router.suite set to the suite, which the
-// router checks against the identity when it starts; it refuses with the
-// error for an existing identity if the config exists too.
+// router checks against the identity when it starts, or without
+// router.suite if the suite is empty, as for a file that --identity names;
+// it refuses with the error for an existing identity if the config exists
+// too.
 //
 // It does not read a config that it keeps. It refuses to write a new config
 // file whose name does not end in .yaml or .yml, before it writes anything,
@@ -167,6 +220,10 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 
 	// The directory flags do not move an identity file that --identity names.
 	fromFlag := identityPath != config.IdentityFile(p.configDir, suite)
+	configDirSuite := suite
+	if fromFlag {
+		configDirSuite = ""
+	}
 	identityHint := writeHint
 	if fromFlag {
 		identityHint = "run as a user who can write there, or pass another file with --identity"
@@ -189,7 +246,7 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 	case err != nil:
 		return err
 	case !written && addr == nil:
-		return identityExistsError(identityPath)
+		return identityExistsError(identityPath, configDirSuite)
 	case written:
 		_, _ = fmt.Fprintf(w, "Wrote the config to %s\n", p.configFile)
 	default:
@@ -199,10 +256,13 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 	}
 
 	if addr == nil {
-		_, _ = fmt.Fprintf(w, "Kept the identity file %s: pass --replace to replace it\n", identityPath)
+		_, _ = fmt.Fprintf(w, "Kept the identity file %s: pass %s to replace it\n", identityPath, replaceFlags(configDirSuite))
 	} else {
 		err = writeIdentity(identityPath, addr, replace, identityHint)
-		if err != nil {
+		switch {
+		case errors.Is(err, fs.ErrExist):
+			return identityExistsError(identityPath, configDirSuite)
+		case err != nil:
 			return err
 		}
 		_, _ = fmt.Fprintf(w, "Wrote the %s identity of %s to %s (private key, mode 0600)\n", suite, addr.IP, identityPath)
@@ -214,7 +274,8 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 	case written:
 		_, _ = fmt.Fprintf(w, "The router keeps its state in %s\n", statePath)
 	case p.stateDir != "":
-		_, _ = fmt.Fprintf(w, "The router keeps its state in %s; remove system.statePath from the config if it sets it\n", statePath)
+		_, _ = fmt.Fprintf(w, "The router keeps its state in %s; if the config sets system.statePath, "+
+			"move the file that it names to %s, unless it names that file already, to keep the router's state, such as its domain mappings, then remove system.statePath\n", statePath, statePath)
 	default:
 		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, unless the config sets system.statePath, whose folder is then the state directory\n", statePath)
 	}
@@ -225,8 +286,9 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 }
 
 // writeIdentity writes the identity addr into the identity file at path,
-// replacing an existing one only if replace is set; if it fails, the error
-// ends in hint.
+// replacing an existing one only if replace is set; if the file exists and
+// replace is not set, the error wraps fs.ErrExist, and any other error ends
+// in hint.
 func writeIdentity(path string, addr *m.Address, replace bool, hint string) error {
 	stored, err := addr.Store()
 	if err != nil {
@@ -235,7 +297,7 @@ func writeIdentity(path string, addr *m.Address, replace bool, hint string) erro
 	err = config.WriteIdentity(path, stored, replace)
 	switch {
 	case errors.Is(err, fs.ErrExist):
-		return identityExistsError(path)
+		return err
 	case err != nil:
 		return fmt.Errorf("%w: %s; the config is kept, so run this command again", err, hint)
 	}
@@ -283,9 +345,28 @@ func checkConfigName(path string) error {
 }
 
 // identityExistsError returns the error for an identity file at path that
-// generate would replace without --replace.
-func identityExistsError(path string) error {
-	return fmt.Errorf("identity file %s exists: it holds the private key of the router's address; pass --replace to delete it and generate a new one", path)
+// generate would replace without --replace. If configDirSuite is set, path
+// is the config directory's identity file of that suite: the error names
+// the flags that replace it, see replaceFlags, and also --suite, which adds
+// an identity of another suite next to it, as generate without --suite and
+// --replace takes the suite of the one identity there.
+func identityExistsError(path, configDirSuite string) error {
+	err := fmt.Errorf("identity file %s exists: it holds the private key of the router's address; pass %s to delete it and generate a new one", path, replaceFlags(configDirSuite))
+	if configDirSuite != "" {
+		err = fmt.Errorf("%w, or --suite with another suite to generate an identity of that suite next to it", err)
+	}
+	return err
+}
+
+// replaceFlags returns the flags that replace an identity file: with
+// --suite for the config directory's identity file of the suite
+// configDirSuite, as --replace without --suite generates an identity of the
+// default suite next to it, and leaves its private key on disk.
+func replaceFlags(configDirSuite string) string {
+	if configDirSuite == "" {
+		return "--replace"
+	}
+	return "--replace --suite " + configDirSuite
 }
 
 // countryPrefix returns the prefix of the country code geoMark, which comes

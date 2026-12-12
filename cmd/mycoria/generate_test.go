@@ -62,6 +62,10 @@ func TestCountryPrefixHint(t *testing.T) {
 	}
 }
 
+// classicV1 is the name of the suite of the identities that the tests write
+// when the suite does not matter, as they generate fast.
+const classicV1 = "ClassicV1"
+
 // TestWriteGenerated checks that "config generate" writes the identity into
 // the identity file of its suite with mode 0600, and a config whose
 // router.suite selects it, which loads; that it creates the config and the
@@ -165,7 +169,7 @@ func TestWriteGenerated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "remove system.statePath from the config if it sets it") {
+	if !strings.Contains(out.String(), "if the config sets system.statePath, move the file that it names to "+filepath.Join(stateDir, stateFileName)) {
 		t.Errorf("output does not say to remove system.statePath with --state-dir:\n%s", out.String())
 	}
 	if id := loadIdentity(); id.IP != second.IP {
@@ -214,7 +218,7 @@ func TestGenerateNextToOldConfig(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err = writeGenerated(&out, p, root, config.IdentityFile(root, "ClassicV1"), "ClassicV1", addr, false)
+	err = writeGenerated(&out, p, root, config.IdentityFile(root, classicV1), classicV1, addr, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +269,7 @@ func TestWriteGeneratedAgain(t *testing.T) {
 
 			// The steps run in order on one config directory.
 			var out bytes.Buffer
-			err := writeGenerated(&out, p, root, identityPath, "ClassicV1", addr, false)
+			err := writeGenerated(&out, p, root, identityPath, classicV1, addr, false)
 			if err == nil || !strings.Contains(err.Error(), test.hint) {
 				t.Fatalf("got error %v, want one with the hint %q", err, test.hint)
 			}
@@ -273,7 +277,7 @@ func TestWriteGeneratedAgain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = writeGenerated(&out, p, root, identityPath, "ClassicV1", addr, false)
+			err = writeGenerated(&out, p, root, identityPath, classicV1, addr, false)
 			if err != nil {
 				t.Fatalf("run again: %v", err)
 			}
@@ -295,7 +299,9 @@ func TestWriteGeneratedAgain(t *testing.T) {
 // TestKeepIdentity checks when "config generate" keeps the identity file and
 // writes only the config: when the file exists and the config does not,
 // unless --replace is given; and that it refuses before the slow parts when
-// both exist, so that it never replaces a router's key without --replace.
+// both exist, so that it never replaces a router's key without --replace,
+// naming --replace with the file's --suite for the config directory's
+// identity file, as --replace alone leaves it and its key in place.
 func TestKeepIdentity(t *testing.T) {
 	t.Parallel()
 
@@ -303,12 +309,14 @@ func TestKeepIdentity(t *testing.T) {
 		name             string
 		identity, config bool // Which files exist.
 		replace          bool
+		inConfigDir      bool
 		keep, fails      bool
 	}{
 		{name: "nothing"},
 		{name: "config only", config: true},
 		{name: "identity", identity: true, keep: true},
 		{name: "both", identity: true, config: true, fails: true},
+		{name: "both in the config directory", identity: true, config: true, inConfigDir: true, fails: true},
 		{name: "identity with --replace", identity: true, replace: true},
 		{name: "both with --replace", identity: true, config: true, replace: true},
 	} {
@@ -326,12 +334,228 @@ func TestKeepIdentity(t *testing.T) {
 					}
 				}
 			}
-			keep, err := keepIdentity(identityPath, configFile, tt.replace)
+			configDirSuite := ""
+			if tt.inConfigDir {
+				configDirSuite = classicV1
+			}
+			keep, err := keepIdentity(identityPath, configFile, configDirSuite, tt.replace)
 			if keep != tt.keep {
 				t.Errorf("keep is %v, want %v", keep, tt.keep)
 			}
 			if tt.fails != (err != nil) {
-				t.Errorf("got error %v, want one: %v", err, tt.fails)
+				t.Fatalf("got error %v, want one: %v", err, tt.fails)
+			}
+			if err != nil && strings.Contains(err.Error(), "--replace --suite "+classicV1) != tt.inConfigDir {
+				t.Errorf("error %q names --replace --suite %s: %v, want %v", err, classicV1, !tt.inConfigDir, tt.inConfigDir)
+			}
+			// Only an identity in the config directory has one of another
+			// suite next to it.
+			if err != nil && strings.Contains(err.Error(), "next to it") != tt.inConfigDir {
+				t.Errorf("error %q names an identity next to it: %v, want %v", err, !tt.inConfigDir, tt.inConfigDir)
+			}
+		})
+	}
+}
+
+// TestGenerateCommand checks how "config generate" picks the suite from its
+// flags: without --suite, it keeps the one identity in the config directory
+// and writes a config with its suite, so that a router whose config was lost
+// keeps its address; with the config there too, it refuses and names
+// --replace with the identity's --suite; with --replace but without --suite,
+// it generates an identity of the default suite and leaves the existing one
+// alone; it keeps a file that --identity names, whose suite it does not
+// know, with a config without router.suite, so that the router uses the
+// file, and with the config there too, it names only --replace for that
+// file; and --replace with the identity's --suite, as the hint says,
+// replaces the identity.
+//
+// It does not run in parallel, as it sets the command's flags, which are
+// process-wide; the steps run in order on one config directory.
+func TestGenerateCommand(t *testing.T) { //nolint:paralleltest // Sets process-wide flags.
+	dir := t.TempDir()
+	dirs := []*string{dirFlag, configDirFlag, stateDirFlag, identityFlag, configFile}
+	saved := make([]string, len(dirs))
+	for i, flag := range dirs {
+		saved[i] = *flag
+	}
+	savedSuite, savedReplace := generateSuite, generateReplace
+	t.Cleanup(func() {
+		for i, flag := range dirs {
+			*flag = saved[i]
+		}
+		generateSuite, generateReplace = savedSuite, savedReplace
+		generateCmd.Flags().Lookup("suite").Changed = false
+	})
+	*dirFlag, *configDirFlag, *stateDirFlag, *identityFlag, *configFile = dir, "", "", "", ""
+	generateSuite, generateReplace = m.DefaultSuite, false
+	// Execute sets the context, which generate passes to the key generation.
+	generateCmd.SetContext(t.Context())
+
+	addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := addr.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	classicPath := config.IdentityFile(dir, classicV1)
+	err = config.WriteIdentity(classicPath, stored, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classic, err := os.ReadFile(classicPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkClassicKept := func() {
+		t.Helper()
+		got, err := os.ReadFile(classicPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, classic) {
+			t.Fatal("changed the ClassicV1 identity file")
+		}
+	}
+
+	// The config is lost: generate writes one for the ClassicV1 identity.
+	err = generate(generateCmd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkClassicKept()
+	c, err := config.LoadConfig(filepath.Join(dir, configFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Router.Suite != classicV1 {
+		t.Errorf("config has router.suite %q, want %s", c.Router.Suite, classicV1)
+	}
+
+	// Both exist: generate refuses and names --suite.
+	err = generate(generateCmd, nil)
+	if err == nil || !strings.Contains(err.Error(), "pass --replace --suite "+classicV1) {
+		t.Fatalf("got error %v, want one that names --replace --suite %s", err, classicV1)
+	}
+	checkClassicKept()
+
+	// --replace without --suite generates an identity of the default suite.
+	generateReplace = true
+	err = generate(generateCmd, []string{"DE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkClassicKept()
+	_, err = os.Stat(config.IdentityFile(dir, m.DefaultSuite))
+	if err != nil {
+		t.Errorf("no identity of the default suite: %v", err)
+	}
+
+	// The config is lost again, and --identity names a copy of the ClassicV1
+	// identity: generate keeps it with a config without router.suite.
+	generateReplace = false
+	err = os.Remove(filepath.Join(dir, configFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	*identityFlag = filepath.Join(t.TempDir(), "router.json")
+	err = config.WriteIdentity(*identityFlag, stored, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = generate(generateCmd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = config.LoadConfig(filepath.Join(dir, configFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Router.Suite != "" {
+		t.Errorf("config has router.suite %q, want none", c.Router.Suite)
+	}
+	id, err := c.LoadIdentity(dir, *identityFlag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.IP != addr.IP {
+		t.Errorf("loaded %s, want %s", id.IP, addr.IP)
+	}
+
+	// Both exist: generate refuses and names only --replace, as --suite
+	// does not choose a file that --identity names.
+	err = generate(generateCmd, nil)
+	if err == nil || !strings.Contains(err.Error(), "pass --replace to") || strings.Contains(err.Error(), "--suite") {
+		t.Fatalf("got error %v, want one that names only --replace", err)
+	}
+
+	// --replace with the identity's --suite, as the hint says, replaces it.
+	*identityFlag = ""
+	generateSuite, generateReplace = classicV1, true
+	generateCmd.Flags().Lookup("suite").Changed = true
+	err = generate(generateCmd, []string{"DE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := os.ReadFile(classicPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(replaced, classic) {
+		t.Error("kept the ClassicV1 identity file")
+	}
+}
+
+// TestSuiteOfConfigDir checks that "config generate" without --suite takes the
+// suite of the one identity file in the config directory, so that a router
+// whose ClassicV1 identity came from its old config keeps its address when
+// its config is generated again; the default suite if there is none; and that
+// it asks for --suite if there are several, rather than pick one.
+func TestSuiteOfConfigDir(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		files  []string // The suites of the identity files in the directory.
+		other  string   // Another file in the directory.
+		want   string
+		errHas string
+	}{
+		{name: "none", want: m.DefaultSuite},
+		{name: classicV1, files: []string{classicV1}, want: classicV1},
+		{name: "LiteV1 with a backup", files: []string{"LiteV1"}, other: "identity-classicv1.json.bak", want: "LiteV1"},
+		{name: "several", files: []string{classicV1, "SolidV1"}, errHas: "ClassicV1, SolidV1: pass --suite"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			paths := []string{}
+			for _, suite := range tt.files {
+				paths = append(paths, config.IdentityFile(dir, suite))
+			}
+			if tt.other != "" {
+				paths = append(paths, filepath.Join(dir, tt.other))
+			}
+			for _, path := range paths {
+				err := os.WriteFile(path, nil, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := suiteOfConfigDir(dir)
+			if tt.errHas != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.errHas) {
+					t.Fatalf("got %q, error %v, want one with %q", got, err, tt.errHas)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("got %s, want %s", got, tt.want)
 			}
 		})
 	}
@@ -340,7 +564,9 @@ func TestKeepIdentity(t *testing.T) {
 // TestWriteGeneratedKeepsIdentity checks that "config generate" writes only
 // the config when the identity file exists and the config does not, so that
 // a router gets a default config back without losing its key; and that it
-// refuses when both exist, without changing either.
+// refuses when both exist, without changing either, naming the flags that
+// replace the identity: with its --suite in the config directory, and only
+// --replace for a file that --identity names.
 func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 	t.Parallel()
 
@@ -354,7 +580,7 @@ func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 	}
 	root := t.TempDir()
 	p := paths{configDir: root, configFile: filepath.Join(root, configFileName)}
-	identityPath := config.IdentityFile(root, "ClassicV1")
+	identityPath := config.IdentityFile(root, classicV1)
 	err = config.WriteIdentity(identityPath, stored, false)
 	if err != nil {
 		t.Fatal(err)
@@ -366,12 +592,12 @@ func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 
 	// The steps run in order on one config directory.
 	var out bytes.Buffer
-	err = writeGenerated(&out, p, root, identityPath, "ClassicV1", nil, false)
+	err = writeGenerated(&out, p, root, identityPath, classicV1, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Kept the identity file "+identityPath) {
-		t.Errorf("output %q does not say that it kept the identity", out.String())
+	if !strings.Contains(out.String(), "Kept the identity file "+identityPath+": pass --replace --suite "+classicV1) {
+		t.Errorf("output %q does not say that it kept the identity, and which flags replace it", out.String())
 	}
 	c, err := config.LoadConfig(p.configFile)
 	if err != nil {
@@ -389,9 +615,9 @@ func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = writeGenerated(&out, p, root, identityPath, "ClassicV1", nil, false)
-	if err == nil || !strings.Contains(err.Error(), "pass --replace") {
-		t.Fatalf("got error %v with both files there, want one that names --replace", err)
+	err = writeGenerated(&out, p, root, identityPath, classicV1, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "pass --replace --suite "+classicV1) {
+		t.Fatalf("got error %v with both files there, want one that names --replace --suite %s", err, classicV1)
 	}
 	for path, want := range map[string][]byte{identityPath: identity, p.configFile: config1} {
 		got, err := os.ReadFile(path)
@@ -401,6 +627,18 @@ func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Errorf("changed %s", path)
 		}
+	}
+
+	// A file that --identity names, also with --suite: only --replace
+	// replaces it, and no identity of another suite goes next to it.
+	flagPath := filepath.Join(t.TempDir(), "router.json")
+	err = config.WriteIdentity(flagPath, stored, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = writeGenerated(&out, p, root, flagPath, classicV1, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "pass --replace to") || strings.Contains(err.Error(), "--suite") {
+		t.Fatalf("got error %v for the file that --identity names, want one that names only --replace", err)
 	}
 }
 
@@ -420,9 +658,9 @@ func TestWriteGeneratedConfigName(t *testing.T) {
 
 			root := t.TempDir()
 			p := paths{configDir: root, configFile: filepath.Join(root, name)}
-			identityPath := config.IdentityFile(root, "ClassicV1")
+			identityPath := config.IdentityFile(root, classicV1)
 			var out bytes.Buffer
-			err := writeGenerated(&out, p, root, identityPath, "ClassicV1", addr, false)
+			err := writeGenerated(&out, p, root, identityPath, classicV1, addr, false)
 			if filepath.Ext(name) == ".yml" {
 				if err != nil {
 					t.Fatal(err)
@@ -459,7 +697,7 @@ func TestWriteGeneratedIdentityFlag(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err = writeGenerated(&out, p, root, identityPath, "ClassicV1", addr, false)
+	err = writeGenerated(&out, p, root, identityPath, classicV1, addr, false)
 	if err != nil {
 		t.Fatal(err)
 	}
