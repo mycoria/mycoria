@@ -83,17 +83,13 @@ func generate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if !generateReplace {
-		_, err := os.Lstat(identityPath)
-		if err == nil {
-			// Keep the identity: write the config if it is missing, without
-			// the slow parts.
-			_, err = os.Lstat(p.configFile)
-			if err == nil {
-				return identityExistsError(identityPath)
-			}
-			return writeGenerated(os.Stdout, p, stateDir, identityPath, generateSuite, nil, false)
-		}
+	keep, err := keepIdentity(identityPath, p.configFile, generateReplace)
+	switch {
+	case err != nil:
+		return err
+	case keep:
+		// Write only the config, without the slow parts.
+		return writeGenerated(os.Stdout, p, stateDir, identityPath, generateSuite, nil, false)
 	}
 
 	var (
@@ -125,6 +121,26 @@ func generate(cmd *cobra.Command, args []string) error {
 	}
 
 	return writeGenerated(os.Stdout, p, stateDir, identityPath, generateSuite, addr, generateReplace)
+}
+
+// keepIdentity reports whether generate keeps the identity file at
+// identityPath and writes only the config: if the identity file exists, the
+// config file does not, and replace is not set. If both exist and replace is
+// not set, it returns the error for an existing identity, before the slow
+// parts of generate.
+func keepIdentity(identityPath, configFile string, replace bool) (bool, error) {
+	if replace {
+		return false, nil
+	}
+	_, err := os.Lstat(identityPath)
+	if err != nil {
+		return false, nil //nolint:nilerr // No identity to keep: generate one.
+	}
+	_, err = os.Lstat(configFile)
+	if err == nil {
+		return false, identityExistsError(identityPath)
+	}
+	return true, nil
 }
 
 // writeGenerated writes a default config into the config file unless that
@@ -192,10 +208,15 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 		_, _ = fmt.Fprintf(w, "Wrote the %s identity of %s to %s (private key, mode 0600)\n", suite, addr.IP, identityPath)
 	}
 
-	if written {
+	// Not read: a kept config may set the deprecated system.statePath, which
+	// conflicts with a directory flag and else sets the state directory.
+	switch {
+	case written:
 		_, _ = fmt.Fprintf(w, "The router keeps its state in %s\n", statePath)
-	} else {
-		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, unless the config sets system.statePath\n", statePath)
+	case p.stateDir != "":
+		_, _ = fmt.Fprintf(w, "The router keeps its state in %s; remove system.statePath from the config if it sets it\n", statePath)
+	default:
+		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, unless the config sets system.statePath, whose folder is then the state directory\n", statePath)
 	}
 	if fromFlag {
 		_, _ = fmt.Fprintf(w, "Run the router with --identity %s\n", identityPath)

@@ -3,6 +3,7 @@ package mycoria
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"strings"
@@ -68,7 +69,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		var err error
 		instance.storage, err = storage.NewJSONFileStorage(c.System.StatePath)
 		if err != nil {
-			return nil, fmt.Errorf("load state: %w", err)
+			return nil, fmt.Errorf("load state: %w: %s", err, stateHint(c.System.StatePath, err))
 		}
 	default:
 		return nil, errors.New("unknown state file type")
@@ -81,7 +82,8 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		slog.Info("creating custom listener")
 		apiListener, err = net.Listen("tcp", c.APIListen.String())
 		if err != nil {
-			return nil, fmt.Errorf("listen on %s for API: %w", c.APIListen, err)
+			return nil, fmt.Errorf("listen on %s for API: %w: set system.apiListen to a free port of an address of this host, "+
+				"of 1024 or above unless the router runs as root, or stop the program that uses it", c.APIListen, err)
 		}
 	}
 
@@ -92,7 +94,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		// Create tunnel interface and add router IP.
 		instance.tunDevice, err = tun.Create(instance)
 		if err != nil {
-			return nil, fmt.Errorf("create tun device: %w", err)
+			return nil, fmt.Errorf("create tun device: %w: %s", err, tunHint)
 		}
 
 		// Create internal network stack.
@@ -171,6 +173,32 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 
 	return instance, nil
 }
+
+// stateHint returns the hint for a state file at path that does not load
+// with the error err. Only a file that does not parse gets the hint to move
+// it away, as that loses its domain mappings.
+func stateHint(path string, err error) string {
+	switch {
+	case errors.Is(err, storage.ErrNotWritable):
+		// Also on a read-only file system, whose error is not
+		// fs.ErrPermission, and for a read-only file of the router's user.
+		return "the router writes " + path + " back when it stops: make it writable for the user who runs the router, " +
+			"such as with chmod u+w or chown, or on Windows by clearing its read-only attribute or giving that user write access in its security settings, " +
+			"and on a writable file system"
+	case errors.Is(err, fs.ErrPermission):
+		return config.AccessHint(path, "u+rw") // Stop writes it back.
+	default:
+		return "repair " + path + ", or move it away to start with an empty state, which loses the domain mappings in it"
+	}
+}
+
+// tunHint is the hint for a TUN device that cannot be created. It names every
+// cause, as the TUN library does not wrap the error of a missing
+// /dev/net/tun.
+const tunHint = "creating a TUN device needs root (Administrator on Windows), or on Linux the capability CAP_NET_ADMIN " +
+	"and the device /dev/net/tun, which a container must be given; " +
+	"if another router on this host uses the device's name, set system.tunName to another one; " +
+	"a router that only forwards for others can set system.disableTun instead"
 
 // Version returns the version.
 func (i *Instance) Version() string {

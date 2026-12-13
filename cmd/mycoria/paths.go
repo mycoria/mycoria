@@ -118,6 +118,8 @@ func loadConfig(p paths) (*config.Config, error) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("no config at %s: generate one with `mycoria config generate`, with the same --dir, --config-dir, --state-dir or --config flags", p.configFile)
+	case errors.Is(err, fs.ErrPermission):
+		return nil, fmt.Errorf("failed to load config: %w: %s", err, config.AccessHint(p.configFile, "u+r"))
 	case err != nil:
 		return nil, fmt.Errorf("failed to load config: %w", err)
 	}

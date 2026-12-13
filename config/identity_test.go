@@ -328,6 +328,115 @@ func TestMoveAddressToIdentityFile(t *testing.T) {
 	}
 }
 
+// TestLoadIdentityAccessHints checks that an identity file or config
+// directory that the router may not access, as when another user generated
+// it, stops the start with a hint to run the router as its owner, rather
+// than with the bare system error, and that the hint asks only for the
+// access that the router needs: to read the identity file, to search the
+// directory, and to write into it to move router.address there.
+func TestLoadIdentityAccessHints(t *testing.T) {
+	t.Parallel()
+	if !hasFileModes {
+		t.Skip("no Unix file modes")
+	}
+
+	for _, tt := range []struct {
+		name     string
+		fileMode fs.FileMode // The identity file's mode.
+		dirMode  fs.FileMode // The config directory's mode.
+		flag     bool        // Whether --identity names the file.
+		address  bool        // Whether the config holds router.address.
+	}{
+		{name: "file", fileMode: 0o000, dirMode: 0o700},
+		{name: "file of --identity", fileMode: 0o000, dirMode: 0o700, flag: true},
+		{name: "directory", fileMode: 0o600, dirMode: 0o600},
+		{name: "directory with router.address", fileMode: 0o600, dirMode: 0o600, address: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			path := IdentityFile(dir, classicV1)
+			writeTestIdentity(t, path, classicV1)
+			err := os.Chmod(path, tt.fileMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = os.Chmod(dir, tt.dirMode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(dir, 0o700) //nolint:gosec // Lets t.TempDir remove it; a failure shows there.
+			})
+			f, err := os.Open(path)
+			if err == nil {
+				_ = f.Close() // Only a probe.
+				t.Skip("the file opens here, as for root")
+			}
+
+			flagPath := ""
+			want, wantChmod := "needs access to "+dir, "chmod u+x on it"
+			if tt.fileMode == 0 {
+				want, wantChmod = "needs access to "+path, "chmod u+r on it"
+			}
+			if tt.flag {
+				flagPath = path
+			}
+			c := MakeTestConfig(Store{})
+			if tt.address {
+				addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stored, err := addr.Store()
+				if err != nil {
+					t.Fatal(err)
+				}
+				c = MakeTestConfig(Store{Router: Router{Address: stored}})
+				wantChmod = "chmod u+wx on it"
+			}
+			_, err = c.LoadIdentity(dir, flagPath)
+			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), wantChmod) {
+				t.Fatalf("got error %v, want one with %q and %q", err, want, wantChmod)
+			}
+		})
+	}
+}
+
+// TestAccessHint checks that the hint for a path that the router may not
+// access names the access that it needs, and the search access on the
+// directories that hold the path without a chmod, as another user may own
+// them; and on Windows the read-only attribute only for a file that the
+// router writes, as Windows ignores it on a directory.
+func TestAccessHint(t *testing.T) {
+	t.Parallel()
+
+	const readOnly = "clear its read-only attribute"
+	for _, tt := range []struct {
+		chmod    string
+		readOnly bool
+	}{
+		{chmod: "u+r"},
+		{chmod: "u+rw", readOnly: true},
+		{chmod: "u+x"},
+		{chmod: "u+wx"},
+	} {
+		t.Run(tt.chmod, func(t *testing.T) {
+			t.Parallel()
+
+			hint := AccessHint("/p", tt.chmod)
+			want := "chmod " + tt.chmod + " on it, and let that user search the directories that hold it;"
+			if !strings.Contains(hint, want) {
+				t.Errorf("hint %q does not say %q", hint, want)
+			}
+			if strings.Contains(hint, readOnly) != tt.readOnly {
+				t.Errorf("hint %q names the read-only attribute: %v, want %v", hint, !tt.readOnly, tt.readOnly)
+			}
+		})
+	}
+}
+
 // TestLoadIdentityOfFlag checks the identity file that --identity names: it
 // loads without writing into the config directory, also when the config
 // holds router.address of the same identity, so that a copy of router.address

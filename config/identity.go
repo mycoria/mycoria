@@ -158,7 +158,7 @@ func (c *Config) identityFile(dir string) (string, error) {
 		case err == nil:
 			found = append(found, path)
 		case !errors.Is(err, fs.ErrNotExist):
-			return "", fmt.Errorf("check identity file: %w", err)
+			return "", fmt.Errorf("check identity file: %w: %s", err, AccessHint(dir, "u+x"))
 		}
 	}
 	switch len(found) {
@@ -210,7 +210,8 @@ func (c *Config) moveAddressToIdentityFile(dir string) error {
 	case err == nil:
 		return checkMovedAddress(path, addr)
 	case !errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("check identity file: %w", err)
+		// Moving router.address creates the identity file in dir.
+		return fmt.Errorf("check identity file: %w: %s", err, AccessHint(dir, "u+wx"))
 	}
 	err = WriteIdentity(path, c.Router.Address, false)
 	switch {
@@ -244,21 +245,47 @@ func checkMovedAddress(path string, addr *m.Address) error {
 	return nil
 }
 
+// AccessHint returns the hint for a file or directory at path that the
+// router may not access, as when a user other than the one who generated it
+// runs the router, or when its mode, or that of a directory that holds it,
+// denies access to its owner too, as after a restore that drops modes. chmod
+// is the access that the router needs on path, as chmod's argument, such as
+// u+r for a file that it only reads: the hint asks for no more, so that it
+// never makes the identity file writable for nothing. For the directories
+// that hold path, it names the access without a command, as another user may
+// own them, for whom u+x would change nothing. It names what to do on
+// Windows too, which has no chown or chmod, and there the read-only
+// attribute for a file that the router writes; Windows ignores that
+// attribute on a directory.
+func AccessHint(path, chmod string) string {
+	hint := "the router needs access to " + path + ": run it as the user who owns it, or chown it to the user who runs the router, " +
+		"and give that user access with chmod " + chmod + " on it, and let that user search the directories that hold it; " +
+		"on Windows, give that user access in its security settings"
+	if strings.Contains(chmod, "w") && !strings.Contains(chmod, "x") {
+		hint += " and clear its read-only attribute"
+	}
+	return hint
+}
+
 // readIdentity loads and verifies the identity in the identity file at path.
 // It refuses, on systems other than Windows, a file that its group or others
 // have access to, as it holds the router's private key; and anything but a
 // regular file, a file over maxIdentityFileSize or with unknown fields, with
-// an error that ends in hint, which says what to do about such a file.
+// an error that ends in hint, which says what to do about such a file. A
+// file that the router may not open gets AccessHint instead.
 func readIdentity(path, hint string) (*m.Address, error) {
 	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, fmt.Errorf("open identity file: %w: %s", err, AccessHint(path, "u+r"))
+	}
 	if err != nil {
-		return nil, fmt.Errorf("open identity file: %w", err)
+		return nil, fmt.Errorf("open identity file: %w: %s", err, hint)
 	}
 	defer f.Close() //nolint:errcheck // Only read.
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("check identity file: %w", err)
+		return nil, fmt.Errorf("check identity file: %w: %s", err, hint)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("identity file %s is not a regular file: %s", path, hint)

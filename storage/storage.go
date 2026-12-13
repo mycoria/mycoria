@@ -10,6 +10,10 @@ import (
 // Errors.
 var (
 	ErrNotFound = errors.New("not found")
+
+	// ErrNotWritable is the error for a storage file that the storage
+	// cannot write back when it stops.
+	ErrNotWritable = errors.New("not writable")
 )
 
 // Storage includes all storage interfaces.

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -104,7 +106,9 @@ func TestLockStateDeletedPIDFile(t *testing.T) {
 }
 
 // TestLockStateHints checks that a state directory or PID file that cannot be
-// used stops the start with a hint for its cause.
+// used stops the start with a hint for its cause; a state directory that the
+// router may not read, write or search gets the access hint, which names all
+// three, as the router locks it, creates its files and opens them.
 func TestLockStateHints(t *testing.T) {
 	t.Parallel()
 
@@ -142,8 +146,55 @@ func TestLockStateHints(t *testing.T) {
 			t.Skip("an unreadable directory opens here")
 		}
 		_, err = lockState(dir)
-		if err == nil || !strings.Contains(err.Error(), "needs access to "+dir) {
-			t.Fatalf("got error %v, want one that says it needs access", err)
+		if err == nil || !strings.Contains(err.Error(), "needs access to "+dir) || !strings.Contains(err.Error(), "chmod u+rwx on it") {
+			t.Fatalf("got error %v, want one that says it needs to read, write and search it", err)
+		}
+	})
+
+	t.Run("state directory without search", func(t *testing.T) {
+		t.Parallel()
+		if onWindows {
+			t.Skip("no Unix file modes")
+		}
+
+		dir := t.TempDir()
+		err := os.Chmod(dir, 0o600) //nolint:gosec // Read and write, but no search.
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(dir, 0o700) //nolint:gosec // Lets t.TempDir remove it; a failure shows there.
+		})
+		_, err = os.Stat(filepath.Join(dir, pidFileName))
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Skip("a directory without search opens its files here, as for root")
+		}
+		_, err = lockState(dir)
+		if err == nil || !strings.Contains(err.Error(), "needs access to "+dir) || !strings.Contains(err.Error(), "chmod u+rwx on it") {
+			t.Fatalf("got error %v, want one that says it needs to read, write and search it", err)
+		}
+	})
+
+	t.Run("PID file of another user", func(t *testing.T) {
+		t.Parallel()
+		if onWindows {
+			t.Skip("no Unix file modes")
+		}
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, pidFileName)
+		err := os.WriteFile(path, nil, 0o400)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err == nil {
+			_ = f.Close() // Only a probe.
+			t.Skip("a read-only file opens for writing here, as for root")
+		}
+		_, err = lockState(dir)
+		if err == nil || !strings.Contains(err.Error(), "needs access to "+path) || !strings.Contains(err.Error(), "chmod u+rw on it") {
+			t.Fatalf("got error %v, want one that says it needs to read and write the file", err)
 		}
 	})
 
@@ -153,8 +204,8 @@ func TestLockStateHints(t *testing.T) {
 		dir := t.TempDir()
 		readOnlyDir(t, dir)
 		_, err := lockState(dir)
-		if err == nil || !strings.Contains(err.Error(), "needs write access to "+dir) {
-			t.Fatalf("got error %v, want one that says it needs write access", err)
+		if err == nil || !strings.Contains(err.Error(), "needs access to "+dir) || !strings.Contains(err.Error(), "chmod u+rwx on it") {
+			t.Fatalf("got error %v, want one that says it needs to read, write and search it", err)
 		}
 	})
 }

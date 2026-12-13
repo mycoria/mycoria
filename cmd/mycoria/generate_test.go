@@ -155,6 +155,19 @@ func TestWriteGenerated(t *testing.T) {
 	if !strings.Contains(out.String(), "unless the config sets system.statePath") {
 		t.Errorf("output names the state file without system.statePath, which the kept config may set:\n%s", out.String())
 	}
+
+	// With a directory flag, a system.statePath in the kept config stops the
+	// router, so the output says to remove it.
+	out.Reset()
+	flagged := p
+	flagged.stateDir = stateDir
+	err = writeGenerated(&out, flagged, stateDir, identityPath, "LiteV1", second, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "remove system.statePath from the config if it sets it") {
+		t.Errorf("output does not say to remove system.statePath with --state-dir:\n%s", out.String())
+	}
 	if id := loadIdentity(); id.IP != second.IP {
 		t.Errorf("loaded %s, want the second %s", id.IP, second.IP)
 	}
@@ -274,6 +287,51 @@ func TestWriteGeneratedAgain(t *testing.T) {
 			}
 			if id.IP != addr.IP {
 				t.Errorf("loaded %s, want %s", id.IP, addr.IP)
+			}
+		})
+	}
+}
+
+// TestKeepIdentity checks when "config generate" keeps the identity file and
+// writes only the config: when the file exists and the config does not,
+// unless --replace is given; and that it refuses before the slow parts when
+// both exist, so that it never replaces a router's key without --replace.
+func TestKeepIdentity(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name             string
+		identity, config bool // Which files exist.
+		replace          bool
+		keep, fails      bool
+	}{
+		{name: "nothing"},
+		{name: "config only", config: true},
+		{name: "identity", identity: true, keep: true},
+		{name: "both", identity: true, config: true, fails: true},
+		{name: "identity with --replace", identity: true, replace: true},
+		{name: "both with --replace", identity: true, config: true, replace: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			identityPath := filepath.Join(dir, "identity.json")
+			configFile := filepath.Join(dir, configFileName)
+			for path, exists := range map[string]bool{identityPath: tt.identity, configFile: tt.config} {
+				if exists {
+					err := os.WriteFile(path, nil, 0o600)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			keep, err := keepIdentity(identityPath, configFile, tt.replace)
+			if keep != tt.keep {
+				t.Errorf("keep is %v, want %v", keep, tt.keep)
+			}
+			if tt.fails != (err != nil) {
+				t.Errorf("got error %v, want one: %v", err, tt.fails)
 			}
 		})
 	}
@@ -467,15 +525,43 @@ func TestResolvePaths(t *testing.T) {
 }
 
 // TestLoadConfigHint checks that a missing config file stops the start with
-// an error that names the command that generates one.
+// an error that names the command that generates one, and one that the
+// router may not read, as when another user generated it, with a hint to
+// run the router as its owner.
 func TestLoadConfigHint(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	_, err := loadConfig(paths{configDir: dir, configFile: filepath.Join(dir, configFileName)})
-	if err == nil || !strings.Contains(err.Error(), "`mycoria config generate`, with the same --dir") {
-		t.Fatalf("got error %v, want one that names the generate command", err)
-	}
+	t.Run("missing", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		_, err := loadConfig(paths{configDir: dir, configFile: filepath.Join(dir, configFileName)})
+		if err == nil || !strings.Contains(err.Error(), "`mycoria config generate`, with the same --dir") {
+			t.Fatalf("got error %v, want one that names the generate command", err)
+		}
+	})
+
+	t.Run("no access", func(t *testing.T) {
+		t.Parallel()
+		if onWindows {
+			t.Skip("no Unix file modes")
+		}
+
+		path := filepath.Join(t.TempDir(), configFileName)
+		err := os.WriteFile(path, nil, 0o000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err == nil {
+			_ = f.Close() // Only a probe.
+			t.Skip("the file opens here, as for root")
+		}
+		_, err = loadConfig(paths{configFile: path})
+		if err == nil || !strings.Contains(err.Error(), "needs access to "+path) || !strings.Contains(err.Error(), "chmod u+r on it") {
+			t.Fatalf("got error %v, want one that says it needs to read it", err)
+		}
+	})
 }
 
 // TestPathDefaults checks that the config and the state directory default to
