@@ -37,7 +37,7 @@
   </div>
   {{ end }}
   
-  {{ if and .Page.MapDomainCleaned (ne .Page.MapDomain .Page.MapDomainCleaned) }}
+  {{ if .Page.IDN }}
   <div class="d-flex justify-content-center">
     <div class="alert alert-info my-5 bg-transparent text-body-emphasis" role="alert">
       <strong>{{ .Page.MapDomain }}</strong>

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/idna"
 
@@ -109,6 +110,11 @@ type openMappingData struct {
 	MapDomainCleaned string
 	MapRouter        string
 	MappedRouter     string
+	// IDN is whether MapDomain is an internationalized domain name, which
+	// has a non-ASCII rune: lowercasing alone also turns some, such as the
+	// Kelvin sign, into ASCII letters. It is set only for a domain that
+	// cleaned, as the page notes MapDomainCleaned with it.
+	IDN bool
 
 	Error   string
 	Warning string
@@ -141,6 +147,7 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data.MapDomainCleaned = cleanedDomain
+	data.IDN = strings.ContainsFunc(data.MapDomain, func(r rune) bool { return r > unicode.MaxASCII })
 
 	// Check router IP.
 	routerIP, err := netip.ParseAddr(data.MapRouter)

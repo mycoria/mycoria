@@ -47,7 +47,10 @@ func (i *testInstance) Peering() *peering.Peering { return nil }
 // TestMappingOpenPageErrors checks that the page that opens a domain mapping
 // answers each invalid request, and a router whose system.disableTun leaves
 // out the DNS server that mappings need, with the error, the HTTP status of
-// the error and a complete page without the form, as HTML and as text.
+// the error and a complete page without the form, as HTML and as text; and,
+// for a domain that does not clean, also an internationalized one, without
+// the note on internationalized domains, which would name an empty ASCII
+// form.
 func TestMappingOpenPageErrors(t *testing.T) {
 	t.Parallel()
 
@@ -77,6 +80,7 @@ func TestMappingOpenPageErrors(t *testing.T) {
 	}{
 		{name: "not .myco", domain: "test.com", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain. Must end with .myco"},
 		{name: "invalid domain", domain: "te st.myco", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain."},
+		{name: "invalid IDN", domain: "bü cher.myco", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain."},
 		{name: "invalid router", domain: "test.myco", router: "192.0.2.1", status: http.StatusBadRequest, err: "Invalid Mycoria router address."},
 		{name: "no TUN", domain: "test.myco", router: routerIP, status: http.StatusServiceUnavailable, err: "Domain mappings need the TUN device"},
 	}
@@ -117,7 +121,10 @@ func TestMappingOpenPageErrors(t *testing.T) {
 // TestMappingOpenPageLookup checks that the page that opens a domain mapping
 // answers a domain that the DNS server resolves otherwise with the error and
 // its HTTP status, without the form, and a new or a mapped domain with the
-// form that sets the mapping, as HTML and as text.
+// form that sets the mapping, as HTML and as text; and that the HTML page
+// notes an internationalized domain's ASCII form, also one whose non-ASCII
+// runes lowercase to ASCII, but not a domain that only differs from it in
+// case.
 func TestMappingOpenPageLookup(t *testing.T) {
 	t.Parallel()
 
@@ -155,6 +162,7 @@ func TestMappingOpenPageLookup(t *testing.T) {
 		status int
 		text   string // What the page says, in HTML and in text.
 		form   bool   // Whether the HTML page has the form that sets the mapping.
+		idn    bool   // Whether the HTML page notes the domain's ASCII form.
 	}{
 		{name: "internal", domain: "router.myco", status: http.StatusConflict, text: "Error: Domain is reserved for internal use."},
 		{name: "resolve config", domain: "resolved.myco", status: http.StatusConflict, text: "Error: Domain is already used by resolve configuration."},
@@ -162,6 +170,9 @@ func TestMappingOpenPageLookup(t *testing.T) {
 		{name: "friend", domain: "friend.myco", status: http.StatusConflict, text: "Error: Domain is already used by configured friend."},
 		{name: "new", domain: "new.myco", status: http.StatusOK, text: "New: new.myco", form: true},
 		{name: "mapped", domain: "mapped.myco", status: http.StatusOK, text: "Change: mapped.myco", form: true},
+		{name: "upper case", domain: "Upper.myco", status: http.StatusOK, text: "New: Upper.myco", form: true},
+		{name: "IDN", domain: "bücher.myco", status: http.StatusOK, text: "New: bücher.myco", form: true, idn: true},
+		{name: "IDN lowercasing to ASCII", domain: "\u212Aey.myco", status: http.StatusOK, text: "New: \u212Aey.myco", form: true, idn: true},
 	}
 	for _, tt := range tests {
 		for _, accept := range []string{acceptHTML, acceptText} {
@@ -189,6 +200,10 @@ func TestMappingOpenPageLookup(t *testing.T) {
 				wantForm := html && tt.form
 				if strings.Contains(body, "<form") != wantForm {
 					t.Errorf("page has the form: %v, want %v:\n%s", !wantForm, wantForm, body)
+				}
+				wantIDN := html && tt.idn
+				if strings.Contains(body, "internationalized") != wantIDN {
+					t.Errorf("page notes the ASCII form: %v, want %v:\n%s", !wantIDN, wantIDN, body)
 				}
 			})
 		}
