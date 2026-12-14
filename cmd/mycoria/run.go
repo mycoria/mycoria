@@ -68,7 +68,7 @@ func run(cmd *cobra.Command, args []string) error {
 	var logHandler slog.Handler
 	switch runtime.GOOS {
 	case "windows":
-		logHandler = tint.NewHandler(
+		logHandler = tint.NewTextHandler(
 			colorable.NewColorable(logOutput),
 			&tint.Options{
 				AddSource:   true,
@@ -78,7 +78,7 @@ func run(cmd *cobra.Command, args []string) error {
 			},
 		)
 	case "linux":
-		logHandler = tint.NewHandler(logOutput, &tint.Options{
+		logHandler = tint.NewTextHandler(logOutput, &tint.Options{
 			AddSource:   true,
 			Level:       level,
 			TimeFormat:  time.DateTime,
@@ -86,7 +86,7 @@ func run(cmd *cobra.Command, args []string) error {
 			NoColor:     !isatty.IsTerminal(logOutput.Fd()),
 		})
 	default:
-		logHandler = tint.NewHandler(os.Stdout, &tint.Options{
+		logHandler = tint.NewTextHandler(os.Stdout, &tint.Options{
 			AddSource:   true,
 			Level:       level,
 			TimeFormat:  time.DateTime,
