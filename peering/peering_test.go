@@ -521,6 +521,41 @@ func TestCheckConnectRecordsLinkedRouter(t *testing.T) {
 	}
 }
 
+// TestCheckListenSkipsFailedListener checks that the listen check logs and
+// skips a listen URL whose listener fails to start, such as one with a
+// protocol that the router does not know, and starts the listen URLs after
+// it, instead of panicking on the listener that StartListener does not
+// return.
+func TestCheckListenSkipsFailedListener(t *testing.T) {
+	t.Parallel()
+
+	const (
+		failingURL = "unknown://127.0.0.1:1"
+		pipeURL    = "pipe://127.0.0.1:1"
+	)
+	p := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+		Router: config.Router{Listen: []string{failingURL, pipeURL}},
+	})), nil)
+	t.Cleanup(func() { _ = p.Stop() })
+	pipe, _ := NewConnectedPipeStacks()
+	p.AddProtocol(pipeProtocol, pipe)
+
+	listening := make(map[string]string)
+	err := p.mgr.Do("check listen", func(w *mgr.WorkerCtx) error {
+		p.checkListen(w, listening)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := listening[failingURL]; ok {
+		t.Errorf("%s recorded as listening", failingURL)
+	}
+	if id, ok := listening[pipeURL]; !ok || p.GetListener(id) == nil {
+		t.Errorf("%s does not listen after the failed listener", pipeURL)
+	}
+}
+
 // TestSplicedServersReserveNothing checks that a response that a router sent
 // as server, which an attacker that dialled two routers relays between them,
 // reserves nothing, as it carries no client key exchange: the attacker cannot
