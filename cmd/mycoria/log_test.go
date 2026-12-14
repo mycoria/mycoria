@@ -76,7 +76,7 @@ func TestLogHandlerCleansRemoteText(t *testing.T) {
 	const attack = "\x1b[2K"
 	log := func(replace func([]string, slog.Attr) slog.Attr) string {
 		var out bytes.Buffer
-		logger := slog.New(tint.NewHandler(&out, &tint.Options{AddSource: true, ReplaceAttr: replace}))
+		logger := slog.New(tint.NewTextHandler(&out, &tint.Options{AddSource: true, ReplaceAttr: replace}))
 		logger.LogAttrs(context.Background(), slog.LevelWarn, "refused"+attack,
 			slog.String("reason", "a"+attack),
 			slog.String("quoted", `a b\x1b[2K`), // The space makes the handler quote it.
