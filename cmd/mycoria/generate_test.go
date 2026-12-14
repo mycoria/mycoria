@@ -10,6 +10,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/config/storage"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -81,7 +82,7 @@ func TestWriteGenerated(t *testing.T) {
 		configFile: filepath.Join(root, "config", configFileName),
 	}
 	stateDir := filepath.Join(root, "state")
-	identityPath := config.IdentityFile(p.configDir, "LiteV1")
+	identityPath := storage.IdentityFile(p.configDir, "LiteV1")
 	suite, _ := m.GetSuite("LiteV1")
 	newAddress := func() *m.Address {
 		t.Helper()
@@ -93,11 +94,11 @@ func TestWriteGenerated(t *testing.T) {
 	}
 	loadIdentity := func() *m.Address {
 		t.Helper()
-		c, err := config.LoadConfig(p.configFile)
+		c, err := storage.LoadConfig(p.configFile)
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, err := c.LoadIdentity(p.configDir, "")
+		id, err := storage.LoadIdentity(c, p.configDir, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,7 +176,7 @@ func TestWriteGenerated(t *testing.T) {
 	if id := loadIdentity(); id.IP != second.IP {
 		t.Errorf("loaded %s, want the second %s", id.IP, second.IP)
 	}
-	c, err := config.LoadConfig(p.configFile)
+	c, err := storage.LoadConfig(p.configFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,15 +219,15 @@ func TestGenerateNextToOldConfig(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err = writeGenerated(&out, p, root, config.IdentityFile(root, classicV1), classicV1, addr, false)
+	err = writeGenerated(&out, p, root, storage.IdentityFile(root, classicV1), classicV1, addr, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := config.LoadConfig(p.configFile)
+	c, err := storage.LoadConfig(p.configFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.LoadIdentity(root, "")
+	_, err = storage.LoadIdentity(c, root, "")
 	if err == nil || !strings.Contains(err.Error(), "remove router.address") {
 		t.Fatalf("got error %v, want one that says to remove router.address", err)
 	}
@@ -265,7 +266,7 @@ func TestGenerateIdentityInConfig(t *testing.T) { //nolint:paralleltest // Sets 
 		t.Fatal(err)
 	}
 	configPath := filepath.Join(dir, configFileName)
-	c, err := config.LoadConfig(configPath)
+	c, err := storage.LoadConfig(configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,12 +274,12 @@ func TestGenerateIdentityInConfig(t *testing.T) { //nolint:paralleltest // Sets 
 		t.Fatalf("config has router.address %q and router.suite %q, want an identity of %s", c.Router.Address.IP, c.Router.Suite, m.DefaultSuite)
 	}
 	for _, suite := range m.SuiteNames() {
-		_, err := os.Lstat(config.IdentityFile(dir, suite))
+		_, err := os.Lstat(storage.IdentityFile(dir, suite))
 		if err == nil {
 			t.Errorf("wrote the identity file of %s", suite)
 		}
 	}
-	id, err := c.LoadIdentity(dir, "")
+	id, err := storage.LoadIdentity(c, dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,12 +299,12 @@ func TestGenerateIdentityInConfig(t *testing.T) { //nolint:paralleltest // Sets 
 	if err != nil {
 		t.Fatal(err)
 	}
-	identityPath := config.IdentityFile(dir, classicV1)
+	identityPath := storage.IdentityFile(dir, classicV1)
 	stored, err := id.Store()
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = config.WriteIdentity(identityPath, stored, false)
+	err = storage.WriteIdentity(identityPath, stored, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,11 +364,11 @@ func TestWriteGeneratedAgain(t *testing.T) {
 			if err != nil {
 				t.Fatalf("run again: %v", err)
 			}
-			c, err := config.LoadConfig(p.configFile)
+			c, err := storage.LoadConfig(p.configFile)
 			if err != nil {
 				t.Fatal(err)
 			}
-			id, err := c.LoadIdentity(p.configDir, identityPath)
+			id, err := storage.LoadIdentity(c, p.configDir, identityPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -481,8 +482,8 @@ func TestGenerateCommand(t *testing.T) { //nolint:paralleltest // Sets process-w
 	if err != nil {
 		t.Fatal(err)
 	}
-	classicPath := config.IdentityFile(dir, classicV1)
-	err = config.WriteIdentity(classicPath, stored, false)
+	classicPath := storage.IdentityFile(dir, classicV1)
+	err = storage.WriteIdentity(classicPath, stored, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +508,7 @@ func TestGenerateCommand(t *testing.T) { //nolint:paralleltest // Sets process-w
 		t.Fatal(err)
 	}
 	checkClassicKept()
-	c, err := config.LoadConfig(filepath.Join(dir, configFileName))
+	c, err := storage.LoadConfig(filepath.Join(dir, configFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +530,7 @@ func TestGenerateCommand(t *testing.T) { //nolint:paralleltest // Sets process-w
 		t.Fatal(err)
 	}
 	checkClassicKept()
-	_, err = os.Stat(config.IdentityFile(dir, m.DefaultSuite))
+	_, err = os.Stat(storage.IdentityFile(dir, m.DefaultSuite))
 	if err != nil {
 		t.Errorf("no identity of the default suite: %v", err)
 	}
@@ -542,7 +543,7 @@ func TestGenerateCommand(t *testing.T) { //nolint:paralleltest // Sets process-w
 		t.Fatal(err)
 	}
 	*identityFlag = filepath.Join(t.TempDir(), "router.json")
-	err = config.WriteIdentity(*identityFlag, stored, false)
+	err = storage.WriteIdentity(*identityFlag, stored, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,14 +551,14 @@ func TestGenerateCommand(t *testing.T) { //nolint:paralleltest // Sets process-w
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err = config.LoadConfig(filepath.Join(dir, configFileName))
+	c, err = storage.LoadConfig(filepath.Join(dir, configFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Router.Suite != "" {
 		t.Errorf("config has router.suite %q, want none", c.Router.Suite)
 	}
-	id, err := c.LoadIdentity(dir, *identityFlag)
+	id, err := storage.LoadIdentity(c, dir, *identityFlag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +616,7 @@ func TestSuiteOfConfigDir(t *testing.T) {
 			dir := t.TempDir()
 			paths := []string{}
 			for _, suite := range tt.files {
-				paths = append(paths, config.IdentityFile(dir, suite))
+				paths = append(paths, storage.IdentityFile(dir, suite))
 			}
 			if tt.other != "" {
 				paths = append(paths, filepath.Join(dir, tt.other))
@@ -662,8 +663,8 @@ func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 	}
 	root := t.TempDir()
 	p := paths{configDir: root, configFile: filepath.Join(root, configFileName)}
-	identityPath := config.IdentityFile(root, classicV1)
-	err = config.WriteIdentity(identityPath, stored, false)
+	identityPath := storage.IdentityFile(root, classicV1)
+	err = storage.WriteIdentity(identityPath, stored, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -681,11 +682,11 @@ func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 	if !strings.Contains(out.String(), "Kept the identity file "+identityPath+": pass --replace --suite "+classicV1) {
 		t.Errorf("output %q does not say that it kept the identity, and which flags replace it", out.String())
 	}
-	c, err := config.LoadConfig(p.configFile)
+	c, err := storage.LoadConfig(p.configFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := c.LoadIdentity(root, "")
+	id, err := storage.LoadIdentity(c, root, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -714,7 +715,7 @@ func TestWriteGeneratedKeepsIdentity(t *testing.T) {
 	// A file that --identity names, also with --suite: only --replace
 	// replaces it, and no identity of another suite goes next to it.
 	flagPath := filepath.Join(t.TempDir(), "router.json")
-	err = config.WriteIdentity(flagPath, stored, false)
+	err = storage.WriteIdentity(flagPath, stored, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,14 +741,14 @@ func TestWriteGeneratedConfigName(t *testing.T) {
 
 			root := t.TempDir()
 			p := paths{configDir: root, configFile: filepath.Join(root, name)}
-			identityPath := config.IdentityFile(root, classicV1)
+			identityPath := storage.IdentityFile(root, classicV1)
 			var out bytes.Buffer
 			err := writeGenerated(&out, p, root, identityPath, classicV1, addr, false)
 			if filepath.Ext(name) == ".yml" {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, err = config.LoadConfig(p.configFile)
+				_, err = storage.LoadConfig(p.configFile)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -786,11 +787,11 @@ func TestWriteGeneratedIdentityFlag(t *testing.T) {
 	if !strings.Contains(out.String(), "--identity "+identityPath) {
 		t.Errorf("output lacks the --identity flag:\n%s", out.String())
 	}
-	c, err := config.LoadConfig(p.configFile)
+	c, err := storage.LoadConfig(p.configFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := c.LoadIdentity(p.configDir, identityPath)
+	id, err := storage.LoadIdentity(c, p.configDir, identityPath)
 	if err != nil {
 		t.Fatal(err)
 	}

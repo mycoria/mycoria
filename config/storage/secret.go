@@ -1,4 +1,4 @@
-package config
+package storage
 
 import (
 	"io/fs"

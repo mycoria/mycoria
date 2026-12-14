@@ -18,6 +18,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/config/storage"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -99,7 +100,7 @@ func generate(cmd *cobra.Command, args []string) error {
 	}
 	identityPath := *identityFlag
 	if identityPath == "" {
-		identityPath = config.IdentityFile(p.configDir, suiteName)
+		identityPath = storage.IdentityFile(p.configDir, suiteName)
 	}
 
 	// Refuse what writeGenerated refuses before the slow parts.
@@ -179,7 +180,7 @@ func checkIdentityInConfig(p paths, identityFlag string, replace bool) error {
 		return fmt.Errorf("the config %s exists: --identity-in-config writes the identity into a new config only: move it away first", p.configFile)
 	}
 	for _, suite := range m.SuiteNames() {
-		path := config.IdentityFile(p.configDir, suite)
+		path := storage.IdentityFile(p.configDir, suite)
 		_, err := os.Lstat(path)
 		if err == nil {
 			return fmt.Errorf("the config directory holds the identity file %s, which the router would have to choose from: "+
@@ -231,7 +232,7 @@ func writeGeneratedInConfig(w io.Writer, p paths, stateDir, suite string, addr *
 func suiteOfConfigDir(dir string) (string, error) {
 	var found []string
 	for _, suite := range m.SuiteNames() {
-		_, err := os.Lstat(config.IdentityFile(dir, suite))
+		_, err := os.Lstat(storage.IdentityFile(dir, suite))
 		if err == nil {
 			found = append(found, suite)
 		}
@@ -294,7 +295,7 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 	}
 
 	// The directory flags do not move an identity file that --identity names.
-	fromFlag := identityPath != config.IdentityFile(p.configDir, suite)
+	fromFlag := identityPath != storage.IdentityFile(p.configDir, suite)
 	configDirSuite := suite
 	if fromFlag {
 		configDirSuite = ""
@@ -371,7 +372,7 @@ func writeIdentity(path string, addr *m.Address, replace bool, hint string) erro
 	if err != nil {
 		return fmt.Errorf("store address: %w", err)
 	}
-	err = config.WriteIdentity(path, stored, replace)
+	err = storage.WriteIdentity(path, stored, replace)
 	switch {
 	case errors.Is(err, fs.ErrExist):
 		return err

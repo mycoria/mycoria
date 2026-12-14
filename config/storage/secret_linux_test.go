@@ -1,4 +1,4 @@
-package config
+package storage
 
 import (
 	"os"
@@ -8,6 +8,8 @@ import (
 
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/sys/unix"
+
+	"github.com/mycoria/mycoria/config"
 )
 
 // TestKeyFileOnSecretMount checks that in a Kubernetes pod, an identity file
@@ -46,7 +48,7 @@ func TestKeyFileOnSecretMount(t *testing.T) { //nolint:paralleltest // Sets envi
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := yaml.Marshal(Store{Router: Router{Address: stored, Listen: []string{testListen}}})
+	data, err := yaml.Marshal(config.Store{Router: config.Router{Address: stored, Listen: []string{testListen}}})
 	if err != nil {
 		t.Fatal(err)
 	}

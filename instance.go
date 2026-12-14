@@ -12,6 +12,7 @@ import (
 	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/api/netstack"
 	"github.com/mycoria/mycoria/config"
+	configstorage "github.com/mycoria/mycoria/config/storage"
 	"github.com/mycoria/mycoria/dashboard"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
@@ -46,7 +47,7 @@ type Instance struct {
 }
 
 // New returns a new mycoria router instance with the identity, see
-// config.Config.LoadIdentity.
+// LoadIdentity in config/storage.
 func New(version string, c *config.Config, identity *m.Address) (*Instance, error) {
 	var err error
 
@@ -186,7 +187,7 @@ func stateHint(path string, err error) string {
 			"such as with chmod u+w or chown, or on Windows by clearing its read-only attribute or giving that user write access in its security settings, " +
 			"and on a writable file system"
 	case errors.Is(err, fs.ErrPermission):
-		return config.AccessHint(path, "u+rw") // Stop writes it back.
+		return configstorage.AccessHint(path, "u+rw") // Stop writes it back.
 	default:
 		return "repair " + path + ", or move it away to start with an empty state, which loses the domain mappings in it"
 	}

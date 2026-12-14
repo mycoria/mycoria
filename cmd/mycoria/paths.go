@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/config/storage"
 )
 
 // configFileName is the name of the config file in the config directory.
@@ -114,12 +115,12 @@ const stateFileName = "state.json"
 // loadConfig loads the config file of the paths; if there is none, the error
 // names the command that generates one.
 func loadConfig(p paths) (*config.Config, error) {
-	c, err := config.LoadConfig(p.configFile)
+	c, err := storage.LoadConfig(p.configFile)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("no config at %s: generate one with `mycoria config generate`, with the same --dir, --config-dir, --state-dir or --config flags", p.configFile)
 	case errors.Is(err, fs.ErrPermission):
-		return nil, fmt.Errorf("failed to load config: %w: %s", err, config.AccessHint(p.configFile, "u+r"))
+		return nil, fmt.Errorf("failed to load config: %w: %s", err, storage.AccessHint(p.configFile, "u+r"))
 	case err != nil:
 		return nil, fmt.Errorf("failed to load config: %w", err)
 	}

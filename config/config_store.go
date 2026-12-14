@@ -20,11 +20,12 @@ type Store struct {
 type Router struct { //nolint:maligned
 	// Address is the router's identity, held in the config in place of an
 	// identity file, as for a deployment that writes one file: it counts as
-	// an identity of its suite, see Config.LoadIdentity. As it holds the
-	// router's private key, LoadConfig refuses a config with it that its
-	// group or others have access to, on systems other than Windows, unless
-	// it is a secret that Kubernetes mounts, or Docker under /run/secrets, on
-	// a tmpfs on Linux, which its group and others may read but not write.
+	// an identity of its suite, see storage.LoadIdentity. As it holds the
+	// router's private key, storage.LoadConfig refuses a config with it that
+	// its group or others have access to, on systems other than Windows,
+	// unless it is a secret that Kubernetes mounts, or Docker under
+	// /run/secrets, on a tmpfs on Linux, which its group and others may read
+	// but not write.
 	Address m.AddressStorage `json:"address,omitempty" yaml:"address,omitempty"`
 
 	// Suite selects the router's own identity: the one of the suite, from
@@ -132,10 +133,10 @@ type System struct { //nolint:maligned
 
 	APIListen string `json:"apiListen,omitempty" yaml:"apiListen,omitempty"`
 	// StatePath is the file in which the router keeps its state: state.json
-	// in the state directory (--state-dir), which UseStateDir sets. The
-	// setting system.statePath is deprecated: it sets the state directory
-	// to its folder, cannot be set together with --state-dir or --dir, and
-	// must name a file called state.json.
+	// in the state directory (--state-dir), which storage.UseStateDir sets.
+	// The setting system.statePath is deprecated: it sets the state
+	// directory to its folder, cannot be set together with --state-dir or
+	// --dir, and must name a file called state.json.
 	StatePath string `json:"statePath,omitempty" yaml:"statePath,omitempty"`
 
 	DisableChromiumWorkaround bool `json:"disableChromiumWorkaround,omitempty" yaml:"disableChromiumWorkaround,omitempty"`

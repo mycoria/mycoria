@@ -18,6 +18,7 @@ import (
 
 	"github.com/mycoria/mycoria"
 	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/config/storage"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -217,7 +218,7 @@ func lockStateAndLoadIdentity(c *config.Config, p paths, identityPath string) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	stateDir, err = c.UseStateDir(stateDir)
+	stateDir, err = storage.UseStateDir(c, stateDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -225,7 +226,7 @@ func lockStateAndLoadIdentity(c *config.Config, p paths, identityPath string) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	identity, err := c.LoadIdentity(p.configDir, identityPath)
+	identity, err := storage.LoadIdentity(c, p.configDir, identityPath)
 	if err != nil {
 		_ = lock.Close() // The router does not start.
 		return nil, nil, fmt.Errorf("failed to load identity: %w", err)

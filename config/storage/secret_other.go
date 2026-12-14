@@ -1,6 +1,6 @@
 //go:build !linux
 
-package config
+package storage
 
 import "os"
 

@@ -1,3 +1,7 @@
+// Package config holds the router's settings: Store, as a config file holds
+// them, and Config, which Store.Parse checks and derives from them. Reading
+// and writing config and identity files is in config/storage, so that a
+// program that uses Mycoria as a library sets up a Config without files.
 package config
 
 import (

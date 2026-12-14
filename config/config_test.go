@@ -3,6 +3,7 @@ package config
 import (
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/mycoria/crop"
@@ -163,5 +164,27 @@ func TestTunMTUBounds(t *testing.T) {
 				t.Errorf("MTU %d: got %d, want %d", tt.mtu, c.TunMTU(), tt.want)
 			}
 		})
+	}
+}
+
+// TestRouterSuiteSetting checks that a config with a router.suite that
+// routers do not support fails to load, so that a typo fails at startup with
+// the list of suites instead of as a missing identity file.
+func TestRouterSuiteSetting(t *testing.T) {
+	t.Parallel()
+
+	for _, suite := range []string{"solidv1", "X25519"} {
+		t.Run(suite, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := Store{Router: Router{Suite: suite}}.parse(true)
+			if err == nil || !strings.Contains(err.Error(), "router.suite") {
+				t.Fatalf("got error %v, want one about router.suite", err)
+			}
+		})
+	}
+	_, err := Store{Router: Router{Suite: solidV1}}.parse(true)
+	if err != nil {
+		t.Fatal(err)
 	}
 }

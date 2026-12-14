@@ -1,4 +1,9 @@
-package config
+// Package storage loads the router's config and identity from files and
+// writes them, with the checks that keep the router's private key to its
+// user, and sets up the state directory. Only the command and the instance
+// use it: a program that uses Mycoria as a library builds its
+// config.Config from a config.Store, without files.
+package storage
 
 import (
 	"encoding/json"
@@ -11,6 +16,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -20,7 +26,7 @@ import (
 // LoadIdentity refuses such an identity file, unless it is a secret that
 // Kubernetes mounts, or Docker under /run/secrets, on a tmpfs on Linux,
 // which its group and others may read but not write.
-func LoadConfig(filename string) (*Config, error) {
+func LoadConfig(filename string) (*config.Config, error) {
 	f, err := os.Open(filename)
 	if err != nil {
 		return nil, fmt.Errorf("read config file at %s: %w", filename, err)
@@ -31,7 +37,7 @@ func LoadConfig(filename string) (*Config, error) {
 		return nil, fmt.Errorf("read config file at %s: %w", filename, err)
 	}
 
-	store := &Store{}
+	store := &config.Store{}
 	switch {
 	case strings.HasSuffix(filename, ".json"):
 		err = json.Unmarshal(data, store)
@@ -61,17 +67,18 @@ func LoadConfig(filename string) (*Config, error) {
 	return store.Parse()
 }
 
-// SaveTo writes the settings of the config, its Store, to the file, as YAML
-// or JSON by its name, with mode 0600, as they may hold the router's private
-// key in router.address. It writes a new file and renames it over the old
-// one, so that a failed write keeps the old settings. So it needs a writable
-// directory, fails for a file mounted on its own, such as by a bind mount,
-// and replaces a symbolic link at the name with the file; the new file
-// belongs to the caller, and on Windows takes the directory's ACL. It writes
-// the Store alone, not the Config that embeds it, so that LoadConfig reads
-// the file back: a marshalled Config nests the settings under the name of
-// the embedded Store, and adds the fields that Parse derives.
-func (c *Config) SaveTo(filename string) error {
+// SaveConfig writes the settings of the config c, its Store, to the file, as
+// YAML or JSON by its name, with mode 0600, as they may hold the router's
+// private key in router.address. It writes a new file and renames it over
+// the old one, so that a failed write keeps the old settings. So it needs a
+// writable directory, fails for a file mounted on its own, such as by a bind
+// mount, and replaces a symbolic link at the name with the file; the new
+// file belongs to the caller, and on Windows takes the directory's ACL. It
+// writes the Store alone, not the config.Config that embeds it, so that
+// LoadConfig reads the file back: a marshalled config.Config nests the
+// settings under the name of the embedded Store, and adds the fields that
+// Store.Parse derives.
+func SaveConfig(c *config.Config, filename string) error {
 	var (
 		data []byte
 		err  error

@@ -1,4 +1,4 @@
-package config
+package storage
 
 import (
 	"bytes"
@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -59,32 +60,32 @@ func IdentityFile(dir, suite string) string {
 	return filepath.Join(dir, "identity-"+strings.ToLower(suite)+".json")
 }
 
-// LoadIdentity returns the router's own identity: from the identity file at
-// path, which --identity names, if it is set; else the identity of
-// router.suite, or, if router.suite is not set, the only identity, among the
-// identity files in the config directory dir and router.address. A config
-// holds an identity in router.address in place of an identity file, as for a
-// deployment that writes one file; it counts as an identity of its suite.
-// Without --identity, router.address must hold the same identity as the
-// identity file of its suite in dir, if that exists, also if router.suite
-// selects another suite; with --identity, the same identity as the file
-// that it names; so that the router never switches between two addresses
-// unnoticed. LoadIdentity writes nothing. It refuses an
-// identity of another suite than router.suite, and, on systems other than
+// LoadIdentity returns the router's own identity of the config c: from the
+// identity file at path, which --identity names, if it is set; else the
+// identity of router.suite, or, if router.suite is not set, the only
+// identity, among the identity files in the config directory dir and
+// router.address. A config holds an identity in router.address in place of
+// an identity file, as for a deployment that writes one file; it counts as
+// an identity of its suite. Without --identity, router.address must hold the
+// same identity as the identity file of its suite in dir, if that exists,
+// also if router.suite selects another suite; with --identity, the same
+// identity as the file that it names; so that the router never switches
+// between two addresses unnoticed. LoadIdentity writes nothing. It refuses
+// an identity of another suite than router.suite, and, on systems other than
 // Windows, an identity file that its group or others have access to, as it
 // holds the router's private key, unless it is a secret that Kubernetes
 // mounts, or Docker under /run/secrets, on a tmpfs on Linux, which its group
 // and others may read but not write, see providedSecret; LoadConfig refuses
 // such a config with router.address.
-func (c *Config) LoadIdentity(dir, path string) (*m.Address, error) {
+func LoadIdentity(c *config.Config, dir, path string) (*m.Address, error) {
 	var (
 		id  *m.Address
 		err error
 	)
 	if path != "" {
-		id, err = c.loadIdentityOfFlag(path)
+		id, err = loadIdentityOfFlag(c, path)
 	} else {
-		id, path, err = c.loadIdentityOfDir(dir)
+		id, path, err = loadIdentityOfDir(c, dir)
 	}
 	if err != nil {
 		return nil, err
@@ -102,7 +103,7 @@ func (c *Config) LoadIdentity(dir, path string) (*m.Address, error) {
 // loadIdentityOfFlag loads the identity file at path, which --identity
 // names. If router.address is set, it must hold the same identity, so that
 // the router does not leave the key of its address in the config unnoticed.
-func (c *Config) loadIdentityOfFlag(path string) (*m.Address, error) {
+func loadIdentityOfFlag(c *config.Config, path string) (*m.Address, error) {
 	_, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		// A new identity would conflict with router.address, so offer no
@@ -125,7 +126,7 @@ func (c *Config) loadIdentityOfFlag(path string) (*m.Address, error) {
 	if err != nil {
 		return nil, err
 	}
-	addr, err := c.routerAddress()
+	addr, err := routerAddress(c)
 	switch {
 	case err != nil:
 		return nil, err
@@ -146,8 +147,8 @@ func (c *Config) loadIdentityOfFlag(path string) (*m.Address, error) {
 // file of its suite both exist, they must hold the same identity, also if
 // router.suite selects another suite, so that the conflict shows before
 // router.suite changes to theirs.
-func (c *Config) loadIdentityOfDir(dir string) (*m.Address, string, error) {
-	addr, err := c.routerAddress()
+func loadIdentityOfDir(c *config.Config, dir string) (*m.Address, string, error) {
+	addr, err := routerAddress(c)
 	if err != nil {
 		return nil, "", err
 	}
@@ -155,7 +156,7 @@ func (c *Config) loadIdentityOfDir(dir string) (*m.Address, string, error) {
 	if addr != nil {
 		addrSuite, _ = m.SuiteOfKeyPairType(addr.Type) // routerAddress checked it.
 	}
-	path, err := c.identityFile(dir, addrSuite)
+	path, err := identityFile(c, dir, addrSuite)
 	switch {
 	case err != nil:
 		return nil, "", err
@@ -200,7 +201,7 @@ func (c *Config) loadIdentityOfDir(dir string) (*m.Address, string, error) {
 // suite exists. Other files in dir that look like identity files, such as a
 // backup, do not count. If there is no identity, the error names the command
 // that generates one.
-func (c *Config) identityFile(dir, addrSuite string) (string, error) {
+func identityFile(c *config.Config, dir, addrSuite string) (string, error) {
 	if c.Router.Suite != "" {
 		path := IdentityFile(dir, c.Router.Suite)
 		_, err := os.Lstat(path)
@@ -249,7 +250,7 @@ func (c *Config) identityFile(dir, addrSuite string) (string, error) {
 
 // routerAddress returns the verified identity of router.address, or nil if
 // it is not set.
-func (c *Config) routerAddress() (*m.Address, error) {
+func routerAddress(c *config.Config) (*m.Address, error) {
 	if c.Router.Address == (m.AddressStorage{}) {
 		return nil, nil //nolint:nilnil // Not set is not an error.
 	}
@@ -385,11 +386,11 @@ func WriteIdentity(path string, stored m.AddressStorage, replace bool) error {
 	return nil
 }
 
-// UseStateDir sets the state file to state.json in the state directory dir,
-// which it creates with mode 0700 if needed, also if the config sets the
-// deprecated system.statePath, whose folder the caller takes as dir. It
-// returns the absolute path of dir.
-func (c *Config) UseStateDir(dir string) (string, error) {
+// UseStateDir sets the state file of the config c to state.json in the state
+// directory dir, which it creates with mode 0700 if needed, also if the
+// config sets the deprecated system.statePath, whose folder the caller takes
+// as dir. It returns the absolute path of dir.
+func UseStateDir(c *config.Config, dir string) (string, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", fmt.Errorf("state directory: %w", err)

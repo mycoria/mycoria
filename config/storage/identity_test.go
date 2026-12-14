@@ -1,4 +1,4 @@
-package config
+package storage
 
 import (
 	"encoding/json"
@@ -9,7 +9,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
+)
+
+// The names of the suites that the tests use.
+const (
+	classicV1 = "ClassicV1"
+	liteV1    = "LiteV1"
+	solidV1   = "SolidV1"
 )
 
 // writeTestIdentity generates a privacy address of the suite and writes it
@@ -96,7 +104,7 @@ func TestLoadIdentitySelection(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			store := Store{Router: Router{Suite: tt.suite}}
+			store := config.Store{Router: config.Router{Suite: tt.suite}}
 			if tt.address != "" {
 				s, ok := m.GetSuite(tt.address)
 				if !ok {
@@ -113,8 +121,8 @@ func TestLoadIdentitySelection(t *testing.T) {
 				ids[address] = addr
 			}
 
-			c := MakeTestConfig(store)
-			id, err := c.LoadIdentity(dir, path)
+			c := config.MakeTestConfig(store)
+			id, err := LoadIdentity(c, dir, path)
 			if tt.want == "" {
 				if err == nil {
 					t.Fatalf("loaded %s", id.IP)
@@ -146,8 +154,8 @@ func TestLoadIdentitySuiteMismatch(t *testing.T) {
 	dir := t.TempDir()
 	writeTestIdentity(t, IdentityFile(dir, solidV1), liteV1)
 
-	c := MakeTestConfig(Store{Router: Router{Suite: solidV1}})
-	_, err := c.LoadIdentity(dir, "")
+	c := config.MakeTestConfig(config.Store{Router: config.Router{Suite: solidV1}})
+	_, err := LoadIdentity(c, dir, "")
 	if err == nil || !strings.Contains(err.Error(), "holds a LiteV1 identity") {
 		t.Fatalf("got error %v, want a suite mismatch", err)
 	}
@@ -306,8 +314,8 @@ func TestLoadIdentityOfAddress(t *testing.T) {
 	}
 
 	// The steps run in order on one config directory.
-	c := MakeTestConfig(Store{Router: Router{Address: stored}})
-	id, err := c.LoadIdentity(dir, "")
+	c := config.MakeTestConfig(config.Store{Router: config.Router{Address: stored}})
+	id, err := LoadIdentity(c, dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +336,7 @@ func TestLoadIdentityOfAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err = c.LoadIdentity(dir, "")
+	id, err = LoadIdentity(c, dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +347,7 @@ func TestLoadIdentityOfAddress(t *testing.T) {
 	// router.suite may select the identity file of another suite.
 	lite := writeTestIdentity(t, IdentityFile(dir, liteV1), liteV1)
 	c.Router.Suite = liteV1
-	id, err = c.LoadIdentity(dir, "")
+	id, err = LoadIdentity(c, dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +367,7 @@ func TestLoadIdentityOfAddress(t *testing.T) {
 	}
 	for _, step := range []struct{ suite, flag string }{{classicV1, ""}, {classicV1, path}, {liteV1, ""}} {
 		c.Router.Suite = step.suite
-		_, err = c.LoadIdentity(dir, step.flag)
+		_, err = LoadIdentity(c, dir, step.flag)
 		if !errors.Is(err, errIdentityConflict) {
 			t.Fatalf("got error %v, want %v", err, errIdentityConflict)
 		}
@@ -434,7 +442,7 @@ func TestLoadIdentityAccessHints(t *testing.T) {
 			if tt.flag {
 				flagPath = path
 			}
-			c := MakeTestConfig(Store{})
+			c := config.MakeTestConfig(config.Store{})
 			if tt.address {
 				addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
 				if err != nil {
@@ -444,9 +452,9 @@ func TestLoadIdentityAccessHints(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				c = MakeTestConfig(Store{Router: Router{Address: stored}})
+				c = config.MakeTestConfig(config.Store{Router: config.Router{Address: stored}})
 			}
-			_, err = c.LoadIdentity(dir, flagPath)
+			_, err = LoadIdentity(c, dir, flagPath)
 			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), wantChmod) {
 				t.Fatalf("got error %v, want one with %q and %q", err, want, wantChmod)
 			}
@@ -557,8 +565,8 @@ func TestLoadIdentityOfFlag(t *testing.T) {
 				}
 			}
 
-			c := MakeTestConfig(Store{Router: Router{Address: stored, Suite: tt.suite}})
-			got, err := c.LoadIdentity(dir, path)
+			c := config.MakeTestConfig(config.Store{Router: config.Router{Address: stored, Suite: tt.suite}})
+			got, err := LoadIdentity(c, dir, path)
 			entries, dirErr := os.ReadDir(dir)
 			if dirErr != nil {
 				t.Fatal(dirErr)
@@ -608,8 +616,8 @@ func TestLoadIdentityOfAddressInReadOnlyDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := MakeTestConfig(Store{Router: Router{Address: stored}})
-	id, err := c.LoadIdentity(dir, "")
+	c := config.MakeTestConfig(config.Store{Router: config.Router{Address: stored}})
+	id, err := LoadIdentity(c, dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,8 +675,8 @@ func TestLoadIdentityRefusesBadAddress(t *testing.T) {
 			}
 			tt.change(&stored)
 
-			c := MakeTestConfig(Store{Router: Router{Address: stored}})
-			_, err = c.LoadIdentity(dir, "")
+			c := config.MakeTestConfig(config.Store{Router: config.Router{Address: stored}})
+			_, err = LoadIdentity(c, dir, "")
 			if err == nil || !strings.Contains(err.Error(), "router.address") {
 				t.Fatalf("got error %v, want one about router.address", err)
 			}
@@ -747,8 +755,8 @@ func TestUseStateDir(t *testing.T) {
 		t.Parallel()
 
 		dir := filepath.Join(t.TempDir(), "state")
-		c := MakeTestConfig(Store{})
-		got, err := c.UseStateDir(dir)
+		c := config.MakeTestConfig(config.Store{})
+		got, err := UseStateDir(c, dir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -772,8 +780,8 @@ func TestUseStateDir(t *testing.T) {
 
 		parent := t.TempDir()
 		readOnlyDir(t, parent)
-		c := MakeTestConfig(Store{})
-		_, err := c.UseStateDir(filepath.Join(parent, "state"))
+		c := config.MakeTestConfig(config.Store{})
+		_, err := UseStateDir(c, filepath.Join(parent, "state"))
 		if err == nil || !strings.Contains(err.Error(), "pass --state-dir") {
 			t.Fatalf("got error %v, want one that names --state-dir", err)
 		}
@@ -783,8 +791,8 @@ func TestUseStateDir(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		c := MakeTestConfig(Store{System: System{StatePath: filepath.Join(dir, "old", "state.json")}})
-		_, err := c.UseStateDir(filepath.Join(dir, "state"))
+		c := config.MakeTestConfig(config.Store{System: config.System{StatePath: filepath.Join(dir, "old", "state.json")}})
+		_, err := UseStateDir(c, filepath.Join(dir, "state"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -792,26 +800,4 @@ func TestUseStateDir(t *testing.T) {
 			t.Errorf("state path %s, want %s in the state directory", c.System.StatePath, want)
 		}
 	})
-}
-
-// TestRouterSuiteSetting checks that a config with a router.suite that
-// routers do not support fails to load, so that a typo fails at startup with
-// the list of suites instead of as a missing identity file.
-func TestRouterSuiteSetting(t *testing.T) {
-	t.Parallel()
-
-	for _, suite := range []string{"solidv1", "X25519"} {
-		t.Run(suite, func(t *testing.T) {
-			t.Parallel()
-
-			_, err := Store{Router: Router{Suite: suite}}.parse(true)
-			if err == nil || !strings.Contains(err.Error(), "router.suite") {
-				t.Fatalf("got error %v, want one about router.suite", err)
-			}
-		})
-	}
-	_, err := Store{Router: Router{Suite: solidV1}}.parse(true)
-	if err != nil {
-		t.Fatal(err)
-	}
 }

@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/config/storage"
 )
 
 // unknownPID is what readPID returns for a PID file without a PID.
@@ -63,7 +63,7 @@ func lockState(dir string) (*stateLock, error) {
 	case errors.Is(err, errLocked):
 		return nil, lockedError(dir, readPIDFile(pidPath))
 	case errors.As(err, &openErr):
-		return nil, fmt.Errorf("lock state directory: %w: %s", err, config.AccessHint(dir, stateDirAccess))
+		return nil, fmt.Errorf("lock state directory: %w: %s", err, storage.AccessHint(dir, stateDirAccess))
 	case err != nil:
 		return nil, fmt.Errorf("lock state directory %s: %w: its file system must support file locks", dir, err)
 	}
@@ -125,11 +125,11 @@ func pidFileError(path string, err error) error {
 		return fmt.Errorf("open PID file: %s is a directory: remove it", path)
 	case statErr == nil && errors.Is(err, fs.ErrPermission):
 		// The file of a router that another user ran.
-		return fmt.Errorf("open PID file: %w: %s", err, config.AccessHint(path, "u+rw"))
+		return fmt.Errorf("open PID file: %w: %s", err, storage.AccessHint(path, "u+rw"))
 	default:
 		// A state directory that the router may not write, or search, as
 		// when its mode is 0600: then Stat fails too.
-		return fmt.Errorf("open PID file: %w: %s", err, config.AccessHint(filepath.Dir(path), stateDirAccess))
+		return fmt.Errorf("open PID file: %w: %s", err, storage.AccessHint(filepath.Dir(path), stateDirAccess))
 	}
 }
 
