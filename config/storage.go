@@ -17,7 +17,9 @@ import (
 // LoadConfig loads the config from the given file. On systems other than
 // Windows, it refuses a config that holds router.address, which holds the
 // router's private key, if its group or others have access to it, as
-// LoadIdentity refuses such an identity file.
+// LoadIdentity refuses such an identity file, unless it is a secret that
+// Kubernetes mounts, or Docker under /run/secrets, on a tmpfs on Linux,
+// which its group and others may read but not write.
 func LoadConfig(filename string) (*Config, error) {
 	f, err := os.Open(filename)
 	if err != nil {
@@ -50,7 +52,7 @@ func LoadConfig(filename string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("check config file %s: %w", filename, err)
 		}
-		if info.Mode().Perm()&keyFileModeMask != 0 {
+		if info.Mode().Perm()&keyFileMask(f) != 0 {
 			return nil, fmt.Errorf("config %s holds the router's private key in router.address, but its group or others have access (mode %s): "+keyFileModeHint,
 				filename, info.Mode().Perm(), filename)
 		}

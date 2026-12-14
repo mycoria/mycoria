@@ -22,10 +22,9 @@ type Router struct { //nolint:maligned
 	// identity file, as for a deployment that writes one file: it counts as
 	// an identity of its suite, see Config.LoadIdentity. As it holds the
 	// router's private key, LoadConfig refuses a config with it that its
-	// group or others have access to, on systems other than Windows: a
-	// secret mounted as the config needs mode 0400 and the router's user as
-	// its owner, which in Kubernetes, whose secret files belong to root,
-	// means a router that runs as root, without fsGroup.
+	// group or others have access to, on systems other than Windows, unless
+	// it is a secret that Kubernetes mounts, or Docker under /run/secrets, on
+	// a tmpfs on Linux, which its group and others may read but not write.
 	Address m.AddressStorage `json:"address,omitempty" yaml:"address,omitempty"`
 
 	// Suite selects the router's own identity: the one of the suite, from

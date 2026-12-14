@@ -31,7 +31,7 @@ func init() {
 			"else the one of the suite that --suite sets; without --suite, that is the default suite, also if the config directory holds an identity of another suite, which it leaves")
 	generateCmd.Flags().BoolVar(&generateInConfig, "identity-in-config", false,
 		"write the new identity into router.address of a new config, with mode 0600, and no identity file, for deployments that use one file, "+
-			"which only its owner may access, such as a mounted secret of mode 0400; "+
+			"which only its owner may access, unless it is a secret that Kubernetes mounts, or Docker under /run/secrets, on a tmpfs on Linux, which its group and others may read but not write; "+
 			"refuses an existing config and an identity file in the config directory, which the router would have to choose from")
 }
 

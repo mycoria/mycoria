@@ -27,14 +27,17 @@ const hasFileModes = runtime.GOOS != "windows"
 // have: any access by its group or others. Without group bits, the mask of
 // a POSIX ACL on the file is empty too, which keeps out its named users and
 // groups, whom the group bits would otherwise cover. NFSv4 ACLs have no
-// mask: LoadIdentity and LoadConfig do not see who else they let in.
+// mask: LoadIdentity and LoadConfig do not see who else they let in. A
+// secret that Kubernetes or Docker provides has secretKeyFileModeMask
+// instead.
 const keyFileModeMask = 0o077
 
 // keyFileModeHint says how to fix the mode of a file that holds the router's
 // private key; it takes the file's path.
-const keyFileModeHint = "run chmod 600 %s, or for a mounted secret, give it mode 0400 and the router's user as its owner where it is defined: " +
-	"Kubernetes secret files belong to root, so the router must run as root, with defaultMode 0400 and no fsGroup, which adds group read; " +
-	"Docker Swarm sets them with mode and uid, and Docker Compose takes them from the file on the host"
+const keyFileModeHint = "run chmod 600 %s, or for a Docker Compose secret, on the file on the host, " +
+	"or for a Nomad template, set perms = \"600\" and uid to the router's user; " +
+	"its group and others may read, but not write, a secret on a read-only tmpfs in a Kubernetes pod, if $KUBERNETES_SERVICE_HOST reaches the router, " +
+	"or on a tmpfs under /run/secrets in a Docker or Podman container"
 
 // badIdentityHint tells what to do about an identity file in the config
 // directory that does not load.
@@ -69,8 +72,10 @@ func IdentityFile(dir, suite string) string {
 // unnoticed. LoadIdentity writes nothing. It refuses an
 // identity of another suite than router.suite, and, on systems other than
 // Windows, an identity file that its group or others have access to, as it
-// holds the router's private key; LoadConfig refuses such a config with
-// router.address.
+// holds the router's private key, unless it is a secret that Kubernetes
+// mounts, or Docker under /run/secrets, on a tmpfs on Linux, which its group
+// and others may read but not write, see providedSecret; LoadConfig refuses
+// such a config with router.address.
 func (c *Config) LoadIdentity(dir, path string) (*m.Address, error) {
 	var (
 		id  *m.Address
@@ -282,10 +287,12 @@ func AccessHint(path, chmod string) string {
 
 // readIdentity loads and verifies the identity in the identity file at path.
 // It refuses, on systems other than Windows, a file that its group or others
-// have access to, as it holds the router's private key; and anything but a
-// regular file, a file over maxIdentityFileSize or with unknown fields, with
-// an error that ends in hint, which says what to do about such a file. A
-// file that the router may not open gets AccessHint instead.
+// have access to, as it holds the router's private key, unless keyFileMask
+// finds it a secret that Kubernetes or Docker provides, which its group and
+// others may then read but not write; and anything but a regular file, a
+// file over maxIdentityFileSize or with unknown fields, with an error that
+// ends in hint, which says what to do about such a file. A file that the
+// router may not open gets AccessHint instead.
 func readIdentity(path, hint string) (*m.Address, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrPermission) {
@@ -303,7 +310,7 @@ func readIdentity(path, hint string) (*m.Address, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("identity file %s is not a regular file: %s", path, hint)
 	}
-	if hasFileModes && info.Mode().Perm()&keyFileModeMask != 0 {
+	if hasFileModes && info.Mode().Perm()&keyFileMask(f) != 0 {
 		return nil, fmt.Errorf(
 			"identity file %s holds the router's private key, but its group or others have access (mode %s): "+keyFileModeHint,
 			path, info.Mode().Perm(), path,
