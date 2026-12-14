@@ -6,8 +6,7 @@
 # the packages without tests as uncovered, and is the one `go tool cover -func`
 # reports, which leaves out statements in package-level initializers. Go
 # releases can count statements differently, so measure with the release CI
-# runs, the latest patch release of the minor version in go.mod, before
-# changing the floor.
+# runs, the one in go.mod's go line, before changing the floor.
 set -eu
 
 cd "$(dirname "$0")/.."

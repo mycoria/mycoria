@@ -110,10 +110,8 @@ Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just vet`, 
 - `just check` would stop at the first failing step, and leave the rest unchecked.
 - A failure with an obvious fix goes back into the loop; any other failure becomes an open
   finding.
-- A `just vuln` finding in the standard library is about the local Go when the latest patch
-  release of the minor version in the `go` line has the fix
-  (`https://go.dev/dl/?mode=json&include=all`), because that release is what CI runs. Report
-  it as a note.
+- A `just vuln` finding in the standard library is about the local Go when the Go release in
+  the `go` line has the fix, because that release is what CI runs. Report it as a note.
 - Ignore what `gofmt -l .` lists under `.claude/`: the worktrees of other sessions, which git
   ignores and CI never sees.
 

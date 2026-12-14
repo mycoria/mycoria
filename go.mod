@@ -1,6 +1,6 @@
 module github.com/mycoria/mycoria
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/brianvoe/gofakeit v3.18.0+incompatible

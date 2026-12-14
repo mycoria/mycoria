@@ -121,8 +121,8 @@ Run `just vuln` only now, after the last mutant run. Its advisories come from th
 vulnerability database, but running it last keeps every advisory out of the context while the
 mutant runs of Step 4 execute code you write without a prompt.
 
-A finding in the standard library is about the local Go when the latest patch release of the
-minor version in the `go` line has the fix, as in `/update-deps`.
+A finding in the standard library is about the local Go when the Go release in the `go` line
+has the fix, because that release is what CI runs.
 
 ## Step 6 — Report
 
