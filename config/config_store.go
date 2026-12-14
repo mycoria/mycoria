@@ -18,18 +18,21 @@ type Store struct {
 
 // Router defines all configuration regarding the overlay network itself.
 type Router struct { //nolint:maligned
-	// Address is the router's identity in configs from before identity
-	// files, which makes the setting router.address deprecated: the router
-	// moves it into the identity file of its suite in the config directory
-	// when it starts. It does not start if it cannot write that file, or if
-	// the file holds another identity. See Config.LoadIdentity.
+	// Address is the router's identity, held in the config in place of an
+	// identity file, as for a deployment that writes one file: it counts as
+	// an identity of its suite, see Config.LoadIdentity. As it holds the
+	// router's private key, LoadConfig refuses a config with it that its
+	// group or others have access to, on systems other than Windows: a
+	// secret mounted as the config needs mode 0400 and the router's user as
+	// its owner, which in Kubernetes, whose secret files belong to root,
+	// means a router that runs as root, without fsGroup.
 	Address m.AddressStorage `json:"address,omitempty" yaml:"address,omitempty"`
 
-	// Suite selects the router's own identity: the file
-	// identity-<suite in lower case>.json in the config directory, which
-	// `mycoria config generate --suite <suite>` writes. If it is not set,
-	// the router uses the one identity file in the config directory. The
-	// --identity flag names an identity file instead.
+	// Suite selects the router's own identity: the one of the suite, from
+	// the file identity-<suite in lower case>.json in the config directory,
+	// which `mycoria config generate --suite <suite>` writes, or from
+	// Address. If it is not set, the router uses the only identity among
+	// them. The --identity flag names an identity file instead.
 	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
 
 	// Universe holds the "universe" the router is in.

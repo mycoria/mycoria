@@ -36,21 +36,26 @@ func writeTestIdentity(t *testing.T, path, suite string) *m.Address {
 	return addr
 }
 
-// TestLoadIdentitySelection checks which identity file LoadIdentity loads:
-// the one that --identity names, else the one of router.suite, else the one
-// identity file in the config directory; and that it refuses to guess
-// between several, refuses an identity of another suite than router.suite,
-// and names the generate command when there is none, so that a router never
-// starts with an identity that its config did not select.
+// TestLoadIdentitySelection checks which identity LoadIdentity loads: the
+// file that --identity names, else the identity of router.suite, else the one
+// identity, among the identity files in the config directory and
+// router.address, which counts as an identity of its suite; and that it
+// refuses to guess between several, refuses an identity of another suite
+// than router.suite, refuses router.address next to another identity of its
+// suite also if router.suite selects a third, and names the generate command
+// when there is none, so that a router never starts with an identity that
+// its config did not select.
 func TestLoadIdentitySelection(t *testing.T) {
 	t.Parallel()
 
+	const address = "router.address"
 	tests := []struct {
 		name    string
 		files   []string // Suites of the identity files in the config directory.
+		address string   // Suite of the identity that router.address holds.
 		suite   string   // router.suite.
 		flag    string   // Suite of an identity file that --identity names.
-		want    string   // Suite of the identity that loads.
+		want    string   // Suite of the identity file that loads, or address.
 		wantErr error
 		errText string
 	}{
@@ -63,6 +68,13 @@ func TestLoadIdentitySelection(t *testing.T) {
 		{name: "flag", files: []string{solidV1, liteV1}, flag: classicV1, want: classicV1},
 		{name: "flag and router.suite", files: []string{solidV1}, suite: liteV1, flag: liteV1, want: liteV1},
 		{name: "flag of another suite than router.suite", suite: solidV1, flag: liteV1, errText: "router.suite is SolidV1"},
+		{name: "router.address alone", address: classicV1, want: address},
+		{name: "router.address of router.suite", address: liteV1, suite: liteV1, want: address},
+		{name: "router.address and a file", files: []string{solidV1}, address: liteV1, wantErr: errSeveralIdentities, errText: "router.address (LiteV1)"},
+		{name: "router.address and the file of router.suite", files: []string{solidV1}, address: liteV1, suite: solidV1, want: solidV1},
+		{name: "router.address of router.suite and a file", files: []string{solidV1}, address: liteV1, suite: liteV1, want: address},
+		{name: "router.address of another suite than router.suite", address: liteV1, suite: solidV1, wantErr: errNoIdentity, errText: "set router.suite to LiteV1, and keep no other identity of LiteV1"},
+		{name: "router.address, another identity of its suite and router.suite of a third", files: []string{solidV1, liteV1}, address: liteV1, suite: solidV1, wantErr: errIdentityConflict, errText: "remove router.address"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,7 +96,24 @@ func TestLoadIdentitySelection(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c := MakeTestConfig(Store{Router: Router{Suite: tt.suite}})
+			store := Store{Router: Router{Suite: tt.suite}}
+			if tt.address != "" {
+				s, ok := m.GetSuite(tt.address)
+				if !ok {
+					t.Fatalf("unknown suite %s", tt.address)
+				}
+				addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), s.KeyPairType())
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.Router.Address, err = addr.Store()
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids[address] = addr
+			}
+
+			c := MakeTestConfig(store)
 			id, err := c.LoadIdentity(dir, path)
 			if tt.want == "" {
 				if err == nil {
@@ -142,6 +171,8 @@ func TestReadIdentityRefusesBadFiles(t *testing.T) {
 		{name: "owner only", change: nil, loads: true},
 		{name: "owner read only", change: chmod(0o400), loads: true},
 		{name: "readable by group", change: chmod(0o640), errText: chmodHint, unix: true},
+		{name: "read only by owner and group", change: chmod(0o440), errText: chmodHint, unix: true},
+		{name: "writable by group", change: chmod(0o620), errText: chmodHint, unix: true},
 		{name: "readable by others", change: chmod(0o604), errText: chmodHint, unix: true},
 		{name: "writable by others", change: chmod(0o602), errText: chmodHint, unix: true},
 		{name: "directory", change: func(t *testing.T, path string) string {
@@ -253,13 +284,15 @@ func rewriteStored(change func(*m.AddressStorage)) func(t *testing.T, path strin
 	})
 }
 
-// TestMoveAddressToIdentityFile checks that a config from before identity
-// files keeps its router's address: LoadIdentity moves router.address into
-// the identity file of its suite, with mode 0600, and loads it again on the
-// next start; and that a router.address of another identity than the file's
-// stops the start, without writing over the file, so that the router never
-// switches to another address unnoticed.
-func TestMoveAddressToIdentityFile(t *testing.T) {
+// TestLoadIdentityOfAddress checks that router.address is the router's
+// identity in place of an identity file: LoadIdentity loads it and writes
+// nothing into the config directory; an identity file of its suite with the
+// same identity loads too, as does the file of another suite that
+// router.suite selects; and an identity file of its suite with another
+// identity stops the start, also when --identity names that file or
+// router.suite selects another suite, without writing over the file, so
+// that the router never switches to another address unnoticed.
+func TestLoadIdentityOfAddress(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -281,25 +314,41 @@ func TestMoveAddressToIdentityFile(t *testing.T) {
 	if id.IP != first.IP {
 		t.Fatalf("loaded %s, want router.address %s", id.IP, first.IP)
 	}
-	path := IdentityFile(dir, classicV1)
-	info, err := os.Stat(path)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hasFileModes && info.Mode().Perm() != 0o600 {
-		t.Errorf("identity file has mode %s, want 0600", info.Mode().Perm())
+	if len(entries) != 0 {
+		t.Fatalf("wrote %s", entries[0].Name())
 	}
 
-	// The next start loads the moved identity.
+	// An identity file of the same identity loads too.
+	path := IdentityFile(dir, classicV1)
+	err = WriteIdentity(path, stored, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	id, err = c.LoadIdentity(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if id.IP != first.IP {
-		t.Fatalf("loaded %s, want the moved address %s", id.IP, first.IP)
+		t.Fatalf("loaded %s, want %s", id.IP, first.IP)
 	}
 
-	// Another router.address stops the start, also with --identity.
+	// router.suite may select the identity file of another suite.
+	lite := writeTestIdentity(t, IdentityFile(dir, liteV1), liteV1)
+	c.Router.Suite = liteV1
+	id, err = c.LoadIdentity(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.IP != lite.IP {
+		t.Fatalf("loaded %s, want the LiteV1 identity %s", id.IP, lite.IP)
+	}
+
+	// Another router.address stops the start, also with --identity and with
+	// router.suite of another suite.
 	second, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
 	if err != nil {
 		t.Fatal(err)
@@ -308,8 +357,9 @@ func TestMoveAddressToIdentityFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, flag := range []string{"", path} {
-		_, err = c.LoadIdentity(dir, flag)
+	for _, step := range []struct{ suite, flag string }{{classicV1, ""}, {classicV1, path}, {liteV1, ""}} {
+		c.Router.Suite = step.suite
+		_, err = c.LoadIdentity(dir, step.flag)
 		if !errors.Is(err, errIdentityConflict) {
 			t.Fatalf("got error %v, want %v", err, errIdentityConflict)
 		}
@@ -324,16 +374,17 @@ func TestMoveAddressToIdentityFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if id.IP != first.IP {
-		t.Errorf("identity file holds %s, want the moved address %s", id.IP, first.IP)
+		t.Errorf("identity file holds %s, want %s", id.IP, first.IP)
 	}
 }
 
 // TestLoadIdentityAccessHints checks that an identity file or config
 // directory that the router may not access, as when another user generated
 // it, stops the start with a hint to run the router as its owner, rather
-// than with the bare system error, and that the hint asks only for the
-// access that the router needs: to read the identity file, to search the
-// directory, and to write into it to move router.address there.
+// than with the bare system error, also when router.address holds an
+// identity, as a file in the directory may select another; and that the hint
+// asks only for the access that the router needs: to read the identity file,
+// and to search the directory.
 func TestLoadIdentityAccessHints(t *testing.T) {
 	t.Parallel()
 	if !hasFileModes {
@@ -394,7 +445,6 @@ func TestLoadIdentityAccessHints(t *testing.T) {
 					t.Fatal(err)
 				}
 				c = MakeTestConfig(Store{Router: Router{Address: stored}})
-				wantChmod = "chmod u+wx on it"
 			}
 			_, err = c.LoadIdentity(dir, flagPath)
 			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), wantChmod) {
@@ -462,13 +512,14 @@ func TestLoadIdentityOfFlag(t *testing.T) {
 		file    string // What the flag's file is.
 		wantErr error
 		errText string
+		errLack string // What the error must not offer.
 	}{
 		{name: "file", file: identity},
 		{name: "router.address of the file", address: same, file: identity},
 		{name: "router.address of another identity", address: other, file: identity, wantErr: errIdentityConflict, errText: "pass a file that holds it with --identity"},
 		{name: "missing file", file: missing, wantErr: errNoIdentity, errText: "router.json`, with the same directory flags, or drop --identity"},
 		{name: "missing file of router.suite", suite: classicV1, file: missing, wantErr: errNoIdentity, errText: "router.json --suite ClassicV1`"},
-		{name: "missing file with router.address", address: other, file: missing, wantErr: errNoIdentity, errText: "or drop --identity to use router.address"},
+		{name: "missing file with router.address", address: other, file: missing, wantErr: errNoIdentity, errText: "copy router.address into an identity file there", errLack: "config generate"},
 		{name: "broken file", file: broken, errText: "pass another identity file with --identity"},
 	}
 	for _, tt := range tests {
@@ -525,6 +576,9 @@ func TestLoadIdentityOfFlag(t *testing.T) {
 				if !strings.Contains(err.Error(), tt.errText) {
 					t.Errorf("error %q lacks the hint %q", err, tt.errText)
 				}
+				if tt.errLack != "" && strings.Contains(err.Error(), tt.errLack) {
+					t.Errorf("error %q offers %q", err, tt.errLack)
+				}
 				return
 			}
 			if err != nil {
@@ -537,11 +591,10 @@ func TestLoadIdentityOfFlag(t *testing.T) {
 	}
 }
 
-// TestMoveAddressToReadOnlyDir checks that a router whose config holds
-// router.address does not start when it cannot move it into its identity
-// file, as in a read-only config directory, and that the error says how to
-// move it: the router never runs on an identity that only the config holds.
-func TestMoveAddressToReadOnlyDir(t *testing.T) {
+// TestLoadIdentityOfAddressInReadOnlyDir checks that a router whose config
+// holds router.address starts in a read-only config directory, as it writes
+// nothing there.
+func TestLoadIdentityOfAddressInReadOnlyDir(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -556,14 +609,12 @@ func TestMoveAddressToReadOnlyDir(t *testing.T) {
 	}
 
 	c := MakeTestConfig(Store{Router: Router{Address: stored}})
-	_, err = c.LoadIdentity(dir, "")
-	if err == nil {
-		t.Fatal("loaded")
+	id, err := c.LoadIdentity(dir, "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, hint := range []string{"write access to " + dir, "--identity", "only copy"} {
-		if !strings.Contains(err.Error(), hint) {
-			t.Errorf("error %q lacks the hint %q", err, hint)
-		}
+	if id.IP != addr.IP {
+		t.Errorf("loaded %s, want %s", id.IP, addr.IP)
 	}
 }
 
@@ -588,11 +639,10 @@ func readOnlyDir(t *testing.T, dir string) {
 	}
 }
 
-// TestMoveAddressRefusesBadAddress checks that LoadIdentity writes no
-// identity file from a router.address that does not verify, so that a
-// tampered config does not become an identity file that the router then
-// trusts.
-func TestMoveAddressRefusesBadAddress(t *testing.T) {
+// TestLoadIdentityRefusesBadAddress checks that LoadIdentity refuses a
+// router.address that does not verify, so that the router never runs on an
+// address whose key does not match it, and writes no identity file from it.
+func TestLoadIdentityRefusesBadAddress(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {

@@ -12,9 +12,9 @@ import (
 
 // TestLockStateAndLoadIdentity checks that the router locks its state
 // directory, which the deprecated system.statePath may set to its folder, and
-// keeps its state in state.json there; and that it locks before it loads the
-// identity, so that a second router on the same state stops before it moves
-// router.address into the config directory.
+// keeps its state in state.json there; that a second router on the same
+// state stops with the lock's error; and that the router loads the identity
+// that router.address holds.
 func TestLockStateAndLoadIdentity(t *testing.T) {
 	t.Parallel()
 
@@ -53,7 +53,6 @@ func TestLockStateAndLoadIdentity(t *testing.T) {
 			}
 
 			// The steps run in order on one state directory.
-			// Another router holds the state: nothing is moved.
 			other, err := lockState(stateDir)
 			if err != nil {
 				t.Fatal(err)
@@ -62,13 +61,6 @@ func TestLockStateAndLoadIdentity(t *testing.T) {
 			_, _, err = lockStateAndLoadIdentity(c, p, "")
 			if err == nil || !strings.Contains(err.Error(), "another router runs") {
 				t.Fatalf("got error %v, want one that another router runs", err)
-			}
-			entries, err := os.ReadDir(p.configDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(entries) != 0 {
-				t.Errorf("moved router.address into %s while another router holds the state", entries[0].Name())
 			}
 
 			// Once it stopped, the router starts and holds the lock.

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -10,6 +12,9 @@ import (
 
 	"github.com/mycoria/mycoria/m"
 )
+
+// testListen is the listener of the configs that the tests write.
+const testListen = "tcp:47369"
 
 // TestLoadConfigUnknownType checks that a config file of a type that
 // LoadConfig does not read fails with an error that names the file and the
@@ -57,7 +62,7 @@ func TestLoadYAML(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				data, err := yaml.Marshal(Store{Router: Router{Address: stored, Listen: []string{"tcp:47369"}}})
+				data, err := yaml.Marshal(Store{Router: Router{Address: stored, Listen: []string{testListen}}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -76,6 +81,223 @@ func TestLoadYAML(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestLoadConfigRefusesExposedKey checks that a config that holds
+// router.address, whose private key it holds, loads only if its group and
+// others have no access to it, as for an identity file, and that the error
+// says how to fix the mode; a config without router.address loads whatever
+// its mode.
+func TestLoadConfigRefusesExposedKey(t *testing.T) {
+	t.Parallel()
+	if !hasFileModes {
+		t.Skip("no Unix file modes")
+	}
+
+	addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := addr.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name    string
+		address bool
+		mode    os.FileMode
+		ok      bool
+	}{
+		{name: "router.address, 0600", address: true, mode: 0o600, ok: true},
+		{name: "router.address, 0400", address: true, mode: 0o400, ok: true},
+		{name: "router.address, 0640", address: true, mode: 0o640},
+		{name: "router.address, 0440", address: true, mode: 0o440},
+		{name: "router.address, 0604", address: true, mode: 0o604},
+		{name: "no router.address, 0644", mode: 0o644, ok: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := Store{Router: Router{Listen: []string{testListen}}}
+			if tt.address {
+				store.Router.Address = stored
+			}
+			data, err := yaml.Marshal(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			err = os.WriteFile(path, data, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = os.Chmod(path, tt.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = LoadConfig(path)
+			switch {
+			case tt.ok && err != nil:
+				t.Fatal(err)
+			case !tt.ok && (err == nil || !strings.Contains(err.Error(), "chmod 600 "+path)):
+				t.Fatalf("got error %v, want one that says to run chmod 600", err)
+			}
+		})
+	}
+}
+
+// TestSaveToReplaces checks that SaveTo replaces a config with a new file of
+// mode 0600, also if it existed with another, rather than writing it in
+// place, which a hard link to the old file shows, and leaves no temporary
+// file in the directory: a failed write then keeps the old settings, and
+// the private key in router.address is not exposed.
+func TestSaveToReplaces(t *testing.T) {
+	t.Parallel()
+	if !hasFileModes {
+		t.Skip("no Unix file modes")
+	}
+
+	addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := addr.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	err = os.WriteFile(path, []byte(strings.Repeat("old: settings\n", 500)), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.Chmod(path, 0o644) //nolint:gosec // A config that others can read, which SaveTo replaces.
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(filepath.Dir(path), "old.yaml")
+	err = os.Link(path, link)
+	if err != nil {
+		t.Skipf("no hard links: %v", err)
+	}
+	c := MakeTestConfig(Store{Router: Router{Address: stored, Listen: []string{testListen}}})
+	err = c.SaveTo(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("config has mode %s, want 0600", info.Mode().Perm())
+	}
+	want, err := yaml.Marshal(&c.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("config holds:\n%s\nwant:\n%s", got, want)
+	}
+	old, err := os.ReadFile(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(old) != strings.Repeat("old: settings\n", 500) {
+		t.Error("wrote the config in place, over the old file")
+	}
+	checkOnlyEntries(t, filepath.Dir(path), "config.yaml", "old.yaml")
+	_, err = LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSaveToFailsCleanly checks that a SaveTo that cannot replace the
+// config, here as a directory is in its place, returns an error and leaves
+// no temporary file, which would hold the private key in router.address.
+func TestSaveToFailsCleanly(t *testing.T) {
+	t.Parallel()
+
+	addr, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := addr.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	err = os.Mkdir(path, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.WriteFile(filepath.Join(path, "keep"), nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := MakeTestConfig(Store{Router: Router{Address: stored, Listen: []string{testListen}}})
+	err = c.SaveTo(path)
+	if err == nil {
+		t.Fatal("replaced a directory")
+	}
+	checkOnlyEntries(t, dir, "config.yaml")
+}
+
+// checkOnlyEntries checks that the directory dir holds exactly the entries
+// with the given names.
+func checkOnlyEntries(t *testing.T, dir string, names ...string) {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(entries))
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	if !reflect.DeepEqual(got, names) {
+		t.Errorf("%s holds %v, want %v", dir, got, names)
+	}
+}
+
+// TestSaveToLoads checks that a config that SaveTo writes, as YAML or JSON,
+// loads with the same settings, so that they are not nested under the name
+// of the embedded Store, where LoadConfig does not read them.
+func TestSaveToLoads(t *testing.T) {
+	t.Parallel()
+
+	for _, file := range []string{"config.yaml", "config.yml", "config.json"} {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+
+			c, err := Store{
+				Router:        Router{Listen: []string{testListen}, Universe: "u1", UniverseSecret: "secret"},
+				System:        System{TunName: "myco1"},
+				ResolveConfig: map[string]string{"printer.myco": "fd00::7"},
+			}.Parse()
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), file)
+			err = c.SaveTo(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(loaded.Store, c.Store) {
+				t.Errorf("loaded %+v, want %+v", loaded.Store, c.Store)
+			}
+		})
 	}
 }
 

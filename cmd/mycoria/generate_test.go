@@ -153,8 +153,8 @@ func TestWriteGenerated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Kept the config") {
-		t.Errorf("output does not say that it kept the config:\n%s", out.String())
+	if !strings.Contains(out.String(), "Kept the config") || !strings.Contains(out.String(), "if it holds router.address") {
+		t.Errorf("output does not say that it kept the config, which may hold router.address:\n%s", out.String())
 	}
 	if !strings.Contains(out.String(), "unless the config sets system.statePath") {
 		t.Errorf("output names the state file without system.statePath, which the kept config may set:\n%s", out.String())
@@ -230,6 +230,88 @@ func TestGenerateNextToOldConfig(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "remove router.address") {
 		t.Fatalf("got error %v, want one that says to remove router.address", err)
 	}
+}
+
+// TestGenerateIdentityInConfig checks that "config generate
+// --identity-in-config" writes one file, a config with the new identity in
+// router.address, which loads with its mode and from which the router loads
+// its identity; and that it refuses an existing config, an identity file in
+// the config directory, --identity and --replace, so that it never writes
+// over a config or leaves the router two identities to choose from.
+//
+// It does not run in parallel, as it sets the command's flags, which are
+// process-wide; the steps run in order on one config directory.
+func TestGenerateIdentityInConfig(t *testing.T) { //nolint:paralleltest // Sets process-wide flags.
+	dir := t.TempDir()
+	dirs := []*string{dirFlag, configDirFlag, stateDirFlag, identityFlag, configFile}
+	saved := make([]string, len(dirs))
+	for i, flag := range dirs {
+		saved[i] = *flag
+	}
+	savedSuite, savedReplace, savedInConfig := generateSuite, generateReplace, generateInConfig
+	t.Cleanup(func() {
+		for i, flag := range dirs {
+			*flag = saved[i]
+		}
+		generateSuite, generateReplace, generateInConfig = savedSuite, savedReplace, savedInConfig
+	})
+	*dirFlag, *configDirFlag, *stateDirFlag, *identityFlag, *configFile = dir, "", "", "", ""
+	generateSuite, generateReplace, generateInConfig = m.DefaultSuite, false, true
+	// Execute sets the context, which generate passes to the key generation.
+	generateCmd.SetContext(t.Context())
+
+	err := generate(generateCmd, []string{"DE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, configFileName)
+	c, err := config.LoadConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Router.Address == (m.AddressStorage{}) || c.Router.Suite != m.DefaultSuite {
+		t.Fatalf("config has router.address %q and router.suite %q, want an identity of %s", c.Router.Address.IP, c.Router.Suite, m.DefaultSuite)
+	}
+	for _, suite := range m.SuiteNames() {
+		_, err := os.Lstat(config.IdentityFile(dir, suite))
+		if err == nil {
+			t.Errorf("wrote the identity file of %s", suite)
+		}
+	}
+	id, err := c.LoadIdentity(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.IP.String() != c.Router.Address.IP {
+		t.Errorf("loaded %s, want router.address %s", id.IP, c.Router.Address.IP)
+	}
+
+	refused := func(want string) {
+		t.Helper()
+		err := generate(generateCmd, []string{"DE"})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got error %v, want one with %q", err, want)
+		}
+	}
+	refused("the config " + configPath + " exists")
+	err = os.Remove(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityPath := config.IdentityFile(dir, classicV1)
+	stored, err := id.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = config.WriteIdentity(identityPath, stored, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused("identity file " + identityPath)
+	*identityFlag = filepath.Join(t.TempDir(), "router.json")
+	refused("drop --identity")
+	*identityFlag, generateReplace = "", true
+	refused("drop --replace")
 }
 
 // TestWriteGeneratedAgain checks that "config generate" says what to do when

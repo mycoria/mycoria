@@ -17,13 +17,28 @@ import (
 )
 
 // hasFileModes is whether the system has Unix file modes, which LoadIdentity
-// checks for access to the identity file; Windows has ACLs instead, which it
-// does not check.
+// checks for access to the identity file, and LoadConfig for access to a
+// config that holds router.address; Windows has ACLs instead, which they do
+// not check.
 const hasFileModes = runtime.GOOS != "windows"
+
+// keyFileModeMask holds the mode bits that a file with the router's private
+// key, an identity file or a config that holds router.address, must not
+// have: any access by its group or others. Without group bits, the mask of
+// a POSIX ACL on the file is empty too, which keeps out its named users and
+// groups, whom the group bits would otherwise cover. NFSv4 ACLs have no
+// mask: LoadIdentity and LoadConfig do not see who else they let in.
+const keyFileModeMask = 0o077
+
+// keyFileModeHint says how to fix the mode of a file that holds the router's
+// private key; it takes the file's path.
+const keyFileModeHint = "run chmod 600 %s, or for a mounted secret, give it mode 0400 and the router's user as its owner where it is defined: " +
+	"Kubernetes secret files belong to root, so the router must run as root, with defaultMode 0400 and no fsGroup, which adds group read; " +
+	"Docker Swarm sets them with mode and uid, and Docker Compose takes them from the file on the host"
 
 // badIdentityHint tells what to do about an identity file in the config
 // directory that does not load.
-const badIdentityHint = "restore it from a backup, or remove it: the router then moves router.address there if the config holds it, or asks for a new identity"
+const badIdentityHint = "restore it from a backup, or remove it: the router then selects among the identities left, router.address included, or asks for a new identity"
 
 // maxIdentityFileSize bounds what LoadIdentity reads of an identity file: a
 // SolidV1 identity takes about 6 KB.
@@ -31,7 +46,7 @@ const maxIdentityFileSize = 64 << 10
 
 var (
 	errNoIdentity        = errors.New("no identity file")
-	errSeveralIdentities = errors.New("several identity files")
+	errSeveralIdentities = errors.New("several identities")
 	errIdentityConflict  = errors.New("router.address and the identity file hold different identities")
 )
 
@@ -42,15 +57,20 @@ func IdentityFile(dir, suite string) string {
 }
 
 // LoadIdentity returns the router's own identity: from the identity file at
-// path, which --identity names, if it is set; else from the identity file of
-// router.suite in the config directory dir, else from the one identity file
-// of a supported suite in dir. Without path, it first moves the identity of
-// router.address, which configs from before identity files hold, into the
-// identity file of its suite in dir; see moveAddressToIdentityFile. With
-// path, router.address must hold the identity of that file, if it is set,
-// and it writes nothing. It refuses an identity of another suite than
-// router.suite, and, on systems other than Windows, an identity file that its
-// group or others have access to, as it holds the router's private key.
+// path, which --identity names, if it is set; else the identity of
+// router.suite, or, if router.suite is not set, the only identity, among the
+// identity files in the config directory dir and router.address. A config
+// holds an identity in router.address in place of an identity file, as for a
+// deployment that writes one file; it counts as an identity of its suite.
+// Without --identity, router.address must hold the same identity as the
+// identity file of its suite in dir, if that exists, also if router.suite
+// selects another suite; with --identity, the same identity as the file
+// that it names; so that the router never switches between two addresses
+// unnoticed. LoadIdentity writes nothing. It refuses an
+// identity of another suite than router.suite, and, on systems other than
+// Windows, an identity file that its group or others have access to, as it
+// holds the router's private key; LoadConfig refuses such a config with
+// router.address.
 func (c *Config) LoadIdentity(dir, path string) (*m.Address, error) {
 	var (
 		id  *m.Address
@@ -76,26 +96,25 @@ func (c *Config) LoadIdentity(dir, path string) (*m.Address, error) {
 
 // loadIdentityOfFlag loads the identity file at path, which --identity
 // names. If router.address is set, it must hold the same identity, so that
-// the router does not leave the key of its address in the config unnoticed;
-// as the router does not use the config directory's identity files then, it
-// writes no file there, so that a copy of router.address can be checked in
-// a read-only config directory before router.address is removed.
+// the router does not leave the key of its address in the config unnoticed.
 func (c *Config) loadIdentityOfFlag(path string) (*m.Address, error) {
 	_, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		// A new identity would conflict with router.address, so offer no
+		// generate command then.
+		if c.Router.Address != (m.AddressStorage{}) {
+			return nil, fmt.Errorf("%w at %s, which --identity names: the config holds router.address, which a new identity would conflict with: "+
+				"copy router.address into an identity file there, or drop --identity, so that the router selects among router.address and the identity files of the config directory",
+				errNoIdentity, path)
+		}
 		// Name the suite, so that the command does not generate one of the
-		// default suite that router.suite refuses; and router.address, so
-		// that its key is not replaced by a new one.
+		// default suite that router.suite refuses.
 		generate := "mycoria config generate --identity " + path
 		if c.Router.Suite != "" {
 			generate += " --suite " + c.Router.Suite
 		}
-		drop := "or drop --identity"
-		if c.Router.Address != (m.AddressStorage{}) {
-			drop = "or drop --identity to use router.address"
-		}
-		return nil, fmt.Errorf("%w at %s, which --identity names: generate one with `%s`, with the same directory flags, %s",
-			errNoIdentity, path, generate, drop)
+		return nil, fmt.Errorf("%w at %s, which --identity names: generate one with `%s`, with the same directory flags, or drop --identity",
+			errNoIdentity, path, generate)
 	}
 	id, err := readIdentity(path, "restore it from a backup, or pass another identity file with --identity")
 	if err != nil {
@@ -116,59 +135,111 @@ func (c *Config) loadIdentityOfFlag(path string) (*m.Address, error) {
 	return id, nil
 }
 
-// loadIdentityOfDir moves router.address into its identity file in the
-// config directory dir, then loads the identity file that identityFile
-// selects, and returns it with its path.
+// loadIdentityOfDir loads the identity that identityFile selects: an
+// identity file in the config directory dir, or router.address. It returns
+// the identity with where it is from. If router.address and the identity
+// file of its suite both exist, they must hold the same identity, also if
+// router.suite selects another suite, so that the conflict shows before
+// router.suite changes to theirs.
 func (c *Config) loadIdentityOfDir(dir string) (*m.Address, string, error) {
-	err := c.moveAddressToIdentityFile(dir)
+	addr, err := c.routerAddress()
 	if err != nil {
 		return nil, "", err
 	}
-	path, err := c.identityFile(dir)
-	if err != nil {
+	addrSuite := ""
+	if addr != nil {
+		addrSuite, _ = m.SuiteOfKeyPairType(addr.Type) // routerAddress checked it.
+	}
+	path, err := c.identityFile(dir, addrSuite)
+	switch {
+	case err != nil:
 		return nil, "", err
+	case path == "":
+		return addr, "router.address", nil
 	}
 	id, err := readIdentity(path, badIdentityHint)
 	if err != nil {
 		return nil, "", err
 	}
+	if addr == nil {
+		return id, path, nil
+	}
+	addrPath := IdentityFile(dir, addrSuite)
+	same := id
+	if path != addrPath {
+		same, err = readIdentity(addrPath, badIdentityHint)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			slog.Warn("router.address is not used, as router.suite selects another suite: "+
+				"set router.suite to its suite to use it, or remove it, which deletes its private key unless you keep a copy",
+				"address", addr.IP, "suite", addrSuite)
+			return id, path, nil
+		case err != nil:
+			return nil, "", err
+		}
+	}
+	if addr.IP != same.IP {
+		return nil, "", fmt.Errorf("%w: router.address is %s, identity file %s is %s: "+
+			"to keep %s, move the identity file away; to keep %s, remove router.address from the config, which deletes the private key of %s unless you keep a copy",
+			errIdentityConflict, addr.IP, addrPath, same.IP, addr.IP, same.IP, addr.IP)
+	}
+	slog.Info("router.address holds the identity of the identity file: keep one of them", "file", addrPath)
 	return id, path, nil
 }
 
 // identityFile returns the path of the identity file of router.suite in the
 // config directory dir, or, if router.suite is not set, of the one identity
-// file of a supported suite in dir. Other files in dir that look like
-// identity files, such as a backup, do not count. If there is no such file,
-// the error names the command that generates one.
-func (c *Config) identityFile(dir string) (string, error) {
+// of a supported suite, where router.address, of the suite addrSuite if that
+// is not empty, counts as an identity of its suite. It returns an empty path
+// for router.address, which it selects only where no identity file of its
+// suite exists. Other files in dir that look like identity files, such as a
+// backup, do not count. If there is no identity, the error names the command
+// that generates one.
+func (c *Config) identityFile(dir, addrSuite string) (string, error) {
 	if c.Router.Suite != "" {
 		path := IdentityFile(dir, c.Router.Suite)
 		_, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("%w for router.suite %s in %s: generate one with `mycoria config generate --suite %s`, with the same directory flags",
-				errNoIdentity, c.Router.Suite, dir, c.Router.Suite)
+		switch {
+		case !errors.Is(err, fs.ErrNotExist):
+			return path, nil
+		case addrSuite == c.Router.Suite:
+			return "", nil
 		}
-		return path, nil
+		var addrHint string
+		if addrSuite != "" {
+			addrHint = fmt.Sprintf("; router.address holds a %s identity: to use it, set router.suite to %s, and keep no other identity of %s in the config directory",
+				addrSuite, addrSuite, addrSuite)
+		}
+		return "", fmt.Errorf("%w for router.suite %s in %s: generate one with `mycoria config generate --suite %s`, with the same directory flags%s",
+			errNoIdentity, c.Router.Suite, dir, c.Router.Suite, addrHint)
 	}
 	var found []string
+	addrCounts := addrSuite != ""
 	for _, suite := range m.SuiteNames() {
 		path := IdentityFile(dir, suite)
 		_, err := os.Lstat(path)
 		switch {
 		case err == nil:
 			found = append(found, path)
+			// router.address holds the same identity, which the caller
+			// checks.
+			addrCounts = addrCounts && suite != addrSuite
 		case !errors.Is(err, fs.ErrNotExist):
 			return "", fmt.Errorf("check identity file: %w: %s", err, AccessHint(dir, "u+x"))
 		}
 	}
-	switch len(found) {
-	case 0:
+	switch {
+	case len(found) == 0 && !addrCounts:
 		return "", fmt.Errorf("%w in %s: generate one with `mycoria config generate`, with the same directory flags", errNoIdentity, dir)
-	case 1:
+	case len(found) == 0:
+		return "", nil
+	case len(found) == 1 && !addrCounts:
 		return found[0], nil
-	default:
-		return "", fmt.Errorf("%w in %s (%s): set router.suite to the suite of the one to use", errSeveralIdentities, dir, strings.Join(found, ", "))
 	}
+	if addrCounts {
+		found = append(found, "router.address ("+addrSuite+")")
+	}
+	return "", fmt.Errorf("%w in %s (%s): set router.suite to the suite of the one to use", errSeveralIdentities, dir, strings.Join(found, ", "))
 }
 
 // routerAddress returns the verified identity of router.address, or nil if
@@ -185,64 +256,6 @@ func (c *Config) routerAddress() (*m.Address, error) {
 		return nil, fmt.Errorf("router.address: %w: remove router.address from the config", err)
 	}
 	return addr, nil
-}
-
-// moveAddressToIdentityFile writes the identity of router.address into the
-// identity file of its suite in the config directory dir, if router.address
-// is set, so that a router keeps its address when its config is from before
-// identity files. It refuses an address that does not verify. If the file
-// exists, it must hold the same identity, which makes router.address unused:
-// it logs that it can be removed. If it holds another identity, as when
-// `config generate` wrote one next to an old config, the error wraps
-// errIdentityConflict, so that the router does not switch to another address
-// unnoticed. If it cannot write the file, as in a read-only config
-// directory, the error says how to move it.
-func (c *Config) moveAddressToIdentityFile(dir string) error {
-	addr, err := c.routerAddress()
-	if err != nil || addr == nil {
-		return err
-	}
-	suite, _ := m.SuiteOfKeyPairType(addr.Type)
-
-	path := IdentityFile(dir, suite)
-	_, err = os.Lstat(path)
-	switch {
-	case err == nil:
-		return checkMovedAddress(path, addr)
-	case !errors.Is(err, fs.ErrNotExist):
-		// Moving router.address creates the identity file in dir.
-		return fmt.Errorf("check identity file: %w: %s", err, AccessHint(dir, "u+wx"))
-	}
-	err = WriteIdentity(path, c.Router.Address, false)
-	switch {
-	case errors.Is(err, fs.ErrExist):
-		// Another process wrote the file since the check.
-		return checkMovedAddress(path, addr)
-	case err != nil:
-		return fmt.Errorf("move router.address into its identity file: %w: start once with write access to %s; "+
-			"or copy router.address into a JSON file with the same fields and mode 0600, check that the router starts with it passed with --identity, "+
-			"and only then remove router.address, which holds the only copy of the router's private key", err, dir)
-	}
-	slog.Warn("moved router.address into the identity file: remove router.address from the config", "file", path)
-	return nil
-}
-
-// checkMovedAddress returns nil if the identity file at path in the config
-// directory holds the identity addr of router.address, and logs that
-// router.address can be removed; else an error that wraps
-// errIdentityConflict.
-func checkMovedAddress(path string, addr *m.Address) error {
-	id, err := readIdentity(path, badIdentityHint)
-	if err != nil {
-		return err
-	}
-	if id.IP != addr.IP {
-		return fmt.Errorf("%w: router.address is %s, identity file %s is %s: "+
-			"to keep %s, move the identity file away; to use %s, remove router.address from the config, which deletes the private key of %s unless you keep a copy",
-			errIdentityConflict, addr.IP, path, id.IP, addr.IP, id.IP, addr.IP)
-	}
-	slog.Info("router.address is not used, as the identity file holds it: remove it from the config", "file", path)
-	return nil
 }
 
 // AccessHint returns the hint for a file or directory at path that the
@@ -290,9 +303,9 @@ func readIdentity(path, hint string) (*m.Address, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("identity file %s is not a regular file: %s", path, hint)
 	}
-	if hasFileModes && info.Mode().Perm()&0o077 != 0 {
+	if hasFileModes && info.Mode().Perm()&keyFileModeMask != 0 {
 		return nil, fmt.Errorf(
-			"identity file %s holds the router's private key, but its group or others have access (mode %s): run chmod 600 %s",
+			"identity file %s holds the router's private key, but its group or others have access (mode %s): "+keyFileModeHint,
 			path, info.Mode().Perm(), path,
 		)
 	}
@@ -340,7 +353,7 @@ func WriteIdentity(path string, stored m.AddressStorage, replace bool) error {
 		}
 		_, err = f.Write(data)
 		// Sync, so that a crash cannot leave an empty file, which would stop
-		// the router, and keep router.address from being moved again.
+		// the router.
 		err = errors.Join(err, f.Sync(), f.Close())
 		if err != nil {
 			_ = os.Remove(path) // Leaves no partial identity; the write error says what failed.

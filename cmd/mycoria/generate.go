@@ -29,6 +29,10 @@ func init() {
 	generateCmd.Flags().BoolVar(&generateReplace, "replace", false,
 		"replace an existing identity file, which deletes its private key and with it the router's address: the file that --identity names, whatever its suite, "+
 			"else the one of the suite that --suite sets; without --suite, that is the default suite, also if the config directory holds an identity of another suite, which it leaves")
+	generateCmd.Flags().BoolVar(&generateInConfig, "identity-in-config", false,
+		"write the new identity into router.address of a new config, with mode 0600, and no identity file, for deployments that use one file, "+
+			"which only its owner may access, such as a mounted secret of mode 0400; "+
+			"refuses an existing config and an identity file in the config directory, which the router would have to choose from")
 }
 
 var (
@@ -40,13 +44,15 @@ var (
 			"Without --suite, --identity and --replace, the suite is that of the one identity file in the config directory, if there is one, so that the router keeps its address. " +
 			"Refuses to replace an identity file unless --replace is given, as it holds the private key of the router's address; " +
 			"if the identity file exists and the config does not, writes only the config. " +
-			"Does not read an existing config: if its router.address holds another identity of the suite, the router refuses to start until one of them is removed. " +
+			"Does not read an existing config: if its router.address holds an identity, the router refuses to start with --identity, or with an identity of the same suite, until one of them is removed; with one of another suite, until router.suite selects one. " +
+			"With --identity-in-config, writes the identity into router.address of a new config instead, and no identity file. " +
 			"If your (2-letter) country code cannot be automatically detected using reallyfreegeoip.org, you will need to provide it yourself as the first argument. For the US, you also need to provide your state like US-DC.",
 		RunE: generate,
 	}
 
-	generateSuite   string
-	generateReplace bool
+	generateSuite    string
+	generateReplace  bool
+	generateInConfig bool
 )
 
 // generateEasing is how many easing values generate tries per key, which
@@ -74,6 +80,12 @@ func generate(cmd *cobra.Command, args []string) error {
 	stateDir, err := p.stateDirOrDefault()
 	if err != nil {
 		return err
+	}
+	if generateInConfig {
+		err = checkIdentityInConfig(p, *identityFlag, generateReplace)
+		if err != nil {
+			return err
+		}
 	}
 	suiteName := generateSuite
 	// Only to keep an identity: --replace generates a new one, of the
@@ -143,7 +155,70 @@ func generate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to generate address: %w", err)
 	}
 
+	if generateInConfig {
+		return writeGeneratedInConfig(os.Stdout, p, stateDir, suiteName, addr)
+	}
 	return writeGenerated(os.Stdout, p, stateDir, identityPath, suiteName, addr, generateReplace)
+}
+
+// checkIdentityInConfig refuses --identity-in-config where the router would
+// not use the identity that it writes into a new config, or where it would
+// replace something: with --identity or --replace, which name an identity
+// file; with an existing config, which generate never writes over; and with
+// an identity file in the config directory, which the router would have to
+// choose from.
+func checkIdentityInConfig(p paths, identityFlag string, replace bool) error {
+	switch {
+	case identityFlag != "":
+		return errors.New("--identity-in-config writes no identity file: drop --identity")
+	case replace:
+		return errors.New("--identity-in-config writes a new config and replaces nothing: drop --replace")
+	}
+	_, err := os.Lstat(p.configFile)
+	if err == nil {
+		return fmt.Errorf("the config %s exists: --identity-in-config writes the identity into a new config only: move it away first", p.configFile)
+	}
+	for _, suite := range m.SuiteNames() {
+		path := config.IdentityFile(p.configDir, suite)
+		_, err := os.Lstat(path)
+		if err == nil {
+			return fmt.Errorf("the config directory holds the identity file %s, which the router would have to choose from: "+
+				"move it away, or drop --identity-in-config to keep it and write only the config", path)
+		}
+	}
+	return nil
+}
+
+// writeGeneratedInConfig writes a default config of the suite with the
+// identity addr in router.address into the config file, which must not
+// exist, with mode 0600, and no identity file, and creates the config and
+// the state directory with mode 0700. It prints to w what it wrote.
+func writeGeneratedInConfig(w io.Writer, p paths, stateDir, suite string, addr *m.Address) error {
+	err := checkConfigName(p.configFile)
+	if err != nil {
+		return err
+	}
+	for _, dir := range []string{p.configDir, stateDir} {
+		err := os.MkdirAll(dir, 0o700)
+		if err != nil {
+			return fmt.Errorf("create directory: %w: %s", err, writeHint)
+		}
+	}
+	stored, err := addr.Store()
+	if err != nil {
+		return fmt.Errorf("store address: %w", err)
+	}
+	written, err := writeNewConfig(p.configFile, suite, stored)
+	switch {
+	case err != nil:
+		return err
+	case !written:
+		return fmt.Errorf("the config %s exists: --identity-in-config writes the identity into a new config only: move it away first", p.configFile)
+	}
+	// Writes to the terminal: a failed write must not stop the command.
+	_, _ = fmt.Fprintf(w, "Wrote the config with the %s identity of %s in router.address to %s (private key, mode 0600)\n", suite, addr.IP, p.configFile)
+	_, _ = fmt.Fprintf(w, "The router keeps its state in %s\n", filepath.Join(stateDir, stateFileName))
+	return nil
 }
 
 // suiteOfConfigDir returns the suite of the identity that generate writes
@@ -241,7 +316,7 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 
 	// Writes to the terminal: a failed write must not stop the command.
 	statePath := filepath.Join(stateDir, stateFileName)
-	written, err := writeNewConfig(p.configFile, suite)
+	written, err := writeNewConfig(p.configFile, suite, m.AddressStorage{})
 	switch {
 	case err != nil:
 		return err
@@ -252,7 +327,9 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 	default:
 		// Not read: it may set router.suite already, as when this command
 		// runs again after a failure.
-		_, _ = fmt.Fprintf(w, "Kept the config %s: to use this identity, set router.suite to %s in it, unless it does already\n", p.configFile, suite)
+		_, _ = fmt.Fprintf(w, "Kept the config %s: to use this identity, set router.suite to %s in it, unless it does already; "+
+			"if it holds router.address, the router refuses to start with --identity, or with an identity of the same suite, until one of them is removed\n",
+			p.configFile, suite)
 	}
 
 	if addr == nil {
@@ -307,15 +384,19 @@ func writeIdentity(path string, addr *m.Address, replace bool, hint string) erro
 // writeHint tells what to do when generate cannot write a file.
 const writeHint = "run as a user who can write there, or pass other directories with --dir, --config-dir or --state-dir"
 
-// writeNewConfig writes the default config of the suite into a new config
-// file at path, with mode 0600, and reports whether it did: it keeps an
-// existing file. It removes a file that it could not write completely, so
-// that the next run writes it again.
-func writeNewConfig(path, suite string) (bool, error) {
-	data, err := yaml.Marshal(makeDefaultConfig(suite))
+// writeNewConfig writes the default config of the suite, with the identity
+// address in router.address unless it is empty, into a new config file at
+// path, with mode 0600, and reports whether it did: it keeps an existing
+// file. It removes a file that it could not write completely, so that the
+// next run writes it again.
+func writeNewConfig(path, suite string, address m.AddressStorage) (bool, error) {
+	store := makeDefaultConfig(suite)
+	store.Router.Address = address
+	data, err := yaml.Marshal(store)
 	if err != nil {
 		return false, fmt.Errorf("marshal config: %w", err)
 	}
+	defer clear(data) // It may hold the private key in router.address.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	switch {
 	case errors.Is(err, fs.ErrExist):
@@ -324,7 +405,9 @@ func writeNewConfig(path, suite string) (bool, error) {
 		return false, fmt.Errorf("write config: %w: %s", err, writeHint)
 	}
 	_, err = f.Write(data)
-	err = errors.Join(err, f.Close())
+	// Sync, so that a crash cannot leave an empty config, which would lose
+	// the identity that --identity-in-config writes into it.
+	err = errors.Join(err, f.Sync(), f.Close())
 	if err != nil {
 		_ = os.Remove(path) // Leaves no partial config; the write error says what failed.
 		return false, fmt.Errorf("write config %s: %w: %s", path, err, writeHint)

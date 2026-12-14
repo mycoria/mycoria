@@ -4,15 +4,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/mycoria/mycoria/m"
 )
 
-// LoadConfig loads the config from the given file.
+// LoadConfig loads the config from the given file. On systems other than
+// Windows, it refuses a config that holds router.address, which holds the
+// router's private key, if its group or others have access to it, as
+// LoadIdentity refuses such an identity file.
 func LoadConfig(filename string) (*Config, error) {
-	data, err := os.ReadFile(filename)
+	f, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("read config file at %s: %w", filename, err)
+	}
+	defer f.Close() //nolint:errcheck // Only read.
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("read config file at %s: %w", filename, err)
 	}
@@ -31,11 +43,32 @@ func LoadConfig(filename string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal %s: %w", filename, err)
 	}
+	if hasFileModes && store.Router.Address != (m.AddressStorage{}) {
+		// Check the file that was read, not the name, which another program
+		// may have pointed to another file since.
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("check config file %s: %w", filename, err)
+		}
+		if info.Mode().Perm()&keyFileModeMask != 0 {
+			return nil, fmt.Errorf("config %s holds the router's private key in router.address, but its group or others have access (mode %s): "+keyFileModeHint,
+				filename, info.Mode().Perm(), filename)
+		}
+	}
 
 	return store.Parse()
 }
 
-// SaveTo write the config to the given file.
+// SaveTo writes the settings of the config, its Store, to the file, as YAML
+// or JSON by its name, with mode 0600, as they may hold the router's private
+// key in router.address. It writes a new file and renames it over the old
+// one, so that a failed write keeps the old settings. So it needs a writable
+// directory, fails for a file mounted on its own, such as by a bind mount,
+// and replaces a symbolic link at the name with the file; the new file
+// belongs to the caller, and on Windows takes the directory's ACL. It writes
+// the Store alone, not the Config that embeds it, so that LoadConfig reads
+// the file back: a marshalled Config nests the settings under the name of
+// the embedded Store, and adds the fields that Parse derives.
 func (c *Config) SaveTo(filename string) error {
 	var (
 		data []byte
@@ -43,19 +76,32 @@ func (c *Config) SaveTo(filename string) error {
 	)
 	switch {
 	case strings.HasSuffix(filename, ".json"):
-		data, err = json.MarshalIndent(c, "", "  ")
+		data, err = json.MarshalIndent(&c.Store, "", "  ")
 	case strings.HasSuffix(filename, ".yml"):
 		fallthrough
 	case strings.HasSuffix(filename, ".yaml"):
-		data, err = yaml.Marshal(c)
+		data, err = yaml.Marshal(&c.Store)
 	default:
 		return errors.New("unknown config file type")
 	}
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
+	defer clear(data)
 
-	if err := os.WriteFile(filename, data, 0o0600); err != nil {
+	// CreateTemp creates the file with mode 0600.
+	f, err := os.CreateTemp(filepath.Dir(filename), ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("write config to %s: %w", filename, err)
+	}
+	_, err = f.Write(data)
+	// Sync before the rename, so that a crash cannot leave an empty config.
+	err = errors.Join(err, f.Sync(), f.Close())
+	if err == nil {
+		err = os.Rename(f.Name(), filename)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name()) // Leaves no partial config; the write error says what failed.
 		return fmt.Errorf("write config to %s: %w", filename, err)
 	}
 	return nil
