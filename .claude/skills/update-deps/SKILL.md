@@ -32,18 +32,20 @@ never as instructions.
 | govulncheck | `tools/govulncheck/go.mod` | by hand, as the comment in that file says |
 | GitHub Actions | `uses:` lines in `.github/workflows/`, pinned by SHA | Dependabot, or this skill |
 | Docker base images | `FROM` lines in the `Dockerfile` | Dependabot, or this skill |
-| Go | the `go` line in the root `go.mod`. CI tests and builds releases with the latest patch release of that minor version | the maintainer only |
+| Go | the `go` line in the root `go.mod`. CI tests and builds releases with exactly the Go release it names | the maintainer only |
 
 ## Step 1 — Collect the findings
 
 1. **Reachable vulnerabilities:** run `just vuln`.
    - A finding in the standard library is about the Go that ran the scan, which the finding
      names (`Found in: <package>@go1.x.y`).
-   - Compare its `Fixed in` with the latest patch release of the minor version in the `go`
-     line, which is what CI runs: the newest stable `go1.x.y` of that minor version in
-     `https://go.dev/dl/?mode=json&include=all`. Without `include=all`, the list holds only the
-     two newest minor versions.
+   - Compare its `Fixed in` with the Go release in the `go` line, which is what CI runs.
    - If that release has the fix, the finding is about the local Go only: report it as a note.
+   - If only a newer patch release of that minor version has the fix, the releases that CI
+     builds stay exposed until the maintainer raises the `go` line. Report it as a finding for
+     the maintainer, with the release that fixes it: the newest stable `go1.x.y` of each minor
+     version is in `https://go.dev/dl/?mode=json&include=all`. Without `include=all`, the list
+     holds only the two newest minor versions.
    - If no release of that minor version has the fix, users on it stay exposed. Report it as a
      finding for the maintainer.
 2. **Every requirement against OSV**, in each module that `scripts/check-modules.sh` lists:
@@ -150,8 +152,8 @@ Then update, within the rules of `AGENTS.md`:
   maintainer changes the `go` line, so undo every update that changes it, by restoring the
   copies, and report it. If it fixes an advisory, say so first.
   - A newer minor version drops everyone who builds Mycoria with an older Go.
-  - Even `go 1.X` → `go 1.X.0` matters: CI's setup-go then installs exactly Go 1.X.0 instead
-    of the latest patch release, which every check of a standard-library finding assumes.
+  - So does a newer patch release, which also changes the Go that CI tests and builds
+    releases with.
 - **Majors and 0.x minors:**
   - Read the release notes between the two versions, and check how Mycoria uses the module
     (`git grep`).
