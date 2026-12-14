@@ -5,10 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-
-	"golang.org/x/exp/slices"
 )
 
 // PeeringURL represents a peering point that others can connect to.
@@ -136,7 +135,7 @@ func (p *PeeringURL) FormatWith(host string) string {
 // SortPeeringURLs sorts the peering URls to emphasize certain protocols
 // and get a stable representation.
 func SortPeeringURLs(urls []*PeeringURL) {
-	slices.SortStableFunc[[]*PeeringURL, *PeeringURL](urls, func(a, b *PeeringURL) int {
+	slices.SortStableFunc(urls, func(a, b *PeeringURL) int {
 		aOrder := a.protocolOrder()
 		bOrder := b.protocolOrder()
 
