@@ -65,6 +65,7 @@ type instance interface {
 // New adds a dashboard to the given instance.
 func New(instance instance) (*Dashboard, error) {
 	d := &Dashboard{
+		mgr:         mgr.New("dashboard"),
 		instance:    instance,
 		assetServer: http.FileServerFS(assetsFS),
 		assetsEtag:  fmt.Sprintf(`"%x"`, instance.Config().Started().UnixNano()),

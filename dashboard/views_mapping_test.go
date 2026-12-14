@@ -25,12 +25,14 @@ const (
 	acceptText = "text/plain"
 )
 
-// testInstance is an instance with only a config, an identity and, unless
-// it stands for one with system.disableTun, a DNS server.
+// testInstance is an instance with only a config, an identity, unless it
+// stands for one with system.disableTun, a DNS server, and, for the tests
+// that call New, the HTTP API.
 type testInstance struct {
 	config   *config.Config
 	identity *m.Address
 	dns      *dns.Server
+	api      *httpapi.API
 }
 
 func (i *testInstance) Version() string           { return "test" }
@@ -38,7 +40,7 @@ func (i *testInstance) Config() *config.Config    { return i.config }
 func (i *testInstance) Identity() *m.Address      { return i.identity }
 func (i *testInstance) Storage() storage.Storage  { return nil }
 func (i *testInstance) State() *state.State       { return nil }
-func (i *testInstance) API() *httpapi.API         { return nil }
+func (i *testInstance) API() *httpapi.API         { return i.api }
 func (i *testInstance) DNS() *dns.Server          { return i.dns }
 func (i *testInstance) TunDevice() *tun.Device    { return nil }
 func (i *testInstance) Router() *router.Router    { return nil }
