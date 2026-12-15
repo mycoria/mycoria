@@ -247,3 +247,4 @@ jobs:
             cmd/mycoria/dist/mycoria_linux_armv7
             cmd/mycoria/dist/mycoria_windows_amd64.exe
             cmd/mycoria/dist/mycoria_windows_arm64.exe
+            cmd/mycoria/dist/SHA256SUMS
