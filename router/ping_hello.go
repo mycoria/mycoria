@@ -133,15 +133,21 @@ func (h *HelloPingHandler) finish(remote netip.Addr, helloState *helloPingState)
 // moment are answered with "no encryption keys", and the session heals with a
 // new hello after the cooldown.
 func (h *HelloPingHandler) pending(remote netip.Addr) bool {
+	return h.pendingHello(remote) != nil
+}
+
+// pendingHello returns the state of the hello to the remote router while it
+// is pending, and nil otherwise; see pending.
+func (h *HelloPingHandler) pendingHello(remote netip.Addr) *helloPingState {
 	helloState := h.getActive(remote)
 	if helloState == nil {
-		return false
+		return nil
 	}
 	select {
 	case <-helloState.notify:
-		return false
+		return nil
 	default:
-		return true
+		return helloState
 	}
 }
 
@@ -269,9 +275,9 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 	// replace them with its own hello's once the response arrives, so that
 	// each ends on other keys. The higher router ignores the lower one's hello
 	// while its own to it is pending; the lower one serves the higher one's,
-	// whose response sets up the same keys at both. The lower router's
-	// ignored hello times out, and the packet that started it is dropped
-	// after its wait. The higher router also ignores the lower one's hellos
+	// whose response sets up the same keys at both, and cancels its own
+	// hello, which the higher one ignored; see below. The higher router also
+	// ignores the lower one's hellos
 	// while its own is lost, until it times out: it cannot tell a lost hello
 	// from a late one, and serving the lower one's before a late one arrives
 	// would again set up other keys at each.
@@ -296,6 +302,30 @@ func (h *HelloPingHandler) handlePingHelloRequest(w *mgr.WorkerCtx, f frame.Fram
 			"router", f.SrcIP(),
 		)
 		return nil
+	}
+
+	// The higher router serves the lower one's hello when its own to it is
+	// not yet pending, as when the lower one's comes in while it makes its
+	// key exchange; its own response then sets up the keys of its own hello
+	// at it. So the lower router cancels its own hello to the higher one
+	// here, so that the higher one's wins at both: a response to its own that
+	// came after would replace the keys that it sets up below. If that
+	// response is being handled, it ignores the higher one's hello instead:
+	// the higher router served its own, and keeps those keys once its hello
+	// here times out.
+	if h.r.instance.Identity().IP.Compare(f.SrcIP()) < 0 {
+		if own := h.pendingHello(f.SrcIP()); own != nil {
+			if !own.done.CompareAndSwap(false, true) {
+				w.Debug(
+					"ignoring hello while this router's own to it completes",
+					"router", f.SrcIP(),
+				)
+				return nil
+			}
+			own.encSession.InitKeyClientCancel()
+			// Let the waiters go on once the keys below are set up.
+			defer h.finish(f.SrcIP(), own)
+		}
 	}
 
 	// Do key exchange.

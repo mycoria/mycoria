@@ -773,13 +773,31 @@ func TestHelloHoldsBothRouters(t *testing.T) {
 // TestCrossingHellosSetUpTheSameKeys checks that two routers that send each
 // other a hello at the same time end on the same keys, whichever hello goes
 // first: the higher router ignores the lower one's hello while its own is
-// pending. Otherwise each would serve the other's hello and then replace
-// those keys with its own hello's, and frames between them would fail in
-// both directions.
+// pending, and the lower one cancels its own when it serves the higher one's.
+// That holds also when the higher router served the lower one's hello before
+// its own was pending, whether its hello or its response reaches the lower
+// one first. Otherwise each could end on its own hello's keys, and frames
+// between them would fail in both directions. The steps of each case run in
+// order on one pair of routers.
 func TestCrossingHellosSetUpTheSameKeys(t *testing.T) {
 	t.Parallel()
 
-	for _, lowerFirst := range []bool{true, false} {
+	type step int
+	const (
+		lowSends     step = iota // The lower router sends its hello.
+		highSends                // The higher router sends its hello.
+		deliverFirst             // The oldest ping in flight arrives.
+		deliverLast              // The newest ping in flight arrives.
+	)
+	for _, tt := range []struct {
+		name  string
+		steps []step
+	}{
+		{"lower sends first", []step{lowSends, highSends}},
+		{"higher sends first", []step{highSends, lowSends}},
+		{"higher serves first, its hello arrives first", []step{lowSends, deliverFirst, highSends, deliverLast}},
+		{"higher serves first, its response arrives first", []step{lowSends, deliverFirst, highSends, deliverFirst}},
+	} {
 		r1, r2 := newTestRouter(t), newTestRouter(t)
 		introduceTestRouters(t, r1, r2)
 		low, high := r1, r2
@@ -803,35 +821,46 @@ func TestCrossingHellosSetUpTheSameKeys(t *testing.T) {
 			queue = append(queue, ping{low, highIP, opts})
 			return nil
 		}
-
-		// Both send a hello before either gets the other's.
-		first, second := low, high
-		if !lowerFirst {
-			first, second = high, low
-		}
-		for _, r := range []*Router{first, second} {
-			_, err := r.HelloPing.Send(map[*Router]netip.Addr{low: highIP, high: lowIP}[r])
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		for len(queue) > 0 {
-			p := queue[0]
-			queue = queue[1:]
+		deliver := func(i int) {
+			p := queue[i]
+			queue = append(queue[:i], queue[i+1:]...)
 			err := p.to.HelloPing.Handle(w,
 				testPingFrame(t, p.from, p.to.instance.Identity().IP, p.opts.pingData),
 				&PingHeader{PingID: p.opts.pingID, FollowUp: p.opts.followUp}, p.opts.pingData,
 			)
-			if err != nil {
-				t.Fatal(err)
+			// A response to a hello that the lower router cancelled is
+			// refused.
+			if err != nil && !p.opts.followUp {
+				t.Fatalf("%s: %v", tt.name, err)
 			}
+		}
+
+		for _, s := range tt.steps {
+			switch s {
+			case lowSends, highSends:
+				r, dst := low, highIP
+				if s == highSends {
+					r, dst = high, lowIP
+				}
+				_, err := r.HelloPing.Send(dst)
+				if err != nil {
+					t.Fatal(err)
+				}
+			case deliverFirst:
+				deliver(0)
+			case deliverLast:
+				deliver(len(queue) - 1)
+			}
+		}
+		for len(queue) > 0 {
+			deliver(0)
 		}
 
 		for _, dir := range []struct {
 			name     string
 			from, to *Router
 		}{{"low to high", low, high}, {"high to low", high, low}} {
-			t.Run(dir.name, func(t *testing.T) {
+			t.Run(tt.name+"/"+dir.name, func(t *testing.T) {
 				t.Parallel()
 
 				fromIP, toIP := dir.from.instance.Identity().IP, dir.to.instance.Identity().IP
@@ -845,10 +874,58 @@ func TestCrossingHellosSetUpTheSameKeys(t *testing.T) {
 				}
 				err = f.Unseal(dir.to.instance.State().GetSession(fromIP))
 				if err != nil {
-					t.Fatalf("lower first %v: frame from %s did not open: %v", lowerFirst, fromIP, err)
+					t.Fatalf("%s: frame from %s did not open: %v", tt.name, fromIP, err)
 				}
 			})
 		}
+	}
+}
+
+// TestHelloIgnoredWhileOwnCompletes checks that the lower router ignores the
+// higher one's hello while the response to its own hello to it is handled:
+// the higher router served its own, so that both end on the keys of its own,
+// while serving the higher one's here would set up other keys at each.
+func TestHelloIgnoredWhileOwnCompletes(t *testing.T) {
+	t.Parallel()
+
+	r1, r2 := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, r1, r2)
+	low, high := r1, r2
+	if low.instance.Identity().IP.Compare(high.instance.Identity().IP) > 0 {
+		low, high = high, low
+	}
+	lowIP, highIP := low.instance.Identity().IP, high.instance.Identity().IP
+
+	var sent []sendPingOpts
+	low.HelloPing.send = func(opts sendPingOpts) error {
+		sent = append(sent, opts)
+		return nil
+	}
+	_, err := low.HelloPing.Send(highIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The response to the lower router's hello is being handled.
+	low.HelloPing.getActive(highIP).done.Store(true)
+
+	var hello sendPingOpts
+	high.HelloPing.send = func(opts sendPingOpts) error {
+		hello = opts
+		return nil
+	}
+	_, err = high.HelloPing.Send(lowIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = low.HelloPing.Handle(testWorker(t),
+		testPingFrame(t, highIP, lowIP, hello.pingData),
+		&PingHeader{PingID: hello.pingID}, hello.pingData,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 1 {
+		t.Fatal("the lower router answered the higher one's hello while its own completed")
 	}
 }
 
