@@ -3,8 +3,8 @@
 # SHA256SUMS, the checksums of the binaries, which `sha256sum -c SHA256SUMS`
 # checks there. Each build goes through cmd/mycoria/build, which sets the
 # version, build source and build time that `mycoria version` reports. CI and
-# `just release` share this script, so the two cannot drift; a new platform
-# also goes into the release files in .github/workflows/go.yml.
+# `just release` share this script, so the two cannot drift. A release
+# publishes the files that SHA256SUMS lists, see scripts/publish-release.sh.
 set -eu
 
 cd "$(dirname "$0")/../cmd/mycoria"

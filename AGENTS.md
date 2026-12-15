@@ -43,7 +43,8 @@ network, so what they send each other cannot change in place.
 
 Platform-specific code is split by file name suffix (`_linux`, `_windows`); Mycoria supports
 Linux and Windows. `tools/` and `tools/govulncheck/` are separate Go modules that pin the
-development tools; `scripts/` holds the shell scripts that CI and the `Justfile` share.
+development tools; `scripts/` holds the shell scripts that CI runs, which the `Justfile` runs
+too, all but `publish-release.sh`.
 
 ## Commands
 

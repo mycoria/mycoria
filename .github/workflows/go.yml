@@ -202,14 +202,21 @@ jobs:
             exit 1
           fi
 
-  # Publishes a draft release for a version tag. It is the only job that may
-  # write to the repository, so it only builds and uploads, and it runs only
-  # once every other job has passed.
+  # Publishes the release files of a version tag, as scripts/publish-release.sh
+  # describes: into a new draft release with the notes that GitHub generates,
+  # or into the release that the maintainer made for the tag, even a published
+  # one, whose notes it leaves alone. It is the only job that may write to the
+  # repository, so it only builds and uploads, and it runs only once every
+  # other job has passed. Two runs for one tag, such as a re-run while the
+  # first still runs, take turns, as both could find no release and create one.
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/')
     needs: [golangci, supply-chain, build]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -235,16 +242,10 @@ jobs:
           sh scripts/build-release.sh
           cmd/mycoria/dist/mycoria_linux_amd64 version
 
-      - name: Publish the draft release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          draft: true
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          files: |
-            cmd/mycoria/dist/mycoria_linux_amd64
-            cmd/mycoria/dist/mycoria_linux_arm64
-            cmd/mycoria/dist/mycoria_linux_armv7
-            cmd/mycoria/dist/mycoria_windows_amd64.exe
-            cmd/mycoria/dist/mycoria_windows_arm64.exe
-            cmd/mycoria/dist/SHA256SUMS
+      # With gh, which the runner has, rather than a third-party action that
+      # would get the token that may write to the repository.
+      - name: Publish the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: sh scripts/publish-release.sh
