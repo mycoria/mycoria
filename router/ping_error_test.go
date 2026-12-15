@@ -104,6 +104,76 @@ func TestErrorBudgetsByStanding(t *testing.T) {
 	}
 }
 
+// TestErrorLimitPerRouter checks that a router sends one router no more than
+// errorsPerRouterBurst errors of one code in a row, whatever the budgets
+// allow, so that frames that all claim one source can neither reflect the
+// budget at it nor use it up for the errors owed to others: errors that the
+// limit refuses take nothing from the budget. The limit is per code, so that
+// frames that cause one error cannot use up another that the router needs.
+// With maxErrorLimits limits tracked, a new router still gets its errors, and
+// Clean drops the limits that are full again.
+func TestErrorLimitPerRouter(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRouter(t)
+	h := r.ErrorPing
+	// A budget that never refills, so that timing cannot change the result.
+	h.toUnknown = rate.NewLimiter(0, 6)
+	sentErrors := recordErrors(r)
+	victim, other := netip.MustParseAddr("fd12::1"), netip.MustParseAddr("fd12::2")
+	for _, to := range []netip.Addr{victim, victim, victim, victim, victim, other, other} {
+		err := h.SendNoEncryptionKeys(to)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := sentErrors(victim, pingCodeErrorNoEncryptionKeys); n != errorsPerRouterBurst {
+		t.Errorf("sent %d errors to one router in a row, want %d", n, errorsPerRouterBurst)
+	}
+	if n := sentErrors(other, pingCodeErrorNoEncryptionKeys); n != 2 {
+		t.Errorf("sent %d errors to another router, want 2 of the 3 left in the budget", n)
+	}
+	err := h.SendUnreachable(victim, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := sentErrors(victim, pingCodeErrorUnreachable); n != 1 {
+		t.Errorf("sent %d errors of another code to the router whose limit is used up, want 1", n)
+	}
+
+	used := routerError{to: victim, code: pingCodeErrorNoEncryptionKeys}
+	idle := routerError{to: netip.MustParseAddr("fd12::3"), code: pingCodeErrorNoEncryptionKeys}
+	h.toRouterLock.Lock()
+	h.toRouter[idle] = rate.NewLimiter(errorsPerRouterPerSecond, errorsPerRouterBurst)
+	h.toRouterLock.Unlock()
+	err = h.Clean(testWorker(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.toRouterLock.Lock()
+	_, usedKept := h.toRouter[used]
+	_, idleKept := h.toRouter[idle]
+	h.toRouterLock.Unlock()
+	if !usedKept || idleKept {
+		t.Errorf("Clean kept the limit that is used up %v, and the one that is full %v; want only the first", usedKept, idleKept)
+	}
+
+	h.toRouterLock.Lock()
+	for i := 0; len(h.toRouter) < maxErrorLimits; i++ {
+		to := netip.AddrFrom16([16]byte{0: 0xfd, 1: 0x13, 14: byte(i >> 8), 15: byte(i)})
+		h.toRouter[routerError{to: to, code: pingCodeErrorUnreachable}] = rate.NewLimiter(errorsPerRouterPerSecond, errorsPerRouterBurst)
+	}
+	h.toRouterLock.Unlock()
+	if !h.routerAllows(netip.MustParseAddr("fd12::4"), pingCodeErrorUnreachable) {
+		t.Error("refused a new router while tracking the most limits")
+	}
+	h.toRouterLock.Lock()
+	defer h.toRouterLock.Unlock()
+	if len(h.toRouter) > maxErrorLimits {
+		t.Errorf("tracks %d limits, want at most %d", len(h.toRouter), maxErrorLimits)
+	}
+}
+
 // TestUnreachableErrorsMarkEveryDestination checks that a router takes every
 // "unreachable" error from a router in its table, also many in a row about
 // different destinations, so that a router on the path can mark all the

@@ -3,6 +3,8 @@ package router
 import (
 	"fmt"
 	"net/netip"
+	"sync"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/time/rate"
@@ -25,13 +27,28 @@ const (
 	// do not use up the one of the routers in the table.
 	errorsToKnownPerSecond   = 100
 	errorsToUnknownPerSecond = 10
+
+	// errorsPerRouterPerSecond is how many error pings of one code per second
+	// this router sends to one router, in a burst of errorsPerRouterBurst,
+	// before the budgets: so that a flood of frames that all claim one source
+	// can use up neither the budget that the errors owed to other routers come
+	// from, nor reflect it at that source, as each frame of about 60 bytes
+	// would make a signed error of several KB with a post-quantum identity.
+	// The limit is per code, so that frames that make this router send one
+	// error, such as "unreachable", cannot use up another that the router
+	// needs, such as "no encryption keys". It tracks up to maxErrorLimits
+	// limits at a time.
+	errorsPerRouterPerSecond = 1
+	errorsPerRouterBurst     = 3
+	maxErrorLimits           = 4096
 )
 
 // ErrorPingHandler handles error pings. It takes the errors that it receives
 // without a limit per router, as they come signed and taking one again only
 // repeats its effect; it ignores only "no encryption keys" errors during a
-// hello, see Handle. It sends errors out of two budgets; see
-// errorsToKnownPerSecond.
+// hello, see Handle. It sends errors within a limit per router and code and
+// out of two budgets; see errorsToKnownPerSecond and
+// errorsPerRouterPerSecond.
 type ErrorPingHandler struct {
 	r *Router
 	// send sends a ping; a test can replace it.
@@ -39,9 +56,20 @@ type ErrorPingHandler struct {
 
 	toKnown   *rate.Limiter
 	toUnknown *rate.Limiter
+
+	// toRouterLock guards toRouter, the limit of each router and code of the
+	// errors that went to it lately.
+	toRouterLock sync.Mutex
+	toRouter     map[routerError]*rate.Limiter
 }
 
 type errCode uint8
+
+// routerError is the router and code of the errors that a limit counts.
+type routerError struct {
+	to   netip.Addr
+	code errCode
+}
 
 var _ PingHandler = &ErrorPingHandler{}
 
@@ -52,6 +80,7 @@ func NewErrorPingHandler(r *Router) *ErrorPingHandler {
 		send:      r.sendPingMsg,
 		toKnown:   rate.NewLimiter(errorsToKnownPerSecond, errorsToKnownPerSecond),
 		toUnknown: rate.NewLimiter(errorsToUnknownPerSecond, errorsToUnknownPerSecond),
+		toRouter:  make(map[routerError]*rate.Limiter),
 	}
 }
 
@@ -60,13 +89,15 @@ func (h *ErrorPingHandler) Type() string {
 	return errorPingType
 }
 
-// maySend returns whether the budget for errors to the router to has room,
-// and takes an error from it if so: the budget of the routers in the router
-// table, or the one of other sources. It refuses internal addresses, which no
-// router owns: pings to the router address go to every peer, so errors to
-// frames that claim it as their source would multiply.
-func (h *ErrorPingHandler) maySend(to netip.Addr) bool {
-	if m.InternalPrefix.Contains(to) {
+// maySend returns whether the limit of the router to and the error code, and
+// the budget for errors to the router, have room, and takes an error from
+// both if so: the budget of the routers in the router table, or the one of
+// other sources. It checks the limit first, so that errors that it refuses
+// take nothing from the budget. It refuses internal addresses, which no router owns: pings to the
+// router address go to every peer, so errors to frames that claim it as their
+// source would multiply.
+func (h *ErrorPingHandler) maySend(to netip.Addr, code errCode) bool {
+	if m.InternalPrefix.Contains(to) || !h.routerAllows(to, code) {
 		return false
 	}
 	if h.r.instance.State().GetSession(to) != nil {
@@ -75,8 +106,42 @@ func (h *ErrorPingHandler) maySend(to netip.Addr) bool {
 	return h.toUnknown.Allow()
 }
 
-// Clean cleans any internal state of the ping handler.
+// routerAllows takes an error from the limit of the router to and the code,
+// and returns whether it had room. With maxErrorLimits limits tracked, it
+// drops an arbitrary one for the new limit: its router may then get a new
+// burst, within the budgets, while a flood of frames with made-up sources
+// cannot keep errors from the routers that come after it.
+func (h *ErrorPingHandler) routerAllows(to netip.Addr, code errCode) bool {
+	h.toRouterLock.Lock()
+	defer h.toRouterLock.Unlock()
+
+	key := routerError{to: to, code: code}
+	limit := h.toRouter[key]
+	if limit == nil {
+		if len(h.toRouter) >= maxErrorLimits {
+			for other := range h.toRouter {
+				delete(h.toRouter, other)
+				break
+			}
+		}
+		limit = rate.NewLimiter(errorsPerRouterPerSecond, errorsPerRouterBurst)
+		h.toRouter[key] = limit
+	}
+	return limit.Allow()
+}
+
+// Clean drops the limits that counted no error for long enough to have their
+// whole burst again, as a new limit has.
 func (h *ErrorPingHandler) Clean(w *mgr.WorkerCtx) error {
+	h.toRouterLock.Lock()
+	defer h.toRouterLock.Unlock()
+
+	now := time.Now()
+	for key, limit := range h.toRouter {
+		if limit.TokensAt(now) >= errorsPerRouterBurst {
+			delete(h.toRouter, key)
+		}
+	}
 	return nil
 }
 
@@ -151,7 +216,7 @@ func (h *ErrorPingHandler) SendRejected(to netip.Addr, dstIP netip.Addr, protoco
 // sendError sends an error ping to the given router, if its budget has room;
 // see maySend.
 func (h *ErrorPingHandler) sendError(to netip.Addr, msgType frame.MessageType, errCode errCode, data any) error {
-	if !h.maySend(to) {
+	if !h.maySend(to, errCode) {
 		return nil
 	}
 
