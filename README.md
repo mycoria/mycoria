@@ -115,6 +115,14 @@ config there, turn the TUN interface off, and start the router with its peering 
 A directory of the host also works for a router with a TUN interface: let it belong to root,
 and add `--user 0:0` to `config generate` too.
 
+Each image has a build provenance attestation, signed as those of the binaries are, and a
+keyless [cosign](https://github.com/sigstore/cosign) signature by the workflow that built it:
+
+    gh attestation verify oci://ghcr.io/mycoria/mycoria:0.6.1 --repo mycoria/mycoria
+    cosign verify ghcr.io/mycoria/mycoria:0.6.1 \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --certificate-identity-regexp '^https://github\.com/mycoria/mycoria/\.github/workflows/go\.yml@refs/tags/v'
+
 ## Building
 
 0. Install the Go version in `go.mod`

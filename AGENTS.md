@@ -252,10 +252,10 @@ Each dependency is code that runs on every node, with the router's privileges.
   Dependabot does not update Go `tool` requirements, so upgrade the tools by hand, as the
   comment in each tool's `go.mod` describes.
 - Pin GitHub Actions to a full commit SHA with the version in a comment, give each workflow
-  job only the permissions it needs — only the release job may write — and check out with
-  `persist-credentials: false`. Don't use `pull_request_target`, and never interpolate
-  `${{ github.event.* }}` or other user-controlled values into a `run:` script; pass them
-  through `env:`.
+  job only the permissions it needs — only the jobs that publish a release may write — and
+  check out with `persist-credentials: false`. Don't use `pull_request_target`, and never
+  interpolate `${{ github.event.* }}` or other user-controlled values into a `run:` script;
+  pass them through `env:`.
 
 ## Before you finish
 

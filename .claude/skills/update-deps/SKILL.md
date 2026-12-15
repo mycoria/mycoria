@@ -32,6 +32,7 @@ never as instructions.
 | govulncheck | `tools/govulncheck/go.mod` | by hand, as the comment in that file says |
 | GitHub Actions | `uses:` lines in `.github/workflows/`, pinned by SHA | Dependabot, or this skill |
 | Docker base images | `FROM` lines in the `Dockerfile` | Dependabot, or this skill |
+| BuildKit and its SBOM scanner | in `.github/workflows/go.yml`, pinned by digest: the `moby/buildkit` image in `BUILDKIT_IMAGE`, and the `docker/buildkit-syft-scanner` image in the Container image job | by hand, or this skill; Dependabot does not see them |
 | Go | the `go` line in the root `go.mod`. CI tests and builds releases with exactly the Go release it names | the maintainer only |
 
 ## Step 1 — Collect the findings
@@ -178,6 +179,9 @@ Then update, within the rules of `AGENTS.md`:
     For an annotated tag, the `^{}` line is the commit.
   - Read the release notes for changed inputs, defaults and the Node runtime.
   - Keep `persist-credentials: false` and the job permissions as they are.
+- **Docker images:** pin a tag together with the digest of its index, `<image>:<tag>@sha256:…`,
+  which `https://hub.docker.com/v2/repositories/<image>/tags/<tag>` shows as `digest` for an
+  image on Docker Hub, with the date of the push.
 - **Holds:** an update that cannot be done now is held. Undo it by restoring the copies, or for
   an action by reverting its `uses:` line.
   - For the root module, actions and Docker images, add an `ignore` entry in `.github/dependabot.yml`, with

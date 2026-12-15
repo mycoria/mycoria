@@ -82,7 +82,8 @@ For changes to `go.mod`, `go.sum`, `tools/`, `.github/`, `.golangci.yml`, `scrip
 - **Workflows** pin actions to full commit SHAs, grant each job only the permissions it needs,
   check out with `persist-credentials: false`, don't use `pull_request_target`, and never
   interpolate `${{ github.event.* }}` or other user-controlled values into a `run:` script.
-  Only the release job may write, and only for a version tag.
+  Only the jobs that publish a release, its files and its image, may write, and only for a
+  version tag.
 - **Checks** are not weakened without a stated reason, e.g. by turning off or excluding a
   linter, moving `new-from-rev` forward, or dropping a CI step or flag; the coverage floor is
   never lowered to make a change pass. CI stays green when a check is weakened, so only the
