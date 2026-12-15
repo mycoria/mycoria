@@ -236,6 +236,7 @@ func (state *State) makeRoom(now time.Time, pinned map[netip.Addr]struct{}, free
 			continue
 		}
 		delete(state.routers, c.ip)
+		state.forgetFormerPeer(s)
 		evicted++
 	}
 	if evicted >= excess {

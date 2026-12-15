@@ -254,7 +254,10 @@ func (p *Peering) RemoveLink(link Link) {
 	if p.links[link.Peer()] == link {
 		delete(p.links, link.Peer())
 		p.instance.RoutingTable().RemoveNextHop(link.Peer())
-		p.instance.State().LinkDown(link.Peer())
+		// The router table holds one former peer per source that the setup
+		// limits count, so that a source cannot get a new network for each
+		// setup.
+		p.instance.State().LinkDown(link.Peer(), sourcePrefix(link.RemoteAddr()))
 
 		// If we lost the last link, trigger peering, but only for a link that
 		// was up for minTriggerUptime. A link whose setup failed was never

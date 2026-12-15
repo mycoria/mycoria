@@ -66,10 +66,16 @@ type Session struct {
 	// keepUntil is until when the router's holds keep it in the table, in
 	// Unix nanoseconds, or zero; see hold. firmUntil is the same without the
 	// replay holds of signed frames, which a newcomer to a full table may
-	// cut; see holdForReplay. Both are atomic, so that makeRoom reads them
-	// without the session's lock.
-	keepUntil atomic.Int64
-	firmUntil atomic.Int64
+	// cut; see holdForReplay. formerUntil is the hold of a former peer, which
+	// the next former peer of its network cuts; see State.LinkDown. They are
+	// atomic, so that makeRoom reads them without the session's lock.
+	keepUntil   atomic.Int64
+	firmUntil   atomic.Int64
+	formerUntil atomic.Int64
+	// formerNetwork is the network of the link through which the router was
+	// last a peer, if it is the former peer that State.LinkDown holds for
+	// it. state.routersLock guards it.
+	formerNetwork netip.Prefix
 	// keysMinute, hereMinute and thereMinute are the last minute, in Unix
 	// minutes, in which the keys sealed or opened a frame, and in which a
 	// packet of a connection opened here or there passed, so that the data
@@ -290,13 +296,13 @@ func raiseUnixNano(v *atomic.Int64, t time.Time) {
 
 // keptUntil returns until when the router's holds keep it, or the zero time.
 func (s *Session) keptUntil() time.Time {
-	return unixNanoTime(s.keepUntil.Load())
+	return unixNanoTime(max(s.keepUntil.Load(), s.formerUntil.Load()))
 }
 
 // firmlyKeptUntil returns until when the router's holds other than its
 // replay holds keep it, or the zero time.
 func (s *Session) firmlyKeptUntil() time.Time {
-	return unixNanoTime(s.firmUntil.Load())
+	return unixNanoTime(max(s.firmUntil.Load(), s.formerUntil.Load()))
 }
 
 // unixNanoTime returns the time of the Unix nanoseconds, or the zero time

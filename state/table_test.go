@@ -265,7 +265,7 @@ func TestTableHolds(t *testing.T) {
 	}{
 		{"connection opened here", func(_ *State, s *Session) { s.RecordTraffic(true) }, keepOpenedHere},
 		{"connection opened there", func(_ *State, s *Session) { s.RecordTraffic(false) }, keepOpenedThere},
-		{"former peer", func(st *State, s *Session) { st.LinkUp(s.id); st.LinkDown(s.id) }, keepFormerPeer},
+		{"former peer", func(st *State, s *Session) { st.LinkUp(s.id); st.LinkDown(s.id, netip.Prefix{}) }, keepFormerPeer},
 		{"keys set up", func(_ *State, s *Session) { s.SetEncryptionSession(setUpEncryption(t)) }, keepKeys},
 		{"keys used", func(_ *State, s *Session) { s.RecordKeysUsed() }, keepKeys},
 		{"keys without keys", func(_ *State, s *Session) { s.SetEncryptionSession(sessionOfA()) }, 0},
@@ -345,6 +345,64 @@ func TestCleanShrinksTable(t *testing.T) {
 	}
 	if st.GetSession(testIP(2)) == nil || st.GetSession(testIP(3)) == nil {
 		t.Error("held router evicted")
+	}
+}
+
+// TestFormerPeerPerNetwork checks that the router table holds for
+// keepFormerPeer only the latest former peer of each network that links came
+// from, so that a host that peers with one new identity after another and
+// hangs up cannot fill the table with routers that newcomers cannot evict;
+// that a peer that came back through another network moves there, and keeps
+// its hold when the next peer of its old network goes; that links without a
+// network hold their peers all the same; and that an evicted former peer
+// frees its network. The steps run in order on one table.
+func TestFormerPeerPerNetwork(t *testing.T) {
+	t.Parallel()
+
+	st := newTestTable(t, 10, netip.Addr{})
+	ipv4, ipv6 := netip.MustParsePrefix("192.0.2.1/32"), netip.MustParsePrefix("2001:db8::/48")
+	routers := make([]*Session, 6)
+	for i := range routers {
+		routers[i] = addHeld(t, st, testIP(i), time.Now().Add(-time.Hour))
+	}
+	held := func(i int) bool {
+		return routers[i].firmlyKeptUntil().After(time.Now().Add(keepFormerPeer - time.Hour))
+	}
+	for _, step := range []struct {
+		peer    int
+		network netip.Prefix
+		held    []int
+	}{
+		{0, ipv4, []int{0}},
+		{1, ipv4, []int{1}},
+		{2, ipv6, []int{1, 2}},
+		{1, ipv6, []int{1}},
+		{3, ipv4, []int{1, 3}},
+		{4, netip.Prefix{}, []int{1, 3, 4}},
+		{5, netip.Prefix{}, []int{1, 3, 4, 5}},
+	} {
+		st.LinkUp(routers[step.peer].id)
+		st.LinkDown(routers[step.peer].id, step.network)
+		for i := range routers {
+			if want := slices.Contains(step.held, i); held(i) != want {
+				t.Fatalf("after peer %d of %s went: router %d held %v, want %v", step.peer, step.network, i, held(i), want)
+			}
+		}
+	}
+
+	// Router 3's hold ran out first, so that it is the one evicted.
+	setHeld(routers[3], time.Now().Add(-3*time.Hour))
+	routers[3].formerUntil.Store(0)
+	st.routersLock.Lock()
+	st.limit = len(st.routers) - 1
+	st.makeRoom(time.Now(), st.pinnedRouters(), 0)
+	_, ipv4Kept := st.formerPeers[ipv4]
+	st.routersLock.Unlock()
+	if st.GetSession(routers[3].id) != nil {
+		t.Fatal("kept a former peer whose hold ran out")
+	}
+	if ipv4Kept {
+		t.Fatal("an evicted former peer kept its network")
 	}
 }
 
@@ -473,7 +531,7 @@ func TestTableConcurrent(t *testing.T) {
 				if j%25 == 0 {
 					st.clean(time.Now())
 					st.LinkUp(ip)
-					st.LinkDown(ip)
+					st.LinkDown(ip, netip.Prefix{})
 				}
 			}
 		})

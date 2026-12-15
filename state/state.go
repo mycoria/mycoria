@@ -25,9 +25,11 @@ type State struct {
 	// it: the config's network size outside tests.
 	limit int
 	// pinned holds the routers that the config names, and peers the current
-	// peers; see pinnedRouters. They are guarded by routersLock.
-	pinned map[netip.Addr]struct{}
-	peers  map[netip.Addr]struct{}
+	// peers; see pinnedRouters. formerPeers holds the former peer of each
+	// network that State.LinkDown holds. They are guarded by routersLock.
+	pinned      map[netip.Addr]struct{}
+	peers       map[netip.Addr]struct{}
+	formerPeers map[netip.Prefix]netip.Addr
 	// fullUntil is until when makeRoom refuses newcomers without scanning
 	// the table; see makeRoom.
 	fullUntil time.Time
@@ -69,10 +71,11 @@ func New(instance instance, store storage.Storage) *State {
 		mgr:     mgr.New("state"),
 		storage: store,
 
-		routers: make(map[netip.Addr]*Session),
-		limit:   cfg.NetworkSize(),
-		pinned:  newPins(cfg),
-		peers:   make(map[netip.Addr]struct{}),
+		routers:     make(map[netip.Addr]*Session),
+		limit:       cfg.NetworkSize(),
+		pinned:      newPins(cfg),
+		peers:       make(map[netip.Addr]struct{}),
+		formerPeers: make(map[netip.Prefix]netip.Addr),
 
 		started:    started,
 		sinceStart: func(now time.Time) time.Duration { return now.Sub(started) },
@@ -212,16 +215,43 @@ func (state *State) LinkUp(peer netip.Addr) {
 }
 
 // LinkDown records that the link to the given peer is down: the peer is no
-// longer pinned, but held for keepFormerPeer. It is safe for concurrent use.
-func (state *State) LinkDown(peer netip.Addr) {
+// longer pinned, but held for keepFormerPeer, as a router to connect to
+// again. Of the peers whose links came from one network, the remote address
+// of the link as a prefix, such as an IPv4 address or an IPv6 /48, only the
+// latest is held so: else a host that peers with one new identity after
+// another, as the setup limits allow once a second, and hangs up could fill
+// the table with routers held for a week, which newcomers cannot evict. The
+// network is to be one that a host cannot have many of, so that it cannot
+// take a new one for each setup. The peer of a link without a network, as
+// of a pipe, is held all the same. It is safe for concurrent use.
+func (state *State) LinkDown(peer netip.Addr, network netip.Prefix) {
 	state.routersLock.Lock()
+	defer state.routersLock.Unlock()
+
 	delete(state.peers, peer)
 	session := state.routers[peer]
-	state.routersLock.Unlock()
-
-	if session != nil {
-		session.hold(time.Now().Add(keepFormerPeer))
+	if session == nil {
+		return
 	}
+	state.forgetFormerPeer(session)
+	if network.IsValid() {
+		if former := state.routers[state.formerPeers[network]]; former != nil {
+			former.formerUntil.Store(0)
+			state.forgetFormerPeer(former)
+		}
+		state.formerPeers[network] = peer
+		session.formerNetwork = network
+	}
+	raiseUnixNano(&session.formerUntil, time.Now().Add(keepFormerPeer))
+}
+
+// forgetFormerPeer removes the router of the session as the former peer of
+// its network, if it is that. state.routersLock must be held.
+func (state *State) forgetFormerPeer(s *Session) {
+	if s.formerNetwork.IsValid() && state.formerPeers[s.formerNetwork] == s.id {
+		delete(state.formerPeers, s.formerNetwork)
+	}
+	s.formerNetwork = netip.Prefix{}
 }
 
 // ReplayInfo is what the router table holds for a router's replay check and
