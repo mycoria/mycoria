@@ -84,7 +84,12 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 		newLink, err := p.PeerWith(u, netip.Addr{})
 		if linked, ok := errors.AsType[*alreadyLinkedError](err); ok {
 			// The router at the URL dialled this one first; check it with
-			// its link from now on.
+			// its link from now on. A known limit: whoever answers at the
+			// URL can relay the frames of any router linked to this one,
+			// which signs this connection's challenge for it, and so have
+			// the URL skipped while that link stands. It could keep this
+			// router from peering there anyway, though only while it
+			// answers.
 			connected[peeringURL] = linked.router
 		}
 		if err != nil {

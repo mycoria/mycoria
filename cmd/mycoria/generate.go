@@ -29,7 +29,8 @@ func init() {
 			"; without it, and without --identity and --replace, the suite of the one identity file in the config directory, if there is one")
 	generateCmd.Flags().BoolVar(&generateReplace, "replace", false,
 		"replace an existing identity file, which deletes its private key and with it the router's address: the file that --identity names, whatever its suite, "+
-			"else the one of the suite that --suite sets; without --suite, that is the default suite, also if the config directory holds an identity of another suite, which it leaves")
+			"else the one of the suite that --suite sets; without --suite, that is the default suite, also if the config directory holds an identity of another suite, which it leaves; "+
+			"a symbolic link is replaced, and the file that it names keeps its private key")
 	generateCmd.Flags().BoolVar(&generateInConfig, "identity-in-config", false,
 		"write the new identity into router.address of a new config, with mode 0600, and no identity file, for deployments that use one file, "+
 			"which only its owner may access, unless it is a secret that Kubernetes mounts, or Docker under /run/secrets, on a tmpfs on Linux, which its group and others may read but not write; "+

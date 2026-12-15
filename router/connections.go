@@ -53,8 +53,9 @@ const (
 // currentStatus returns the status of the connection. A connection that was
 // marked as unreachable is allowed again errorStatusTime after the mark: any
 // router can send an "unreachable" error, as routers on the path do, so that
-// it may cut a connection off only for as long, and a router that is
-// reachable again is tried again.
+// one error may cut a connection off only for as long, and a router that is
+// reachable again is tried again. A router that keeps sending them keeps the
+// connection cut off.
 func (e *connStateEntry) currentStatus(now time.Time) connStatus {
 	status := connStatus(e.status.Load())
 	if status == connStatusUnreachable && e.unreachableAt.Load() < now.Add(-errorStatusTime).Unix() {

@@ -345,7 +345,9 @@ func readIdentity(path, hint string) (*m.Address, error) {
 // refuses to write over an existing file, with an error that wraps
 // fs.ErrExist, as that file holds the private key of a router's address,
 // which would be lost. With replace, it writes a new file and renames it over
-// the old one, so that a failed write keeps the old identity.
+// the old one, so that a failed write keeps the old identity. The rename
+// replaces a symbolic link at path with the new file, and leaves the file
+// that the link names, with the old private key.
 func WriteIdentity(path string, stored m.AddressStorage, replace bool) error {
 	data, err := json.MarshalIndent(stored, "", "  ") //nolint:gosec // The identity file holds the private key, with mode 0600.
 	if err != nil {
