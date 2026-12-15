@@ -24,6 +24,12 @@ permissions: {}
 # Third-party actions are pinned to full commit SHAs, as a tag can be moved to
 # other code; Dependabot updates the SHAs and the version comments.
 
+env:
+  # The BuildKit image of the jobs that build the container image, pinned by
+  # digest. Dependabot does not see it: update it by hand, at least 7 days
+  # after its release.
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
 jobs:
   golangci:
     name: Lint and test
@@ -204,6 +210,22 @@ jobs:
             echo "::error::The binaries report \"$version\", not \"Mycoria $TAG\""
             exit 1
           fi
+
+      # Build the container image from the Dockerfile for every platform, but
+      # without pushing it, so that a change to the Dockerfile or to its base
+      # images fails here rather than on a release. Then run the amd64 image,
+      # as its own user: it must report its version, and write a config into a
+      # new volume, which its user must own. The attestations, annotations and
+      # timestamps that the Container image job adds are not checked here.
+      - name: Set up BuildKit
+        run: docker buildx create --use --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE"
+
+      - name: Check the container image
+        run: |
+          docker buildx build . --platform linux/amd64,linux/arm64,linux/arm/v7
+          docker buildx build . --platform linux/amd64 --load --tag mycoria-check
+          docker run --rm mycoria-check version
+          docker run --rm --network host -v mycoria-check:/var/lib/mycoria mycoria-check config generate DE
 
       # The Release job checks its own build of a release against these.
       - name: Keep the binaries of a release build

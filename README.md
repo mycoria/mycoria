@@ -75,6 +75,46 @@ It writes the same `SHA256SUMS` as the release's into `cmd/mycoria/dist`. Go rec
 version tag of the commit in the binaries: if a release candidate became the release, delete the
 release's tag in your clone to build the release candidate.
 
+## Container Image
+
+Releases after v0.6.0 are also a container image, `ghcr.io/mycoria/mycoria`, for Linux on
+amd64, arm64 and arm/v7. Each image is tagged with its version, such as `0.6.1`. The highest
+release of a minor version is also tagged with the minor version, such as `0.6`, and the highest
+release of all with `latest`; prereleases get neither. The image holds the release's binary on
+[distroless](https://github.com/GoogleContainerTools/distroless) static, runs it as the
+unprivileged user 65532, and keeps the config, the identity and the state in the volume
+`/var/lib/mycoria`, which its entrypoint passes as `mycoria --dir`.
+
+A router that gives the host its TUN interface, the `.myco` resolver and the dashboard needs
+root, the capability `CAP_NET_ADMIN` and the device `/dev/net/tun`, in the host's network.
+Generate its config and identity into a volume, with your country code, then start it.
+`config generate` runs in the host's network, so that it finds the public addresses of the host,
+through which other routers reach this one (`router.iana`). Where Docker runs in a virtual
+machine, as Docker Desktop does, it finds none: add them to `router.iana` in the config.
+
+    docker run --rm --network host -v mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria config generate DE
+    docker run -d --name mycoria --restart unless-stopped --network host \
+      --user 0:0 --cap-add NET_ADMIN --device /dev/net/tun \
+      -v mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
+
+Docker gives no capabilities to a container that runs as a user other than root, so the router
+cannot keep user 65532 with a TUN device. Root writes files into the volume that user 65532 may
+not write: keep running the router as root with that volume.
+
+A router that only forwards for others runs as user 65532, without capabilities, with
+`system.disableTun: true` in its config. The image has no shell to edit the config with: keep
+it in a directory of the host, which belongs to user 65532 and is private to it, generate the
+config there, turn the TUN interface off, and start the router with its peering port published:
+
+    sudo install -d -o 65532 -g 65532 -m 700 /srv/mycoria
+    docker run --rm --network host -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria config generate DE
+    printf 'system:\n    disableTun: true\n' | sudo tee -a /srv/mycoria/config.yaml >/dev/null
+    docker run -d --name mycoria --restart unless-stopped -p 47369:47369 \
+      -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
+
+A directory of the host also works for a router with a TUN interface: let it belong to root,
+and add `--user 0:0` to `config generate` too.
+
 ## Building
 
 0. Install the Go version in `go.mod`
