@@ -114,6 +114,12 @@ jobs:
         if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
         run: sh scripts/fuzz.sh
 
+      # The scripts that only the release jobs run, against a stub of gh, as
+      # `just test-release-scripts` does. Run them even if a step before fails.
+      - name: Test the release scripts
+        if: ${{ !cancelled() }}
+        run: sh scripts/test-release-scripts.sh
+
       # A crash saves its input under the package's testdata/fuzz/, which the
       # log does not show. Keep it, so that it can be committed as a
       # regression test. The fuzz targets are public, so the input tells an

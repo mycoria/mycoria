@@ -44,13 +44,14 @@ network, so what they send each other cannot change in place.
 Platform-specific code is split by file name suffix (`_linux`, `_windows`); Mycoria supports
 Linux and Windows. `tools/` and `tools/govulncheck/` are separate Go modules that pin the
 development tools; `scripts/` holds the shell scripts that CI runs, which the `Justfile` runs
-too, all but `publish-release.sh`.
+too, all but `publish-release.sh` and `image-tags.sh`: only the release jobs run those, and
+`test-release-scripts.sh` tests them.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `just check` | Everything CI runs: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release build |
+| `just check` | Everything CI runs but the container image check: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release script tests, release build |
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
 | `just lint` | golangci-lint, in the version pinned in `tools/go.mod`, on the code changed since `new-from-rev` |
@@ -61,6 +62,7 @@ too, all but `publish-release.sh`.
 | `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod`, for Linux and Windows |
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
 | `just release` | The binaries for every supported platform, into `cmd/mycoria/dist` |
+| `just test-release-scripts` | The scripts of the release jobs, against a stub of `gh`; needs `jq` and `sha256sum` |
 
 Without `just`, run the commands from the `Justfile` directly. The `Justfile` sets
 `GOWORK=off`: CI checks this module on its own, and a `go.work` in a parent directory would
