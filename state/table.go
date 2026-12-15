@@ -97,7 +97,8 @@ func newPins(cfg *config.Config) map[netip.Addr]struct{} {
 // no router, and the input's signed time, if it has one, with
 // CheckNewRouterTime, so that a replay of old input does not either. When
 // the table holds its limit of routers, the router is added only if routers
-// whose holds ran out are evicted for it, see makeRoom, or if it is pinned or
+// whose holds ran out, or that only a replay hold keeps, are evicted for it,
+// see makeRoom, or if it is pinned or
 // pastLimit is set: for the peer of a handshake on a connection that this
 // router opened, and for a router that answers a hello that this router sent.
 // It returns ErrTableFull if not. It refuses a router whose identity is of a
@@ -146,11 +147,25 @@ func (state *State) AddRouter(address *m.PublicAddress, pastLimit bool) error {
 // makeRoom evicts routers until the table holds at most its limit minus free
 // routers, and returns whether it does. It evicts only routers whose holds ran
 // out, those whose holds ran out first before others, and never pinned ones.
+// For a newcomer, it also evicts routers that only the replay hold of a
+// signed frame keeps, once there are no others: else anyone with many
+// identities could fill every router's table with one signed frame each,
+// dated up to maxTimeSkew ahead, and keep newcomers out network-wide. It
+// evicts those that entered the table last before others, so that a flood
+// of newcomers evicts mostly its own entries, and routers that were there
+// before keep their latest times. A known limit: the signed frames of an
+// evicted router, one that entered during such a flood or among the newest
+// when it began, may be replayed within maxTimeSkew of their time, also more
+// than once, as the router enters again as the newest; a replay may undo
+// newer state, as a replayed "going down" ping marks the router offline.
+// Another: routers that set up keys with a hello hold their entries for
+// keepKeys, which a newcomer does not cut, so that one who makes key
+// exchanges from many identities can still fill a table.
 // When it evicts for a newcomer, it evicts a hundredth of the limit more, so
 // that a flood of newcomers does not scan the table for each; and when it
 // finds too few to evict, it refuses newcomers at once until the next hold
-// runs out. A router that loses its pin, as when its domain mapping is
-// deleted, may wait until then. state.routersLock must be held.
+// that it would cut runs out. A router that loses its pin, as when its domain
+// mapping is deleted, may wait until then. state.routersLock must be held.
 func (state *State) makeRoom(now time.Time, pinned map[netip.Addr]struct{}, free int) bool {
 	excess := len(state.routers) - (state.limit - free)
 	if excess <= 0 {
@@ -163,20 +178,34 @@ func (state *State) makeRoom(now time.Time, pinned map[netip.Addr]struct{}, free
 	type candidate struct {
 		ip        netip.Addr
 		keepUntil time.Time
+		createdAt time.Time
 	}
 	var (
-		evictable []candidate
-		nextFree  time.Time
+		evictable, replayHeld []candidate
+		nextFree              time.Time
 	)
+	cutReplayHolds := free > 0
+	// keptUntil returns until when the holds that makeRoom respects keep the
+	// router.
+	keptUntil := func(s *Session) time.Time {
+		if cutReplayHolds {
+			return s.firmlyKeptUntil()
+		}
+		return s.keptUntil()
+	}
 	for ip, s := range state.routers {
 		if _, ok := pinned[ip]; ok {
 			continue
 		}
+		if until := keptUntil(s); until.After(now) {
+			if nextFree.IsZero() || until.Before(nextFree) {
+				nextFree = until
+			}
+			continue
+		}
 		keepUntil := s.keptUntil()
 		if keepUntil.After(now) {
-			if nextFree.IsZero() || keepUntil.Before(nextFree) {
-				nextFree = keepUntil
-			}
+			replayHeld = append(replayHeld, candidate{ip: ip, createdAt: s.createdAt})
 			continue
 		}
 		evictable = append(evictable, candidate{ip: ip, keepUntil: keepUntil})
@@ -185,6 +214,10 @@ func (state *State) makeRoom(now time.Time, pinned map[netip.Addr]struct{}, free
 	slices.SortFunc(evictable, func(a, b candidate) int {
 		return a.keepUntil.Compare(b.keepUntil)
 	})
+	slices.SortFunc(replayHeld, func(a, b candidate) int {
+		return b.createdAt.Compare(a.createdAt)
+	})
+	evictable = append(evictable, replayHeld...)
 	evict := excess
 	if free > 0 {
 		evict += state.limit / 100
@@ -194,11 +227,11 @@ func (state *State) makeRoom(now time.Time, pinned map[netip.Addr]struct{}, free
 		if evicted == evict {
 			break
 		}
-		// Check the hold again: a signed frame may have raised it since.
+		// Check the hold again: a frame may have raised it since.
 		s := state.routers[c.ip]
-		if !s.evict(now) {
-			if keepUntil := s.keptUntil(); nextFree.IsZero() || keepUntil.Before(nextFree) {
-				nextFree = keepUntil
+		if !s.evict(now, cutReplayHolds) {
+			if until := keptUntil(s); nextFree.IsZero() || until.Before(nextFree) {
+				nextFree = until
 			}
 			continue
 		}

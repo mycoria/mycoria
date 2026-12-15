@@ -46,8 +46,15 @@ func addHeldAddress(t *testing.T, st *State, addr *m.PublicAddress, until time.T
 		t.Fatal(err)
 	}
 	s := st.GetSession(addr.IP)
-	s.keepUntil.Store(until.UnixNano())
+	setHeld(s, until)
 	return s
+}
+
+// setHeld sets the router's holds to end at until, as holds that a newcomer
+// to a full table does not cut.
+func setHeld(s *Session, until time.Time) {
+	s.keepUntil.Store(until.UnixNano())
+	s.firmUntil.Store(until.UnixNano())
 }
 
 // testAddress returns a new address of the key pair type, which verifies.
@@ -154,11 +161,11 @@ func TestTableRefusesUntilHoldRunsOut(t *testing.T) {
 	if !st.fullUntil.Equal(start.Add(time.Minute)) {
 		t.Fatalf("refuses until %v, want the first hold's end", st.fullUntil)
 	}
-	held := st.routers[testIP(1)].keepUntil.Swap(start.Add(-time.Hour).UnixNano())
+	setHeld(st.routers[testIP(1)], start.Add(-time.Hour))
 	if st.makeRoom(start.Add(30*time.Second), pinned, 1) {
 		t.Fatal("scanned the table again before the first hold ran out")
 	}
-	st.routers[testIP(1)].keepUntil.Store(held)
+	setHeld(st.routers[testIP(1)], start.Add(time.Hour))
 	if st.makeRoom(start.Add(time.Minute).Add(time.Nanosecond), pinned, 1) != true || st.routers[testIP(0)] != nil {
 		t.Fatal("did not evict the router whose hold ran out")
 	}
@@ -177,30 +184,69 @@ func TestTableRefusesUntilHoldRunsOut(t *testing.T) {
 	}
 }
 
-// TestTableKeepsReplayStateWhileHeld checks that a full router table does not
-// evict a router to admit another while a replay of the router's accepted
-// signed frame could pass, so that the replay is refused.
-func TestTableKeepsReplayStateWhileHeld(t *testing.T) {
+// TestTableCutsReplayHoldsForNewcomers checks that a full router table evicts
+// for a new router one that only the replay hold of a signed frame keeps, once
+// no router's holds ran out, so that signed frames from many identities cannot
+// keep newcomers out; that it evicts the one that entered last first, so that
+// a flood of newcomers evicts its own entries and the routers that were there
+// before keep their latest times; that the cleanup, which evicts only above
+// the limit, keeps such routers; and that the evicted entry refuses the
+// frame's replay. The steps run in order on one table.
+func TestTableCutsReplayHoldsForNewcomers(t *testing.T) {
 	t.Parallel()
 
-	st := newTestTable(t, 1, netip.Addr{})
-	err := st.AddRouter(&m.PublicAddress{IP: testIP(0), Type: crop.KeyPairTypeEd25519}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := newTestTable(t, 3, netip.Addr{})
+	addHeld(t, st, testIP(0), time.Now().Add(-time.Hour))
+	// The newer router's replay hold ends later, so that the order is not
+	// that of the holds' ends.
 	seqTime := time.Now()
-	err = st.GetSession(testIP(0)).CheckSignedTime(seqTime)
-	if err != nil {
-		t.Fatal(err)
+	signed := make([]*Session, 0, 2)
+	for i, ip := range []netip.Addr{testIP(1), testIP(2)} {
+		err := st.AddRouter(&m.PublicAddress{IP: ip, Type: crop.KeyPairTypeEd25519}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := st.GetSession(ip)
+		err = s.CheckSignedTime(seqTime.Add(time.Duration(i) * time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed = append(signed, s)
+	}
+	older, newer := signed[0], signed[1]
+	st.routersLock.Lock()
+	older.createdAt = newer.createdAt.Add(-time.Hour)
+	st.routersLock.Unlock()
+	addHeld(t, st, testIP(3), time.Now().Add(-time.Hour))
+
+	st.routersLock.Lock()
+	st.makeRoom(time.Now(), st.pinnedRouters(), 0)
+	st.routersLock.Unlock()
+	if st.GetSession(testIP(1)) == nil || st.GetSession(testIP(2)) == nil {
+		t.Fatal("cleanup evicted a router that a replay hold keeps")
 	}
 
-	err = st.AddRouter(&m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}, false)
-	if !errors.Is(err, ErrTableFull) {
-		t.Fatalf("newcomer: got %v, want %v", err, ErrTableFull)
+	err := st.AddRouter(&m.PublicAddress{IP: testIP(4), Type: crop.KeyPairTypeEd25519}, false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	err = st.GetSession(testIP(0)).CheckSignedTime(seqTime)
-	if !errors.Is(err, ErrImmediateDuplicateFrame) {
-		t.Fatalf("replay: got %v, want %v", err, ErrImmediateDuplicateFrame)
+	if st.GetSession(testIP(1)) == nil || st.GetSession(testIP(2)) == nil {
+		t.Fatal("evicted a router that a replay hold keeps before one whose hold ran out")
+	}
+	setHeld(st.GetSession(testIP(4)), time.Now().Add(time.Hour))
+	err = st.AddRouter(&m.PublicAddress{IP: testIP(5), Type: crop.KeyPairTypeEd25519}, false)
+	if err != nil {
+		t.Fatalf("newcomer while only replay holds keep routers: %v", err)
+	}
+	if st.GetSession(testIP(2)) != nil {
+		t.Fatal("kept the router that entered last and only a replay hold keeps")
+	}
+	if st.GetSession(testIP(1)) == nil {
+		t.Fatal("evicted the router that entered before the newer one")
+	}
+	err = newer.CheckSignedTime(seqTime.Add(time.Second))
+	if !errors.Is(err, ErrRouterEvicted) {
+		t.Fatalf("replay on the evicted entry: got %v, want %v", err, ErrRouterEvicted)
 	}
 }
 
@@ -303,7 +349,9 @@ func TestCleanShrinksTable(t *testing.T) {
 }
 
 // TestSaveAndLoad checks that the state stores at stop at most its limit of
-// routers, those held longest first, with their holds and router info; and
+// routers, those held longest first, with their holds and router info, but
+// without replay holds, which a restart's floor makes useless and which would
+// otherwise return as holds that a newcomer does not cut; and
 // that it loads at most its limit of them, those held longest first, with
 // their holds, so that what is held across a restart stays held, and skips
 // stored routers without an address.
@@ -321,6 +369,10 @@ func TestSaveAndLoad(t *testing.T) {
 		addHeldAddress(t, st, addrs[i], until)
 	}
 	err := st.AddPublicRouterInfo(addrs[2].IP, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = st.GetSession(addrs[1].IP).CheckSignedTime(time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,6 +395,9 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 	if r := byIP[addrs[2].IP]; r == nil || !r.KeepUntil.Equal(now.Add(7*24*time.Hour)) || r.PublicInfo != info {
 		t.Errorf("stored %+v, want the hold and router info", r)
+	}
+	if r := byIP[addrs[1].IP]; r == nil || !r.KeepUntil.Equal(now.Add(-time.Hour)) {
+		t.Errorf("stored %+v, want the hold without the replay hold", r)
 	}
 
 	store := storage.NewMemStorage()
@@ -487,11 +542,11 @@ func TestEvictedRouterRefusesSignedFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.evict(now) {
+	if s.evict(now, false) {
 		t.Fatal("evicted a router that a signed frame holds")
 	}
 
-	s.keepUntil.Store(now.Add(-time.Hour).UnixNano())
+	setHeld(s, now.Add(-time.Hour))
 	err = st.AddRouter(&m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -548,7 +603,7 @@ func TestSessionBurnsReplacedKeys(t *testing.T) {
 
 	third := setUpEncryption(t)
 	s.SetEncryptionSession(third)
-	s.keepUntil.Store(now.Add(-time.Hour).UnixNano())
+	setHeld(s, now.Add(-time.Hour))
 	err := st.AddRouter(&m.PublicAddress{IP: testIP(1), Type: crop.KeyPairTypeEd25519}, false)
 	if err != nil {
 		t.Fatal(err)

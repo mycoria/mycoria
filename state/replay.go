@@ -31,7 +31,8 @@ var ErrFrameBeforeStart = errors.New("frame dated before this router started")
 // latest time accepted from the router. An accepted frame holds the router
 // in the table until a replay of the frame would be refused as too old, also
 // after the clock is set back by up to replayMargin, so that its entry, and
-// with it the latest time, is not evicted before.
+// with it the latest time, is not evicted before, but for a newcomer to a
+// full table; see makeRoom.
 //
 // It returns ErrTooOldFrame or ErrTooNewFrame, wrapped with how far the frame
 // is dated from now, ErrFrameBeforeStart, ErrRouterEvicted,
@@ -64,7 +65,7 @@ func (s *Session) checkSignedTime(seqTime, now time.Time) error {
 		return ErrDelayedFrame
 	}
 	s.latest = seqTime
-	s.hold(seqTime.Add(maxTimeSkew + replayMargin))
+	s.holdForReplay(seqTime.Add(maxTimeSkew + replayMargin))
 	return nil
 }
 

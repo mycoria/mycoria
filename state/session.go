@@ -64,9 +64,12 @@ type Session struct {
 	evicted bool
 
 	// keepUntil is until when the router's holds keep it in the table, in
-	// Unix nanoseconds, or zero; see hold. It is atomic, so that makeRoom
-	// reads it without the session's lock.
+	// Unix nanoseconds, or zero; see hold. firmUntil is the same without the
+	// replay holds of signed frames, which a newcomer to a full table may
+	// cut; see holdForReplay. Both are atomic, so that makeRoom reads them
+	// without the session's lock.
 	keepUntil atomic.Int64
+	firmUntil atomic.Int64
 	// keysMinute, hereMinute and thereMinute are the last minute, in Unix
 	// minutes, in which the keys sealed or opened a frame, and in which a
 	// packet of a connection opened here or there passed, so that the data
@@ -254,12 +257,32 @@ func (s *Session) TunMTU() int {
 }
 
 // hold keeps the router in the router table at least until t: a later
-// keepUntil stays, so that one hold does not cut another.
+// hold stays, so that one hold does not cut another.
 func (s *Session) hold(t time.Time) {
+	raiseUnixNano(&s.keepUntil, t)
+	raiseUnixNano(&s.firmUntil, t)
+}
+
+// HoldUntil keeps the router in the router table at least until t, also
+// against newcomers to a full table, as for a link setup in progress, which
+// fails if the router is evicted. It is safe for concurrent use.
+func (s *Session) HoldUntil(t time.Time) {
+	s.hold(t)
+}
+
+// holdForReplay keeps the router in the router table at least until t, for
+// the replay check of its signed frames; see checkSignedTime. Unlike the
+// other holds, it gives way to a newcomer to a full table; see makeRoom.
+func (s *Session) holdForReplay(t time.Time) {
+	raiseUnixNano(&s.keepUntil, t)
+}
+
+// raiseUnixNano sets v to t in Unix nanoseconds if that is later.
+func raiseUnixNano(v *atomic.Int64, t time.Time) {
 	until := t.UnixNano()
 	for {
-		current := s.keepUntil.Load()
-		if current >= until || s.keepUntil.CompareAndSwap(current, until) {
+		current := v.Load()
+		if current >= until || v.CompareAndSwap(current, until) {
 			return
 		}
 	}
@@ -267,11 +290,22 @@ func (s *Session) hold(t time.Time) {
 
 // keptUntil returns until when the router's holds keep it, or the zero time.
 func (s *Session) keptUntil() time.Time {
-	until := s.keepUntil.Load()
-	if until == 0 {
+	return unixNanoTime(s.keepUntil.Load())
+}
+
+// firmlyKeptUntil returns until when the router's holds other than its
+// replay holds keep it, or the zero time.
+func (s *Session) firmlyKeptUntil() time.Time {
+	return unixNanoTime(s.firmUntil.Load())
+}
+
+// unixNanoTime returns the time of the Unix nanoseconds, or the zero time
+// for zero.
+func unixNanoTime(nanos int64) time.Time {
+	if nanos == 0 {
 		return time.Time{}
 	}
-	return time.Unix(0, until)
+	return time.Unix(0, nanos)
 }
 
 // dropIdleKeys drops and burns the encryption session if it was not used for
@@ -288,17 +322,21 @@ func (s *Session) dropIdleKeys(now time.Time) {
 }
 
 // evict marks the session as evicted from the router table, unless a hold
-// keeps it past now, and returns whether it did. It checks the hold under the
-// session's lock, under which checkSignedTime raises it, and an evicted
-// session refuses signed frames: a frame checked while the router is evicted
-// would otherwise pass the replay check again on the router's next entry. It
-// burns the encryption session, so that the keys of an evicted router do not
-// stay.
-func (s *Session) evict(now time.Time) bool {
+// keeps it past now, and returns whether it did; with cutReplayHold, a replay
+// hold does not keep it. It checks the hold under the session's lock, under
+// which checkSignedTime raises it, and an evicted session refuses signed
+// frames: a frame checked while the router is evicted would otherwise pass the
+// replay check again on the router's next entry. It burns the encryption
+// session, so that the keys of an evicted router do not stay.
+func (s *Session) evict(now time.Time, cutReplayHold bool) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if s.keptUntil().After(now) {
+	keptUntil := s.keptUntil()
+	if cutReplayHold {
+		keptUntil = s.firmlyKeptUntil()
+	}
+	if keptUntil.After(now) {
 		return false
 	}
 	s.evicted = true
@@ -309,7 +347,9 @@ func (s *Session) evict(now time.Time) bool {
 	return true
 }
 
-// stored returns the router as the storage keeps it.
+// stored returns the router as the storage keeps it, without its replay
+// holds: the replay state is not stored, and the state's floor refuses the
+// frames that they held the router for after a restart.
 func (s *Session) stored() *storage.StoredRouter {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -321,6 +361,6 @@ func (s *Session) stored() *storage.StoredRouter {
 		Offline:    s.offline,
 		CreatedAt:  s.createdAt,
 		UpdatedAt:  s.updatedAt,
-		KeepUntil:  s.keptUntil(),
+		KeepUntil:  s.firmlyKeptUntil(),
 	}
 }

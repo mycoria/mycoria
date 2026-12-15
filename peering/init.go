@@ -401,6 +401,15 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// Sign it with the frame later.
 	resp.Challenge = r.Challenge
 
+	// Hold the router for the rest of the setup: a newcomer to a full table
+	// may evict a router that only the replay hold of a signed frame keeps,
+	// which would fail the handshake. Once linked, the router is a peer,
+	// which stays. A known limit: the hold stays when the setup fails, so a
+	// flood of setups can hold up to setupsPerSecond times the setup timeout
+	// routers, 3000, which newcomers cannot evict: enough to fill a table of
+	// that size or smaller.
+	session.HoldUntil(time.Now().Add(state.peering.setupTimeout))
+
 	// Offer a key exchange of every suite that this router sets up
 	// encryption with; the peer picks one. It comes before the router is
 	// reserved at step 2 and replaces exchanges that this router started with

@@ -416,6 +416,43 @@ func TestPeeringRequestWithBadSignature(t *testing.T) {
 	}
 }
 
+// TestPeeringRequestHoldsRouter checks that a router whose peering request
+// passed is held in a full router table for the rest of the setup, so that a
+// newcomer, which may evict a router that only the replay hold of a signed
+// frame keeps, does not evict it and so fail the handshake.
+func TestPeeringRequestHoldsRouter(t *testing.T) {
+	t.Parallel()
+
+	sender := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	receiver := New(getTestInstance(t, config.MakeTestConfig(config.Store{
+		Router: config.Router{NetworkSize: 1},
+	})), nil)
+	_, request, err := sender.createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateR, _, err := receiver.createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stateR.handle(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newcomer, _, err := m.GeneratePrivacyAddress(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = receiver.instance.State().AddRouter(&newcomer.PublicAddress, false)
+	if !errors.Is(err, state.ErrTableFull) {
+		t.Fatalf("newcomer: got %v, want %v", err, state.ErrTableFull)
+	}
+	if receiver.instance.State().GetSession(sender.instance.Identity().IP) == nil {
+		t.Fatal("evicted the router of the setup in progress")
+	}
+}
+
 // TestOldPeeringRequestAddsNoRouter checks that a peering request from a
 // router that the receiver does not know, dated more than the allowed skew
 // before or after its clock, is refused for its time and leaves the router out
