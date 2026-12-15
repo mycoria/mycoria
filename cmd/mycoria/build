@@ -1,4 +1,12 @@
 #!/bin/bash
+# Builds mycoria with the version, build source and build time that
+# `mycoria version` reports; the arguments go to `go build`, such as -o.
+#
+# The build is reproducible: one commit, Go release, version and build source
+# give the same binary wherever it is built. -trimpath keeps the paths of the
+# build machine out of it, and the build time is the time of the commit, not
+# of the build. The build source is MYCORIA_BUILD_SOURCE if it is set, as CI
+# sets it to the repository that it builds, else the URL of the remote origin.
 set -eo pipefail
 
 # Get version.
@@ -6,11 +14,16 @@ VERSION="$(git tag --points-at)" || true
 test -z "$VERSION" && DEV_VERSION="$(git describe --tags --first-parent --abbrev=0)" || true
 test -n "$DEV_VERSION" && VERSION="${DEV_VERSION}_dev_build"
 test -z "$VERSION" && VERSION="dev_build"
-BUILD_SOURCE=$( ( git remote -v | cut -f2 | cut -d" " -f1 | head -n 1 ) || echo "unknown" )
-BUILD_TIME=$(date -u "+%Y-%m-%dT%H:%M:%SZ" || echo "unknown")
+BUILD_SOURCE="${MYCORIA_BUILD_SOURCE:-}"
+if [ -z "$BUILD_SOURCE" ]; then
+	BUILD_SOURCE="$(git remote get-url origin 2>/dev/null)" || true
+fi
+BUILD_SOURCE="${BUILD_SOURCE:-unknown}"
+BUILD_TIME="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || true
+BUILD_TIME="${BUILD_TIME:-unknown}"
 
 LDFLAGS="-X main.Version=${VERSION} -X main.BuildSource=${BUILD_SOURCE} -X main.BuildTime=${BUILD_TIME}"
 
 # Build.
 export CGO_ENABLED=0
-go build -ldflags "$LDFLAGS" "$@"
+go build -trimpath -ldflags "$LDFLAGS" "$@"
