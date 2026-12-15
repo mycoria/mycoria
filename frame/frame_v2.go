@@ -291,6 +291,18 @@ func (b *Builder) ParseFrameV2(data, pooledSlice []byte, dataOffset int) (*Frame
 			appendixIndex,
 		)
 	}
+	if class != MessageClassSigned && len(data) > appendixIndex {
+		// Only announcements, which are signed, carry an appendix. One on a
+		// sealed frame is not authenticated and serves no one: refuse it, so
+		// that a peer cannot pad the frames it sends to this router up to
+		// MaxFrameSize, four times the memory that MaxForwardedFrameSize
+		// allows a forwarded frame.
+		return nil, fmt.Errorf(
+			"%w: sealed frame with an appendix of %d bytes",
+			ErrIncorrectLength,
+			len(data)-appendixIndex,
+		)
+	}
 
 	// Build frame.
 	f := b.framePool.Get().(*FrameV2) //nolint:forcetypeassert

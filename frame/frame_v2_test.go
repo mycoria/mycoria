@@ -54,6 +54,15 @@ func newTestFrame(t *testing.T, b *Builder, msgType MessageType) *FrameV2 {
 	return f
 }
 
+// testAppendixOf returns the test appendix for a signed message type, and none
+// for a sealed one, as only signed frames carry one.
+func testAppendixOf(msgType MessageType) []byte {
+	if msgType.IsEncrypted() {
+		return nil
+	}
+	return testAppendix
+}
+
 // transfer returns a parsed copy of the frame, as a link that received it
 // would have it: its data ends where the link frame ended.
 func transfer(t *testing.T, f *FrameV2) *FrameV2 {
@@ -158,7 +167,7 @@ func TestFrameV2(t *testing.T) {
 		SessionCtrl,
 		SessionData,
 	} {
-		f, err := b.NewFrameV2(sAB.Address().IP, sBA.Address().IP, msgType, testSwitchBlock, testData, testAppendix)
+		f, err := b.NewFrameV2(sAB.Address().IP, sBA.Address().IP, msgType, testSwitchBlock, testData, testAppendixOf(msgType))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +195,7 @@ func TestFrameV2(t *testing.T) {
 			t.Errorf("%s: addresses %s -> %s", msgType, r.SrcIP(), r.DstIP())
 		case !bytes.Equal(r.SwitchBlock(), testSwitchBlock):
 			t.Errorf("%s: switch block %x", msgType, r.SwitchBlock())
-		case !bytes.Equal(r.AppendixData(), testAppendix):
+		case !bytes.Equal(r.AppendixData(), testAppendixOf(msgType)):
 			t.Errorf("%s: appendix %q", msgType, r.AppendixData())
 		}
 		_, err = r.FrameDataWithMargins(testOffset, testOverhead)
@@ -201,7 +210,7 @@ func TestFrameV2(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: unseal: %s", msgType, err)
 		}
-		if !bytes.Equal(r.MessageData(), testData) || !bytes.Equal(r.AppendixData(), testAppendix) {
+		if !bytes.Equal(r.MessageData(), testData) || !bytes.Equal(r.AppendixData(), testAppendixOf(msgType)) {
 			t.Fatalf("%s: unsealed message %q, appendix %q", msgType, r.MessageData(), r.AppendixData())
 		}
 		withOffset, err := r.MessageDataWithOffset(10)
@@ -227,7 +236,7 @@ func TestFrameV2Tamper(t *testing.T) {
 	b := newTestBuilder()
 
 	for _, msgType := range []MessageType{RouterPing, NetworkTraffic} {
-		f, err := b.NewFrameV2(sAB.Address().IP, sBA.Address().IP, msgType, testSwitchBlock, testData, testAppendix)
+		f, err := b.NewFrameV2(sAB.Address().IP, sBA.Address().IP, msgType, testSwitchBlock, testData, testAppendixOf(msgType))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -255,7 +264,9 @@ func TestFrameV2Tamper(t *testing.T) {
 		}
 
 		r := transfer(t, f)
-		r.data[r.appendixIndex] ^= 0x01
+		if len(r.AppendixData()) > 0 {
+			r.data[r.appendixIndex] ^= 0x01
+		}
 		err = r.Unseal(sBA)
 		if err != nil {
 			t.Fatalf("%s: frame with a changed appendix: %s", msgType, err)
@@ -364,8 +375,9 @@ func TestVerifyWrongKey(t *testing.T) {
 }
 
 // TestParseFrameV2Rejects checks that parsing fails for frames whose lengths
-// do not fit their data, and for unknown message types, whose layout is not
-// known.
+// do not fit their data, for unknown message types, whose layout is not
+// known, and for sealed frames with an appendix, which no router sends and
+// which would let a peer pad its frames.
 func TestParseFrameV2Rejects(t *testing.T) {
 	t.Parallel()
 
@@ -396,6 +408,7 @@ func TestParseFrameV2Rejects(t *testing.T) {
 			return d
 		}(), ErrInsufficientFrameData},
 		{"unknown message type", func() []byte { d := bytes.Clone(signed.data); d[4] = 99; return d }(), ErrUnknownMessageType},
+		{"sealed frame with an appendix", sealed.data, ErrIncorrectLength},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

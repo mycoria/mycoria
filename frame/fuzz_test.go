@@ -25,7 +25,11 @@ func FuzzParseFrame(f *testing.F) {
 	sealer := newKnownSession(f, "LiteV1", src, dst)
 	opener := newKnownSession(f, "LiteV1", dst, src)
 	for _, msgType := range []MessageType{RouterPing, NetworkTraffic} {
-		fr, err := b.NewFrameV2(src, dst, msgType, []byte{1, 2}, []byte("message"), []byte("appendix"))
+		var appendix []byte
+		if !msgType.IsEncrypted() {
+			appendix = []byte("appendix")
+		}
+		fr, err := b.NewFrameV2(src, dst, msgType, []byte{1, 2}, []byte("message"), appendix)
 		if err != nil {
 			f.Fatal(err)
 		}
