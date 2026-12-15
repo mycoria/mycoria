@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -32,6 +34,35 @@ func keyFileMask(f *os.File) fs.FileMode {
 		return secretKeyFileModeMask
 	}
 	return keyFileModeMask
+}
+
+// keyFileOwnerHint says how to fix the owner of a file that holds the
+// router's private key; it takes the file's path.
+const keyFileOwnerHint = "chown %s to the user who runs the router, or to root"
+
+// checkKeyFileOwner returns an error if the owner of the file of which info
+// is the Stat may not hold the router's private key. The owner must be the
+// user that the router runs as, or root, as sshd's StrictModes requires of a
+// user's keys: any other owner may read or replace the key whatever the
+// file's mode, which the owner can change. In a container, which container
+// reports, as inContainer finds it, any owner passes: a Docker Compose secret
+// is a bind mount that keeps its owner on the host, such as the user who
+// deploys the router, while the router runs as root in the container, and a
+// volume of a pod may keep the owner that another container or an earlier
+// user ID gave its files; who may reach them on the host is the host's
+// setup. Outside Unix, as on Windows, files have no owner that it checks.
+func checkKeyFileOwner(info fs.FileInfo, container bool) error {
+	if !hasFileOwners || container {
+		return nil
+	}
+	uid, ok := fileOwner(info)
+	switch {
+	case !ok:
+		return errors.New("its owner is unknown")
+	case uid != 0 && uid != int64(os.Geteuid()):
+		return fmt.Errorf("it belongs to user %d, who may read or replace it whatever its mode, not to the user who runs the router (%d) or root", uid, os.Geteuid())
+	}
+	return nil
 }
 
 // providedSecret reports whether a file is a secret that Kubernetes or
@@ -67,6 +98,15 @@ func within(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && rel != "." && rel != ".." &&
 		!strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// inContainer reports whether the router runs in a container: one that
+// containerMarked finds, or a Kubernetes pod, which $KUBERNETES_SERVICE_HOST
+// marks, as the containers of runtimes other than Docker and Podman, such as
+// containerd, have no mark file. Only who starts the router, or root, can
+// fake these marks.
+func inContainer() bool {
+	return containerMarked("/") || os.Getenv("KUBERNETES_SERVICE_HOST") != ""
 }
 
 // containerMarked reports whether the file system at root is that of a

@@ -75,8 +75,10 @@ func IdentityFile(dir, suite string) string {
 // Windows, an identity file that its group or others have access to, as it
 // holds the router's private key, unless it is a secret that Kubernetes
 // mounts, or Docker under /run/secrets, on a tmpfs on Linux, which its group
-// and others may read but not write, see providedSecret; LoadConfig refuses
-// such a config with router.address.
+// and others may read but not write, see providedSecret; and, on Unix
+// outside a container, an identity file that belongs to another user than
+// the router's or root, see checkKeyFileOwner. LoadConfig refuses such a
+// config with router.address.
 func LoadIdentity(c *config.Config, dir, path string) (*m.Address, error) {
 	var (
 		id  *m.Address
@@ -290,7 +292,9 @@ func AccessHint(path, chmod string) string {
 // It refuses, on systems other than Windows, a file that its group or others
 // have access to, as it holds the router's private key, unless keyFileMask
 // finds it a secret that Kubernetes or Docker provides, which its group and
-// others may then read but not write; and anything but a regular file, a
+// others may then read but not write; on Unix outside a container, a file
+// that belongs to another user than the router's or root, see
+// checkKeyFileOwner; and anything but a regular file, a
 // file over maxIdentityFileSize or with unknown fields, with an error that
 // ends in hint, which says what to do about such a file. A file that the
 // router may not open gets AccessHint instead.
@@ -316,6 +320,10 @@ func readIdentity(path, hint string) (*m.Address, error) {
 			"identity file %s holds the router's private key, but its group or others have access (mode %s): "+keyFileModeHint,
 			path, info.Mode().Perm(), path,
 		)
+	}
+	err = checkKeyFileOwner(info, inContainer())
+	if err != nil {
+		return nil, fmt.Errorf("identity file %s holds the router's private key, but %w: "+keyFileOwnerHint, path, err, path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxIdentityFileSize+1))
 	defer clear(data)

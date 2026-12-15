@@ -25,7 +25,9 @@ import (
 // router's private key, if its group or others have access to it, as
 // LoadIdentity refuses such an identity file, unless it is a secret that
 // Kubernetes mounts, or Docker under /run/secrets, on a tmpfs on Linux,
-// which its group and others may read but not write.
+// which its group and others may read but not write; and, on Unix outside a
+// container, such a config that belongs to another user than the router's
+// or root, see checkKeyFileOwner.
 func LoadConfig(filename string) (*config.Config, error) {
 	f, err := os.Open(filename)
 	if err != nil {
@@ -61,6 +63,10 @@ func LoadConfig(filename string) (*config.Config, error) {
 		if info.Mode().Perm()&keyFileMask(f) != 0 {
 			return nil, fmt.Errorf("config %s holds the router's private key in router.address, but its group or others have access (mode %s): "+keyFileModeHint,
 				filename, info.Mode().Perm(), filename)
+		}
+		err = checkKeyFileOwner(info, inContainer())
+		if err != nil {
+			return nil, fmt.Errorf("config %s holds the router's private key in router.address, but %w: "+keyFileOwnerHint, filename, err, filename)
 		}
 	}
 
