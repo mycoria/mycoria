@@ -38,6 +38,8 @@ type Peering struct {
 
 	// setupTimeout is defaultSetupTimeout, or shorter in tests.
 	setupTimeout time.Duration
+	// setups bounds the inbound link setups.
+	setups *setupLimits
 
 	listeners     map[string]Listener
 	listenersLock sync.RWMutex
@@ -72,6 +74,7 @@ func New(instance instance, frameHandler chan frame.Frame) *Peering {
 		linksByLabel:   make(map[m.SwitchLabel]Link),
 		handshakes:     make(map[netip.Addr]struct{}),
 		setupTimeout:   defaultSetupTimeout,
+		setups:         newSetupLimits(),
 		listeners:      make(map[string]Listener),
 		protocols:      make(map[string]Protocol),
 	}

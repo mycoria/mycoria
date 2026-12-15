@@ -3,6 +3,7 @@ package peering
 import (
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
@@ -116,12 +117,27 @@ func (ln *ListenerBase) listenWorker(w *mgr.WorkerCtx) error {
 			return nil
 		}
 
+		// Refuse a setup over the limits before any work for it; see
+		// setupsPerSecond.
+		release, ok := ln.peering.setups.start(conn.RemoteAddr(), time.Now())
+		if !ok {
+			_ = conn.Close() // Nothing was sent.
+			w.Debug(
+				"refusing connection over the setup limits",
+				"remote", conn.RemoteAddr(),
+				"peeringURL", ln.PeeringURL(),
+			)
+			continue
+		}
 		newLink := newLinkBase(
 			conn,
 			ln.peeringURL,
 			false,
 			ln.peering,
 		)
-		ln.peering.mgr.Go("setup link", newLink.setupWorker)
+		ln.peering.mgr.Go("setup link", func(w *mgr.WorkerCtx) error {
+			defer release()
+			return newLink.setupWorker(w)
+		})
 	}
 }

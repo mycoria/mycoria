@@ -315,17 +315,20 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 
 	// Get session and add router if necessary.
 	session := state.peering.instance.State().GetSession(remoteAddr.IP)
+	verified := false
 	if session == nil {
 		// Check the request's signature with the address's key, and its
 		// signed time, before adding the router, so that a request that does
 		// not come from the router, which any node can make up from the
 		// router's public address, and a replay of an old request of the
-		// router change no state. Unseal checks both again, with the
-		// session, and the time against the router's latest one.
+		// router change no state. The time is checked again below, with the
+		// session, against the router's latest one; the signature is not, as
+		// the session's key is the address's.
 		err = in.Verify(remoteKey)
 		if err != nil {
 			return nil, fmt.Errorf("integrity violated: %w", err)
 		}
+		verified = true
 		err = state.peering.instance.State().CheckNewRouterTime(remoteAddr.IP, in.SequenceTime())
 		if err != nil {
 			return nil, fmt.Errorf("request from new router: %w", err)
@@ -345,8 +348,15 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	}
 	state.session = session
 
-	// Check signature.
-	if err := in.Unseal(state.session); err != nil {
+	// Check the signature, and the signed time against the router's latest
+	// one. Verify a new router's signature once, as it costs much for
+	// post-quantum identities.
+	if verified {
+		err = session.CheckSignedTime(in.SequenceTime())
+	} else {
+		err = in.Unseal(session)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("integrity violated: %w", err)
 	}
 
