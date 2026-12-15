@@ -42,6 +42,7 @@ type Router struct {
 	ErrorPing      *ErrorPingHandler
 	AnnouncePing   *AnnouncePingHandler
 	DisconnectPing *DisconnectPingHandler
+	AckPing        *AckPingHandler
 
 	instance instance
 }
@@ -124,6 +125,11 @@ func New(instance instance, routerConfig Config) (*Router, error) {
 	if err := r.RegisterPingHandler(r.DisconnectPing); err != nil {
 		return nil, err
 	}
+	r.AckPing = NewAckPingHandler(r)
+	err = r.RegisterPingHandler(r.AckPing)
+	if err != nil {
+		return nil, err
+	}
 
 	return r, nil
 }
@@ -138,6 +144,7 @@ func (r *Router) Start() error {
 	r.mgr.Go("announce router", r.announceWorker)
 	r.mgr.Go("accounce disconnects", r.disconnectWorker)
 	r.mgr.Go("keep-alive peers", r.keepAliveWorker)
+	r.mgr.Go("send acks", r.AckPing.worker)
 
 	r.mgr.Go("clean conn states", r.cleanConnStatesWorker)
 	r.mgr.Go("clean ping handlers", r.cleanPingHandlersWorker)

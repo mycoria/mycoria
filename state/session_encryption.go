@@ -57,6 +57,10 @@ type sessionClass struct {
 	// keys is the state of the keys that the cipher has from its key
 	// exchange, which the classes share.
 	keys *keyState
+	// traffic is whether the class is that of the regular frames, such as of
+	// traffic, which the router acknowledges also when it sends nothing
+	// back; see ackAfter.
+	traffic bool
 }
 
 // Sealer seals the frames of a class with its session cipher: see
@@ -74,7 +78,8 @@ func (c *sessionClass) Overhead() int {
 	return c.cipher.Overhead()
 }
 
-// Seal seals with the session cipher, and records the sequence number.
+// Seal seals with the session cipher, and records the sequence number and,
+// for AckDue and Silent, that the keys sealed a frame.
 func (c *sessionClass) Seal(dst, plaintext, additionalData []byte) ([]byte, uint64, error) {
 	sealed, seq, err := c.cipher.Seal(dst, plaintext, additionalData)
 	if err != nil {
@@ -83,6 +88,10 @@ func (c *sessionClass) Seal(dst, plaintext, additionalData []byte) ([]byte, uint
 	// Seals may return in another order than they took their numbers: keep
 	// the highest.
 	raiseTo(&c.sealed, seq)
+	c.keys.unansweredTraffic.Store(0)
+	if c.traffic {
+		startClock(&c.keys.unansweredSeal)
+	}
 	return sealed, seq, nil
 }
 
@@ -101,6 +110,16 @@ func raiseTo(v *atomic.Uint64, x uint64) {
 // did. Its methods are safe for concurrent use.
 type keyState struct {
 	opened atomic.Bool
+	// unansweredTraffic is when the keys opened the first regular frame since
+	// they last sealed a frame, and unansweredSeal when they sealed the first
+	// regular frame since they last opened a frame, as clock readings, or
+	// zero; see clockReading, EncryptionSession.AckDue and
+	// EncryptionSession.Silent. A known limit: where the monotonic clock
+	// stops while the host sleeps, as on Linux, they stop too, so after the
+	// host wakes, keys that the other router lost are dropped up to
+	// silentAfter later, if its "no encryption keys" errors do not come.
+	unansweredTraffic atomic.Int64
+	unansweredSeal    atomic.Int64
 
 	lock         sync.Mutex
 	failures     int
@@ -127,10 +146,30 @@ const (
 	// opens again.
 	// It is half the shortest key period, AES-256-GCM's 2²⁰ frames, and far
 	// more than the frames in flight on any path, some 10⁵ at 10 Gbit/s and a
-	// round trip of 100 ms. A router that sends nothing back gives no ack:
-	// its keys then go unused, and it drops them after keepKeys, after which
-	// it answers the frames with "no encryption keys".
+	// round trip of 100 ms. A router that sends nothing back acks after
+	// ackAfter.
 	ackLagLimit = 1 << 19
+
+	// ackAfter is how long after the keys opened a regular frame, such as of
+	// traffic, without sealing a frame since, the router sends an ack, so that
+	// a router that sends to it alone learns that its frames open; see
+	// AckDue. silentAfter is how long the keys seal regular frames without
+	// opening a frame back before they are taken as unable to reach the
+	// router, as after it lost them in a restart; see Silent. Its "no
+	// encryption keys" errors say so sooner, but errors answer frames whose
+	// source is not authenticated, out of budgets that a flood can use up.
+	// silentAfter is four times ackAfter, so that while traffic flows, the
+	// second ack, which goes at most 80 s after the frame with the router's
+	// 10 s check for due acks, comes in time also when the first is lost. As
+	// in WireGuard's passive keepalive, acks elicit no acks, so that two
+	// routers that send nothing do not ack each other. The clocks run from
+	// the first unanswered frame, not the last frame, so that a pause in
+	// traffic, however long, changes no keys: the ack of the frames before it
+	// comes during the pause. A known limit: when the last ack before a pause
+	// is lost, the next frame after the pause sets up new keys, which costs a
+	// hello.
+	ackAfter    = 30 * time.Second
+	silentAfter = 4 * ackAfter
 )
 
 // failed records a frame that failed to open at now, and returns whether the
@@ -457,9 +496,10 @@ func (s *EncryptionSession) newSessionClass(ct crop.CipherType, suite, purpose, 
 		return nil, fmt.Errorf("make %s cipher: %w", class, err)
 	}
 	return &sessionClass{
-		cipher: c,
-		recv:   receiveTracker{received: fullReceived},
-		keys:   keys,
+		cipher:  c,
+		recv:    receiveTracker{received: fullReceived},
+		keys:    keys,
+		traffic: class == regularClass,
 	}, nil
 }
 
@@ -632,8 +672,87 @@ func (s *EncryptionSession) open(prio bool, dst, sealed, additionalData []byte) 
 	if !class.keys.opened.Load() {
 		class.keys.opened.Store(true)
 	}
+	class.keys.unansweredSeal.Store(0)
+	if class.traffic {
+		startClock(&class.keys.unansweredTraffic)
+	}
 	class.recv.record(seq)
 	return plaintext, class, nil
+}
+
+// AckDue reports whether the keys opened a regular frame, such as of traffic,
+// at least ackAfter before now, and sealed no frame since: the router then
+// sends an ack, so that the other router learns that its frames open. now
+// is to carry the monotonic clock reading of time.Now, as a ticker's time
+// does; see clockReading. It reports false for a session without keys. It is
+// safe for concurrent use.
+func (s *EncryptionSession) AckDue(now time.Time) bool {
+	keys := s.keyState()
+	return keys != nil && since(&keys.unansweredTraffic, now) >= ackAfter
+}
+
+// Silent reports whether the keys sealed regular frames, such as of traffic,
+// for at least silentAfter before now without opening a frame back: they
+// then do not reach the router, as after it lost them in a restart, and are
+// to be dropped, so that the next frame sets up new ones. A router that opens
+// the frames acks them after ackAfter; see AckDue. now is to carry the
+// monotonic clock reading of time.Now; see clockReading. It reports false
+// for a session without keys. It is safe for concurrent use.
+func (s *EncryptionSession) Silent(now time.Time) bool {
+	keys := s.keyState()
+	return keys != nil && since(&keys.unansweredSeal, now) >= silentAfter
+}
+
+// keyState returns the state of the session's keys, or nil before a key
+// exchange set them up and after Burn.
+func (s *EncryptionSession) keyState() *keyState {
+	if s == nil {
+		return nil
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.regular == nil {
+		return nil
+	}
+	return s.regular.keys
+}
+
+// clockStart is when the process started, which clockReading counts from.
+var clockStart = time.Now()
+
+// clockReading returns t as nanoseconds since clockStart, by the monotonic
+// clock, so that steps of the wall clock do not move it. t is to carry the
+// monotonic reading of time.Now: of a time without it, such as one that
+// time.Unix made or Round(0) stripped, the reading is off by every step of
+// the wall clock and, where the monotonic clock stops during suspend, every
+// suspend since clockStart. Zero means none: a time at clockStart itself
+// reads as 1 ns later.
+func clockReading(t time.Time) int64 {
+	reading := int64(t.Sub(clockStart))
+	if reading == 0 {
+		return 1
+	}
+	return reading
+}
+
+// startClock sets clock to the reading of now if it is zero. It reads the
+// time only then, not for every frame, and allocates nothing, as two-way
+// traffic starts a clock for about every frame.
+func startClock(clock *atomic.Int64) {
+	if clock.Load() == 0 {
+		clock.CompareAndSwap(0, clockReading(time.Now()))
+	}
+}
+
+// since returns how long before now the reading in clock is, or zero if
+// clock is zero.
+func since(clock *atomic.Int64, now time.Time) time.Duration {
+	reading := clock.Load()
+	if reading == 0 {
+		return 0
+	}
+	return time.Duration(clockReading(now) - reading)
 }
 
 // fullReceived is the record of a receive tracker that misses nothing.
@@ -714,6 +833,27 @@ func (h *EncryptionSessionTestHelper) CompletedKeyExchangeKept() bool {
 	defer h.lock.Unlock()
 
 	return h.kxKeyMaker != nil
+}
+
+// SetUnanswered makes the session's keys take traffic as when they opened
+// the first regular frame since they last sealed one, and seal as when they
+// sealed the first regular frame since they last opened one; a zero time
+// sets none. See AckDue and Silent.
+func (h *EncryptionSessionTestHelper) SetUnanswered(traffic, seal time.Time) {
+	keys := h.keyState()
+	if keys == nil {
+		return
+	}
+	keys.unansweredTraffic.Store(readingOrZero(traffic))
+	keys.unansweredSeal.Store(readingOrZero(seal))
+}
+
+// readingOrZero returns the clock reading of t, or zero for the zero time.
+func readingOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return clockReading(t)
 }
 
 // SetHighestSealed makes the session take seq as the highest sequence number

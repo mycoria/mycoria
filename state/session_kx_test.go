@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -710,6 +711,72 @@ func TestOpenReportsKeysThatDoNotOpen(t *testing.T) {
 				t.Errorf("%s: reported %v, want %v", tt.name, reported, tt.want)
 			}
 		})
+	}
+}
+
+// TestClocksAllocateNothing checks that starting and clearing the ack and
+// silence clocks allocates nothing, as two-way traffic does both for about
+// every frame. It does not run in parallel, as testing.AllocsPerRun counts
+// the allocations of the whole process and sets GOMAXPROCS.
+func TestClocksAllocateNothing(t *testing.T) {
+	var clock atomic.Int64
+	allocs := testing.AllocsPerRun(100, func() {
+		startClock(&clock)
+		clock.Store(0)
+	})
+	if allocs != 0 {
+		t.Fatalf("starting and clearing a clock allocates %v times", allocs)
+	}
+}
+
+// TestAckDueAndSilent checks that keys that opened a regular frame, such as
+// of traffic, and sealed none since are due an ack after ackAfter, so that a
+// router that only receives tells the sender that its frames open; that keys
+// that sealed regular frames and opened none back are silent after
+// silentAfter, so that the sender sets up new keys with a router that lost
+// them, also when its errors do not come; that a sealed priority frame, as an
+// ack, answers the opened frames but starts no wait for an answer, and an
+// opened one answers the sealed frames but is due no ack, so that two routers
+// that send nothing do not ack each other; and that a session without keys
+// is neither. The steps run in order on one pair of sessions.
+func TestAckDueAndSilent(t *testing.T) {
+	t.Parallel()
+
+	client, server := newSessionPair()
+	for _, s := range []*EncryptionSession{nil, client} {
+		if s.AckDue(time.Now().Add(time.Hour)) || s.Silent(time.Now().Add(time.Hour)) {
+			t.Fatal("a session without keys is due an ack or silent")
+		}
+	}
+	err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	sealed := sealTestMessage(t, client, false)
+	if client.Silent(start.Add(silentAfter-time.Second)) || !client.Silent(time.Now().Add(silentAfter)) {
+		t.Fatal("keys that sealed traffic are not silent after silentAfter alone")
+	}
+	_, err = server.Open(false, nil, sealed, testAdditionalData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.AckDue(start.Add(ackAfter-time.Second)) || !server.AckDue(time.Now().Add(ackAfter)) {
+		t.Fatal("keys that opened traffic are not due an ack after ackAfter alone")
+	}
+
+	ack := sealTestMessage(t, server, true)
+	later := time.Now().Add(silentAfter)
+	if server.AckDue(later) || server.Silent(later) {
+		t.Fatal("a sealed ack left an ack due or started a wait for an answer")
+	}
+	_, err = client.Open(true, nil, ack, testAdditionalData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Silent(later) || client.AckDue(later) {
+		t.Fatal("an opened ack left the keys silent or made an ack due")
 	}
 }
 

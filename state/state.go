@@ -2,7 +2,9 @@ package state
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -243,6 +245,22 @@ func (state *State) LinkDown(peer netip.Addr, network netip.Prefix) {
 		session.formerNetwork = network
 	}
 	raiseUnixNano(&session.formerUntil, time.Now().Add(keepFormerPeer))
+}
+
+// RoutersWithAckDue returns the routers whose keys are due an ack at now; see
+// EncryptionSession.AckDue. It is safe for concurrent use.
+func (state *State) RoutersWithAckDue(now time.Time) []netip.Addr {
+	state.routersLock.Lock()
+	sessions := slices.Collect(maps.Values(state.routers))
+	state.routersLock.Unlock()
+
+	due := make([]netip.Addr, 0, 8)
+	for _, s := range sessions {
+		if s.Encryption().AckDue(now) {
+			due = append(due, s.id)
+		}
+	}
+	return due
 }
 
 // forgetFormerPeer removes the router of the session as the former peer of

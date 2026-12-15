@@ -24,7 +24,12 @@ const (
 	// whatever the frames claim: the signing, and the traffic that frames with
 	// a made-up source could reflect at others. Sources that are not in the
 	// table have a budget of their own, so that frames with made-up sources
-	// do not use up the one of the routers in the table.
+	// do not use up the one of the routers in the table. A known limit:
+	// frames that claim the sources of routers in the table can still use up
+	// their budget, and the "no encryption keys" errors that a router whose
+	// keys this router lost needs then do not come. That router then sets up
+	// new keys once its own go unanswered; see
+	// state.EncryptionSession.Silent.
 	errorsToKnownPerSecond   = 100
 	errorsToUnknownPerSecond = 10
 

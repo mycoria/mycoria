@@ -135,8 +135,24 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 		return
 	}
 
-	// Get session.
+	// Get session. Drop keys that get no frames back, as the router lost
+	// them, so that this packet sets up new ones; see
+	// state.EncryptionSession.Silent. A peering handshake with the router
+	// sets up new keys in the session itself, which dropping it would burn.
+	// A known limit: the handshake is in progress only from its step 2, while
+	// the dialler starts its key exchange at step 1, so a drop in the first
+	// round trip fails that setup, which the next dial repeats.
 	session := r.instance.State().GetSession(dst)
+	if session != nil {
+		enc := session.Encryption()
+		if enc.Silent(time.Now()) && !r.HelloPing.handshakeInProgress(dst) {
+			session.DropEncryptionSession(enc)
+			w.Debug(
+				"dropping keys that get no frames back",
+				"router", dst,
+			)
+		}
+	}
 	if session == nil || !session.Encryption().IsSetUp() {
 		// Setup encryption with hello ping.
 		notify, err := r.HelloPing.Send(dst)
