@@ -53,6 +53,18 @@ directory can lock it and keep the router from starting, and one who may write i
 replace its files. On Windows, the router checks no access: the files that it writes take the
 directory's ACL, which must keep other users out.
 
+### Verifying a Download
+
+Each release lists the SHA-256 of its binaries in `SHA256SUMS`, and has a build provenance
+attestation for each binary, which names the commit and the workflow run that built it, signed
+through [Sigstore](https://www.sigstore.dev/) by that run. With a binary and `SHA256SUMS`
+downloaded from the release, check them with:
+
+    sha256sum --ignore-missing -c SHA256SUMS
+    gh attestation verify mycoria_linux_amd64 --repo mycoria/mycoria
+
+Releases up to v0.6.0 have neither.
+
 ## Building
 
 0. Install the Go version in `go.mod`

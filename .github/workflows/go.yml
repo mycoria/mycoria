@@ -219,6 +219,9 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      # To sign and store the build provenance attestations of the binaries.
+      id-token: write
+      attestations: write
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -241,6 +244,15 @@ jobs:
         run: |
           sh scripts/build-release.sh
           cmd/mycoria/dist/mycoria_linux_amd64 version
+
+      # Sign a build provenance attestation for each binary, which names this
+      # workflow run and the commit, with the workflow's identity through
+      # Sigstore, and store it with GitHub, where `gh attestation verify`
+      # checks it. Before the files are published, so that none is without.
+      - name: Attest the build provenance of the binaries
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: cmd/mycoria/dist/SHA256SUMS
 
       # With gh, which the runner has, rather than a third-party action that
       # would get the token that may write to the repository.
