@@ -5,18 +5,28 @@
 # The build is reproducible: one commit, Go release, version and build source
 # give the same binary wherever it is built. -trimpath keeps the paths of the
 # build machine out of it, and the build time is the time of the commit, not
-# of the build. The build source is MYCORIA_BUILD_SOURCE if it is set, as CI
-# sets it to the repository that it builds, else the URL of the remote origin,
-# or of the first remote if there is no origin, without the user name and
-# password that it may hold: the binary must not carry the credentials of
-# whoever built it.
+# of the build. Go also records the module's version, which it takes from the
+# version tags of the commit: a commit with two, such as a release candidate
+# that became the release, builds as the higher one, so rebuilding the lower
+# needs a clone without the higher tag. The build source is
+# MYCORIA_BUILD_SOURCE if it is set, as CI sets it to the repository that it
+# builds, else the URL of the remote origin, or of the first remote if there
+# is no origin, without the user name and password that it may hold: the
+# binary must not carry the credentials of whoever built it.
 set -eo pipefail
 
-# Get version.
-VERSION="$(git tag --points-at)" || true
-test -z "$VERSION" && DEV_VERSION="$(git describe --tags --first-parent --abbrev=0)" || true
-test -n "$DEV_VERSION" && VERSION="${DEV_VERSION}_dev_build"
-test -z "$VERSION" && VERSION="dev_build"
+# Get version: MYCORIA_VERSION if it is set, as CI sets it to the tag that it
+# releases; else the one version tag on HEAD that git describe picks; else the
+# latest tag, as a dev build; else a dev build. Underscores print as spaces.
+VERSION="${MYCORIA_VERSION:-}"
+if [ -z "$VERSION" ]; then
+	VERSION="$(git describe --tags --exact-match --match 'v*' 2>/dev/null)" || true
+fi
+if [ -z "$VERSION" ]; then
+	VERSION="$(git describe --tags --first-parent --abbrev=0 2>/dev/null)" || true
+	VERSION="${VERSION:+${VERSION}_dev_build}"
+fi
+VERSION="${VERSION:-dev_build}"
 BUILD_SOURCE="${MYCORIA_BUILD_SOURCE:-}"
 if [ -z "$BUILD_SOURCE" ]; then
 	REMOTE=origin
@@ -28,6 +38,17 @@ fi
 BUILD_SOURCE="${BUILD_SOURCE:-unknown}"
 BUILD_TIME="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || true
 BUILD_TIME="${BUILD_TIME:-unknown}"
+
+# The values go into the linker flags, which whitespace or a quote in one would
+# split into other flags.
+for value in "$VERSION" "$BUILD_SOURCE" "$BUILD_TIME"; do
+	case "$value" in
+	*[[:space:]\"\']*)
+		echo "build: \"$value\" holds whitespace or a quote, which the linker flags cannot take" >&2
+		exit 1
+		;;
+	esac
+done
 
 LDFLAGS="-X main.Version=${VERSION} -X main.BuildSource=${BUILD_SOURCE} -X main.BuildTime=${BUILD_TIME}"
 

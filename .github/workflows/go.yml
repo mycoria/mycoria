@@ -175,9 +175,32 @@ jobs:
           cache: false
 
       - name: Build for every supported platform
+        env:
+          # A release build takes its version from the tag that it releases.
+          MYCORIA_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: |
           sh scripts/build-release.sh
           cmd/mycoria/dist/mycoria_linux_amd64 version
+
+      # A release and its files are named for its tag: check that the tag is a
+      # version, and that the linux/amd64 binary, the one that the runner can
+      # run, reports it as its version, which a dirty tree, which adds "dev
+      # build", or linker flags that miss main.Version would break. The other
+      # binaries are built with the same flags.
+      - name: Check the version of a release build
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::The tag $TAG is not a version such as v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          version=$(cmd/mycoria/dist/mycoria_linux_amd64 version | head -n 1)
+          if [ "$version" != "Mycoria $TAG" ]; then
+            echo "::error::The binaries report \"$version\", not \"Mycoria $TAG\""
+            exit 1
+          fi
 
   # Publishes a draft release for a version tag. It is the only job that may
   # write to the repository, so it only builds and uploads, and it runs only
@@ -206,6 +229,8 @@ jobs:
           cache: false
 
       - name: Build for every supported platform
+        env:
+          MYCORIA_VERSION: ${{ github.ref_name }}
         run: |
           sh scripts/build-release.sh
           cmd/mycoria/dist/mycoria_linux_amd64 version
