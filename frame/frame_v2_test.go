@@ -47,7 +47,7 @@ func newTestBuilder() *Builder {
 func newTestFrame(t *testing.T, b *Builder, msgType MessageType) *FrameV2 {
 	t.Helper()
 
-	f, err := b.NewFrameV2(testSrc, testDst, msgType, testSwitchBlock, testData, testAppendix)
+	f, err := b.NewFrameV2(testSrc, testDst, msgType, testSwitchBlock, testData, testAppendixOf(msgType))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +121,8 @@ func TestFrameV2KnownAnswers(t *testing.T) {
 		want    string
 	}{
 		{name: "signed", msgType: RouterPing, want: "020702000103002d0000019af232b200fd00000000000000000000000000000afd00000000000000000000000000000b01020354686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e2000406b7dd4d8961d0ce4036fdc2939a0b57988dc8045c5ed633e3a72c229062f6d92c98f0d984d547156e58eebd5be49c4e13a6cc032520c7a66c6e69e4dfd5fc90b617070656e646978"},
-		{name: "sealed with ChaCha20-Poly1305", msgType: NetworkTraffic, suite: "LiteV1", want: "02070264080300410000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001d35fde02c3e5c80e6ab94bb1daabf2147ae2c3b5b382e352b04f48aec165b632bd5f28b9a61ed96fb602276f293f045a50cdb525d102269d2f8dccda16617070656e646978"},
-		{name: "sealed with AES-256-GCM", msgType: RouterCtrl, suite: "SolidV1", want: "020702640203004d0000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce392770cd99c332e380e376ab276a46efa9508ce0dfcae40000000000000001617070656e646978"},
+		{name: "sealed with ChaCha20-Poly1305", msgType: NetworkTraffic, suite: "LiteV1", want: "02070264080300410000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001d35fde02c3e5c80e6ab94bb1daabf2147ae2c3b5b382e352b04f48aec165b632bd5f28b9a61ed96fb602276f293f045a50cdb525d102269d2f8dccda16"},
+		{name: "sealed with AES-256-GCM", msgType: RouterCtrl, suite: "SolidV1", want: "020702640203004d0000000000000000fd00000000000000000000000000000afd00000000000000000000000000000b01020300000001aa607bf746b1336290baf5354450971de333da4ce3f425bfa57ffab158edd77d6b125db3ba90b071f4ce392770cd99c332e380e376ab276a46efa9508ce0dfcae40000000000000001"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -318,8 +318,8 @@ func TestFrameV2SealOnce(t *testing.T) {
 }
 
 // TestFrameV2FailedSealKeepsFrame checks that a frame that fails to be sealed
-// or signed is left as it was, appendix included, so that nothing half-sealed
-// goes out.
+// or signed is left as it was, a signed frame's appendix included, so that
+// nothing half-sealed goes out.
 func TestFrameV2FailedSealKeepsFrame(t *testing.T) {
 	t.Parallel()
 
@@ -334,7 +334,7 @@ func TestFrameV2FailedSealKeepsFrame(t *testing.T) {
 	if !errors.Is(err, crop.ErrBurned) {
 		t.Fatalf("sealed with a burned cipher: %v", err)
 	}
-	if !bytes.Equal(sealed.data, before) || !bytes.Equal(sealed.MessageData(), testData) || !bytes.Equal(sealed.AppendixData(), testAppendix) {
+	if !bytes.Equal(sealed.data, before) || !bytes.Equal(sealed.MessageData(), testData) || len(sealed.AppendixData()) != 0 {
 		t.Fatal("a failed seal changed the frame")
 	}
 
@@ -374,6 +374,45 @@ func TestVerifyWrongKey(t *testing.T) {
 	}
 }
 
+// TestAppendixOnlyOnSignedFrames checks that a frame gets an appendix only
+// if it is of a signed message type, when built and when cloned for
+// forwarding, as receivers refuse one on any other frame; see
+// TestParseFrameV2Rejects.
+func TestAppendixOnlyOnSignedFrames(t *testing.T) {
+	t.Parallel()
+
+	b := newTestBuilder()
+	for _, msgType := range []MessageType{RouterHopPing, RouterPing, RouterCtrl, NetworkTraffic, SessionCtrl, SessionData} {
+		t.Run(msgType.String(), func(t *testing.T) {
+			t.Parallel()
+
+			signed := msgType.Class() == MessageClassSigned
+			f, err := b.NewFrameV2(testSrc, testDst, msgType, testSwitchBlock, testData, testAppendix)
+			if (err == nil) != signed || (err != nil && !errors.Is(err, errAppendixNotSigned)) {
+				t.Fatalf("built with an appendix: %v", err)
+			}
+			if f != nil {
+				f.ReturnToPool()
+			}
+
+			f = newTestFrame(t, b, msgType)
+			defer f.ReturnToPool()
+			c, err := f.CloneWithAppendix(testAppendix)
+			if (err == nil) != signed || (err != nil && !errors.Is(err, errAppendixNotSigned)) {
+				t.Fatalf("cloned with an appendix: %v", err)
+			}
+			if c != nil {
+				c.ReturnToPool()
+			}
+			c, err = f.CloneWithAppendix(nil)
+			if err != nil {
+				t.Fatalf("cloned without an appendix: %v", err)
+			}
+			c.ReturnToPool()
+		})
+	}
+}
+
 // TestParseFrameV2Rejects checks that parsing fails for frames whose lengths
 // do not fit their data, for unknown message types, whose layout is not
 // known, and for sealed frames with an appendix, which no router sends and
@@ -408,7 +447,7 @@ func TestParseFrameV2Rejects(t *testing.T) {
 			return d
 		}(), ErrInsufficientFrameData},
 		{"unknown message type", func() []byte { d := bytes.Clone(signed.data); d[4] = 99; return d }(), ErrUnknownMessageType},
-		{"sealed frame with an appendix", sealed.data, ErrIncorrectLength},
+		{"sealed frame with an appendix", slices.Concat(sealed.data, testAppendix), ErrIncorrectLength},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

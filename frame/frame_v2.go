@@ -98,7 +98,12 @@ const (
 	frameV2SeqSize = 4
 )
 
-// NewFrameV2 returns a new frame (v2) with the given data set.
+// errAppendixNotSigned is returned for an appendix on a frame that is not of
+// a signed message type: receivers refuse one, see ParseFrameV2.
+var errAppendixNotSigned = errors.New("only signed frames carry an appendix")
+
+// NewFrameV2 returns a new frame (v2) with the given data set. Only a frame
+// of a signed message type may have an appendix.
 func (b *Builder) NewFrameV2(
 	src, dst netip.Addr,
 	msgType MessageType,
@@ -156,6 +161,8 @@ func (f *FrameV2) initFrame(
 		return errors.New("message data may not be empty")
 	case len(message) > frameV2MessageLimit:
 		return errors.New("message data too big")
+	case class != MessageClassSigned && len(appendix) > 0:
+		return errAppendixNotSigned
 	}
 
 	// Determine sizes.
@@ -483,11 +490,15 @@ func (f *FrameV2) Clone() Frame {
 // place of its own. The copy gets a pooled slice sized for the new appendix
 // and the builder's margins, whatever slice the frame is in, so that the
 // copy can be sent on a link: a copy in a slice of the frame's size, with the
-// appendix grown into its margins, would fail to send. It fails for a copy
-// over MaxFrameSize. The frame is left as it is.
+// appendix grown into its margins, would fail to send. It fails for an
+// appendix on a frame that is not of a signed message type, which receivers
+// refuse, and for a copy over MaxFrameSize. The frame is left as it is.
 func (f *FrameV2) CloneWithAppendix(appendix []byte) (Frame, error) {
 	if f.appendixIndex <= 0 {
 		return nil, errors.New("frame is not initialized")
+	}
+	if f.MessageType().Class() != MessageClassSigned && len(appendix) > 0 {
+		return nil, errAppendixNotSigned
 	}
 	size := f.appendixIndex + len(appendix)
 	if size > MaxFrameSize {
