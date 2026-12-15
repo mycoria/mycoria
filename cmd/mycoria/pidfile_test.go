@@ -105,6 +105,29 @@ func TestLockStateDeletedPIDFile(t *testing.T) {
 	}
 }
 
+// TestLockStateLockedByReader checks that a state directory that another
+// process locked through a read-only descriptor, as any local user who may
+// read it can, stops the start with the hint to make the directory private,
+// so that the owner learns how to keep such a user out.
+func TestLockStateLockedByReader(t *testing.T) {
+	t.Parallel()
+	if onWindows {
+		t.Skip("Windows locks no directories")
+	}
+
+	dir := t.TempDir()
+	held, err := lockDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close() //nolint:errcheck // Only releases the lock.
+	_, err = lockState(dir)
+	if err == nil || !strings.Contains(err.Error(), "another local user who may read the directory") ||
+		!strings.Contains(err.Error(), "chmod 700 "+dir) {
+		t.Fatalf("got error %v, want the hint to make the directory private", err)
+	}
+}
+
 // TestLockStateHints checks that a state directory or PID file that cannot be
 // used stops the start with a hint for its cause; a state directory that the
 // router may not read, write or search gets the access hint, which names all

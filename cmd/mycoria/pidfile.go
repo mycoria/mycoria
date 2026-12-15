@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -98,10 +99,18 @@ func lockState(dir string) (*stateLock, error) {
 // lockedError returns the error for a state directory dir that the router
 // with the process ID pid holds. It points a second router to a config
 // directory of its own too, as one with the same identity would announce the
-// same address twice.
+// same address twice. On Unix, it also names the other holder that the lock
+// may have: any local user who may read dir can lock it, as flock needs only
+// a read-only descriptor, and so keep the router from starting; a private
+// state directory, which the README asks for, prevents that.
 func lockedError(dir, pid string) error {
-	return fmt.Errorf("another router runs on the state directory %s (PID %s): stop it; "+
+	err := fmt.Errorf("another router runs on the state directory %s (PID %s): stop it; "+
 		"a second router needs a config and a state directory of its own, as with --dir, so that it has an identity of its own", dir, pid)
+	if runtime.GOOS != "windows" {
+		err = fmt.Errorf("%w; if no router runs there, another local user who may read the directory holds its lock: "+
+			"make it private with chmod 700 %s", err, dir)
+	}
+	return err
 }
 
 // closeDir releases the lock on the state directory of l, if it holds one.

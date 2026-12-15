@@ -44,6 +44,15 @@ frames that they sign, and refuse signed frames dated more than 15 minutes from 
 A router warns when most routers that it hears from are a minute or more off from its clock,
 and when it refuses a router's frames for their time.
 
+Keep the config and state directories private to the user who runs the router, as `chmod 700`
+makes them and as `mycoria config generate` creates them. The router refuses a file with its
+private key, an identity file or a config with `router.address`, that other users may access
+or, outside a container, that belongs to another user than the router's or root, but it checks
+neither the directories nor the rest of the host's setup: another user who may read the state
+directory can lock it and keep the router from starting, and one who may write in it can
+replace its files. On Windows, the router checks no access: the files that it writes take the
+directory's ACL, which must keep other users out.
+
 ## Building
 
 0. Install the Go version in `go.mod`
