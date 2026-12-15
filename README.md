@@ -65,6 +65,16 @@ downloaded from the release, check them with:
 
 Releases up to v0.6.0 have neither.
 
+The binaries of later releases are reproducible: CI builds each release twice and checks that the
+builds match. To build a release yourself, check out its tag, and run with the Go release that
+its `go.mod` names, which `GOTOOLCHAIN=go<version>` selects:
+
+    MYCORIA_VERSION=<tag> MYCORIA_BUILD_SOURCE=https://github.com/mycoria/mycoria just release
+
+It writes the same `SHA256SUMS` as the release's into `cmd/mycoria/dist`. Go records the highest
+version tag of the commit in the binaries: if a release candidate became the release, delete the
+release's tag in your clone to build the release candidate.
+
 ## Building
 
 0. Install the Go version in `go.mod`
