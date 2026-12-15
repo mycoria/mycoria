@@ -34,9 +34,8 @@ Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just vet`, 
 - Show only the failing output. Each file that `gofmt -l .` lists, and each failure, is a 🔴
   finding. Ignore what `gofmt -l .` lists under `.claude/`: the worktrees of other sessions,
   which git ignores and CI never sees.
-- Except a `just vuln` finding in the standard library. It is about the local Go when the
-  latest patch release of the minor version in the `go` line has the fix
-  (`https://go.dev/dl/?mode=json&include=all`), because that release is what CI runs. Report it as a
+- Except a `just vuln` finding in the standard library. It is about the local Go when the Go
+  release in the `go` line has the fix, because that release is what CI runs. Report it as a
   note about the local Go.
 
 ## Step 3 — Review

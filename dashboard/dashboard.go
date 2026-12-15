@@ -65,6 +65,7 @@ type instance interface {
 // New adds a dashboard to the given instance.
 func New(instance instance) (*Dashboard, error) {
 	d := &Dashboard{
+		mgr:         mgr.New("dashboard"),
 		instance:    instance,
 		assetServer: http.FileServerFS(assetsFS),
 		assetsEtag:  fmt.Sprintf(`"%x"`, instance.Config().Started().UnixNano()),
@@ -171,7 +172,14 @@ var (
 	plain = "plain"
 )
 
+// render renders the page templateName with data, as HTML or as text by what
+// the request accepts.
 func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, templateName string, data any) {
+	d.renderStatus(w, r, templateName, http.StatusOK, data)
+}
+
+// renderStatus renders like render, with the HTTP status code status.
+func (d *Dashboard) renderStatus(w http.ResponseWriter, r *http.Request, templateName string, status int, data any) {
 	var err error
 
 	// Build render data set.
@@ -211,6 +219,7 @@ func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, templateName 
 		contentType = plain
 	}
 	w.Header().Set("Content-Type", "text/"+contentType+"; charset=utf-8")
+	w.WriteHeader(status)
 
 	// Set content type and render.
 	switch contentType {

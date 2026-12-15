@@ -24,7 +24,9 @@ type JSONStorageFormat struct {
 	Mappings map[string]StoredMapping     `json:"mappings,omitempty" yaml:"mappings,omitempty"`
 }
 
-// NewJSONFileStorage loads the json file at the given location and returns a new storage.
+// NewJSONFileStorage loads the json file at the given location and returns a
+// new storage. It fails with ErrNotWritable if an existing file cannot be
+// written, which Stop does.
 func NewJSONFileStorage(filename string) (*JSONFileStorage, error) {
 	s := &JSONFileStorage{
 		MemStorage: MemStorage{
@@ -36,6 +38,15 @@ func NewJSONFileStorage(filename string) (*JSONFileStorage, error) {
 	data, err := os.ReadFile(filename)
 	switch {
 	case err == nil:
+		// Stop writes the file back: check that it can, so that the router
+		// does not run and lose what it learns, such as new domain mappings,
+		// as when another user's router left the file.
+		f, err := os.OpenFile(filename, os.O_WRONLY, 0)
+		if err != nil {
+			return nil, fmt.Errorf("%w: open file %q for writing: %w", ErrNotWritable, s.filename, err)
+		}
+		_ = f.Close() // Only a check; nothing written.
+
 		var stored JSONStorageFormat
 		if err := json.Unmarshal(data, &stored); err != nil {
 			return nil, fmt.Errorf("unmarshal json: %w", err)

@@ -45,9 +45,12 @@ func (p *Peering) checkListen(w *mgr.WorkerCtx, listening map[string]string) {
 		// Start listener.
 		ln, err := p.StartListener(u, netip.Addr{})
 		if err != nil {
+			// Name the configured URL, as a listener that failed to start is
+			// nil: a panic here would end the check before the listen URLs
+			// after this one.
 			w.Warn(
 				"failed to listen",
-				"listenURL", ln.ID(),
+				"listenURL", listenURL,
 				"err", err,
 			)
 			continue

@@ -1,3 +1,7 @@
+// Package config holds the router's settings: Store, as a config file holds
+// them, and Config, which Store.Parse checks and derives from them. Reading
+// and writing config and identity files is in config/storage, so that a
+// program that uses Mycoria as a library sets up a Config without files.
 package config
 
 import (
@@ -7,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,6 +19,7 @@ import (
 
 	"golang.org/x/net/idna"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -102,14 +108,27 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 		return nil, fmt.Errorf("system.tunName %q is invalid - it may only contain A-z and 0-9", c.System.TunName)
 	}
 	if c.System.TunMTU != 0 {
+		if c.System.TunMTU < MinTunMTU || c.System.TunMTU > MaxTunMTU {
+			return nil, fmt.Errorf("system.tunMTU %d is invalid - it must be from %d to %d", c.System.TunMTU, MinTunMTU, MaxTunMTU)
+		}
 		c.SetTunMTU(c.System.TunMTU)
 	}
-	// Refuse a suite that routers do not support, so that a typo fails at
-	// startup instead of every key exchange.
+	err := checkSuites("router.encryptionSuites", c.Router.EncryptionSuites)
+	if err != nil {
+		return nil, err
+	}
+	err = checkSuites("router.identitySuites", c.Router.IdentitySuites)
+	if err != nil {
+		return nil, err
+	}
 	if c.Router.Suite != "" {
-		if _, ok := m.GetSuite(c.Router.Suite); !ok {
-			return nil, fmt.Errorf("router.suite %q is not supported - use one of: %s", c.Router.Suite, strings.Join(m.SuiteNames(), ", "))
+		_, ok := m.GetSuite(c.Router.Suite)
+		if !ok {
+			return nil, fmt.Errorf("router.suite: %q is not supported - use one of: %s", c.Router.Suite, strings.Join(m.SuiteNames(), ", "))
 		}
+	}
+	if c.Router.NetworkSize < 0 {
+		return nil, errors.New("router.networkSize must not be negative")
 	}
 	if !test && c.System.StatePath != "" && !filepath.IsAbs(c.System.StatePath) {
 		return nil, errors.New("system.statePath must be an absolute path")
@@ -453,14 +472,58 @@ func (c *Config) GetRouterInfo() *m.RouterInfo {
 	return info
 }
 
-// SelectedSuite returns the name of the default suite, which the router offers
-// to other routers to set up encryption (see m.OfferSuite): router.suite, or
-// m.DefaultSuite if it is not set.
-func (c *Config) SelectedSuite() string {
-	if c.Router.Suite == "" {
-		return m.DefaultSuite
+// checkSuites checks a list of suites of the setting name: it refuses suites
+// that routers do not support, so that a typo fails at startup instead of
+// every key exchange; a suite listed twice, which leaves the order of
+// preference unclear; and an empty list, which allows no suite. A list that
+// is not set is fine: its setting has a default.
+func checkSuites(name string, suites []string) error {
+	if suites == nil {
+		return nil
 	}
-	return c.Router.Suite
+	if len(suites) == 0 {
+		return fmt.Errorf("%s is empty - list at least one of: %s", name, strings.Join(m.SuiteNames(), ", "))
+	}
+	for i, suite := range suites {
+		if _, ok := m.GetSuite(suite); !ok {
+			return fmt.Errorf("%s: %q is not supported - use one of: %s", name, suite, strings.Join(m.SuiteNames(), ", "))
+		}
+		if slices.Contains(suites[:i], suite) {
+			return fmt.Errorf("%s: %q is listed twice", name, suite)
+		}
+	}
+	return nil
+}
+
+// EncryptionSuites returns the suites with which the router sets up encryption
+// with other routers, by preference: router.encryptionSuites, or
+// m.DefaultEncryptionSuites if it is not set. The caller may change the
+// returned slice.
+func (c *Config) EncryptionSuites() []string {
+	if c.Router.EncryptionSuites == nil {
+		return m.DefaultEncryptionSuites()
+	}
+	return slices.Clone(c.Router.EncryptionSuites)
+}
+
+// AcceptsIdentity returns whether the router accepts other routers' identities
+// of the key pair type t: whether it is the key pair type of a suite of
+// router.identitySuites, or of any supported suite if that is not set.
+func (c *Config) AcceptsIdentity(t crop.KeyPairType) bool {
+	suite, ok := m.SuiteOfKeyPairType(t)
+	if !ok {
+		return false
+	}
+	return c.Router.IdentitySuites == nil || slices.Contains(c.Router.IdentitySuites, suite)
+}
+
+// NetworkSize returns how many routers the router keeps state of:
+// router.networkSize, or DefaultNetworkSize if it is not set.
+func (c *Config) NetworkSize() int {
+	if c.Router.NetworkSize == 0 {
+		return DefaultNetworkSize
+	}
+	return c.Router.NetworkSize
 }
 
 // DevMode returns if the development mode is enabled.

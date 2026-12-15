@@ -16,6 +16,10 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 	// Get session.
 	session := r.instance.State().GetSession(f.SrcIP())
 	if session == nil {
+		err := r.answerUnknownSender(f.SrcIP())
+		if err != nil {
+			return fmt.Errorf("unknown src router %s: send error ping no encryption keys: %w", f.SrcIP(), err)
+		}
 		return fmt.Errorf("unknown src router: %s", f.SrcIP())
 	}
 
@@ -23,8 +27,9 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 	if err := f.Unseal(session); err != nil {
 		// Send error ping if encryption is not set up.
 		if errors.Is(err, state.ErrEncryptionNotSetUp) {
-			if err := r.ErrorPing.SendNoEncryptionKeys(f.SrcIP()); err != nil {
-				return fmt.Errorf("send error ping no encryption keys: %w", err)
+			err := r.answerMissingKeys(w, f.SrcIP(), session)
+			if err != nil {
+				return err
 			}
 			return nil // TODO: Do we need to return the frame to pool here?
 		}
@@ -49,45 +54,53 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		dstPort = m.GetUint16(packetData[42:44])
 	}
 
-	// Check if handling is enabled or
+	// Check integrity. The frame handler returns the frame to the pool when
+	// this returns an error.
+	switch {
+	case src != f.SrcIP():
+		return errors.New("invalid packet: src IPs do not match")
+
+	case dst != f.DstIP():
+		return errors.New("invalid packet: dst IPs do not match")
+
+	case m.InternalPrefix.Contains(f.DstIP()):
+		return errors.New("invalid packet: dst IP is internal range")
+	}
+
+	// Check if handling is enabled. Reject only after the integrity check,
+	// so that the error names this router as the destination, as receivers
+	// require.
 	if !r.handleTraffic.Load() {
-		if err := r.ErrorPing.SendRejected(src, dst, protocol, dstPort); err != nil {
+		err := r.ErrorPing.SendRejected(src, dst, protocol, dstPort)
+		if err != nil {
 			return fmt.Errorf("send rejected ping: %w", err)
 		}
 		return nil
 	}
-
-	// Check integrity.
-	switch {
-	case src != f.SrcIP():
-		f.ReturnToPool()
-		return errors.New("invalid packet: src IPs do not match")
-
-	case dst != f.DstIP():
-		f.ReturnToPool()
-		return errors.New("invalid packet: dst IPs do not match")
-
-	case m.InternalPrefix.Contains(f.DstIP()):
-		f.ReturnToPool()
-		return errors.New("invalid packet: dst IP is internal range")
-	}
 	// Check policy.
-	status, _ := r.checkPolicy(w, true, connStateKey{
+	status, _, openedHere := r.checkPolicy(w, true, connStateKey{
 		localIP:    dst,
 		remoteIP:   src,
 		protocol:   protocol,
 		localPort:  dstPort,
 		remotePort: srcPort,
 	}, len(packetData))
-	if status != connStatusAllowed {
+	// A connection marked unreachable takes inbound packets: the mark is
+	// about the route from this router to the other one, which a packet from
+	// it does not use. Answering with "access denied" instead would make the
+	// other router deny the connection, which no error lifts while traffic
+	// flows.
+	if status != connStatusAllowed && status != connStatusUnreachable {
 		// Packet may not be received.
-		f.ReturnToPool()
-		if err := r.ErrorPing.SendAccessDenied(src, dst, protocol, dstPort); err != nil {
+		err := r.ErrorPing.SendAccessDenied(src, dst, protocol, dstPort)
+		if err != nil {
 			return fmt.Errorf("send access denied ping: %w", err)
 		}
-
+		f.ReturnToPool()
 		return nil
 	}
+
+	session.RecordTraffic(openedHere)
 
 	// Hand frame to tun device.
 	select {
@@ -100,6 +113,45 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		}
 	}
 	return nil
+}
+
+// answerMissingKeys answers a sealed frame of the router src, whose session
+// this is, that did not open as this router has no keys with it, with "no
+// encryption keys", so that the router drops the keys that it seals with and
+// the next frame between the routers sets up new ones. A router that answered
+// a hello may send frames with the new keys before its response arrives or
+// while it is handled. Answering those with "no encryption keys" would make
+// it drop the keys that the response sets up. Check the keys after the hello,
+// as the response can set them up after Unseal and end the hello before the
+// check. If the response is lost, this router drops the frames until the
+// hello times out, as it cannot send to the router before then either.
+func (r *Router) answerMissingKeys(w *mgr.WorkerCtx, src netip.Addr, session *state.Session) error {
+	if r.HelloPing.pending(src) || session.Encryption().IsSetUp() {
+		w.Debug(
+			"dropping frame that came before its keys",
+			"router", src,
+		)
+		return nil
+	}
+	err := r.ErrorPing.SendNoEncryptionKeys(src)
+	if err != nil {
+		return fmt.Errorf("send error ping no encryption keys: %w", err)
+	}
+	return nil
+}
+
+// answerUnknownSender answers a sealed frame from src, which has no entry in
+// the router table, with "no encryption keys". A router that this router
+// forgot, as after a restart, may still send with the keys that they set up
+// before, and never drop them while it sends; the error makes it set up new
+// ones. It sends none while a hello to src is pending, whose response sets
+// them up, and none if src has an entry after the hello: a response handled
+// since added it, and set up the keys that the frame may use.
+func (r *Router) answerUnknownSender(src netip.Addr) error {
+	if r.HelloPing.pending(src) || r.instance.State().GetSession(src) != nil {
+		return nil
+	}
+	return r.ErrorPing.SendNoEncryptionKeys(src)
 }
 
 func (r *Router) cleanConnStatesWorker(w *mgr.WorkerCtx) error {

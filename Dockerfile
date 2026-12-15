@@ -20,7 +20,7 @@ RUN cd cmd/mycoria && \
 
 # Use static image
 # https://github.com/GoogleContainerTools/distroless
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian13
 
 # Copy our static executable
 COPY --from=builder --chmod=0755 /go/bin/mycoria /opt/mycoria/mycoria

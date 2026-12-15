@@ -1,8 +1,8 @@
 package m
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
@@ -18,18 +18,19 @@ import (
 	"github.com/mycoria/crop"
 )
 
-// Default Cryptography.
-// TODO(identities): make new addresses from the key pair type of the selected
-// suite (config.Config.SelectedSuite), rather than from LegacySuite's Ed25519 —
-// waits on post-quantum identities.
+// Address cryptography: AddressDigestAlg derives addresses from keys, and
+// AddressKeyToolID is the key pair type of LegacySuite's identities, of which
+// GeneratePrivacyAddress and GenerateRoutableAddress make addresses; the
+// variants whose names end in OfType make addresses of every suite's
+// identity type, as `mycoria config generate --suite` does.
 const (
 	AddressDigestAlg = crop.BLAKE3
 	AddressKeyToolID = crop.KeyPairTypeEd25519
 )
 
-// Addresses are made from Ed25519 key pairs, which crop's allow list leaves
-// out by default, as Ed25519 is not post-quantum: allow it, so that every
-// existing address keeps working.
+// ClassicV1 addresses are made from Ed25519 key pairs, which crop's allow list
+// leaves out by default, as Ed25519 is not post-quantum: allow it, so that
+// every existing address keeps working.
 func init() {
 	err := crop.AddAllowedAlgorithms(AddressKeyToolID)
 	if err != nil {
@@ -46,48 +47,102 @@ var (
 type Address struct {
 	PublicAddress `cbor:"-" json:"-" yaml:"-"` // Prevent serializing.
 
-	PrivateKey ed25519.PrivateKey   `cbor:"-" json:"-" yaml:"-"` // Prevent serializing.
-	KeyPair    *crop.Ed25519KeyPair `cbor:"-" json:"-" yaml:"-"` // Prevent serializing.
+	// KeyPair is the address's private key pair, of the address's key pair
+	// type, without signature options, which each use sets: see
+	// SignWithContext.
+	KeyPair crop.KeyPair `cbor:"-" json:"-" yaml:"-"` // Prevent serializing.
 }
 
-// Sign signs the given data with the address private key.
-func (addr *Address) Sign(data []byte) (sig []byte) {
-	return ed25519.Sign(addr.PrivateKey, data)
-}
-
-// SignWithContext signs the given data and context with the address private key.
+// SignWithContext signs the data with the address's private key and the
+// signature context, which separates the uses of the key: a signature made
+// for one context does not verify for another.
 func (addr *Address) SignWithContext(data, context []byte) (sig []byte, err error) {
-	return addr.PrivateKey.Sign(nil, data, &ed25519.Options{Context: string(context)})
+	kp, err := crop.WithSignatureOptions(addr.KeyPair, crop.SignatureOptions{Context: context})
+	if err != nil {
+		return nil, fmt.Errorf("signature options: %w", err)
+	}
+	return kp.Sign(data)
 }
 
-// PublicAddress is the public part of an address in a shareable form.
+// errUnsupportedKeyType is returned for a key pair type that is not the
+// identity key pair type of a suite that routers support.
+var errUnsupportedKeyType = errors.New("unsupported key type")
+
+// PublicAddress is the public part of an address in a shareable form. Its
+// PublicKey is in crop's encoding of the key pair type: the key of a public
+// crop.StoredKey.
 type PublicAddress struct {
-	IP        netip.Addr        `cbor:"i,omitempty" json:"ip,omitempty"   yaml:"ip,omitempty"`
-	Hash      crop.Hash         `cbor:"h,omitempty" json:"hash,omitempty" yaml:"hash,omitempty"`
-	Type      crop.KeyPairType  `cbor:"t,omitempty" json:"type,omitempty" yaml:"type,omitempty"`
-	PublicKey ed25519.PublicKey `cbor:"k,omitempty" json:"key,omitempty"  yaml:"key,omitempty"`
-	Easing    uint64            `cbor:"e,omitempty" json:"easing,omitempty"  yaml:"easing,omitempty"`
+	IP        netip.Addr       `cbor:"i,omitempty" json:"ip,omitzero"      yaml:"ip,omitempty"`
+	Hash      crop.Hash        `cbor:"h,omitempty" json:"hash,omitempty"   yaml:"hash,omitempty"`
+	Type      crop.KeyPairType `cbor:"t,omitempty" json:"type,omitempty"   yaml:"type,omitempty"`
+	PublicKey []byte           `cbor:"k,omitempty" json:"key,omitempty"    yaml:"key,omitempty"`
+	Easing    uint64           `cbor:"e,omitempty" json:"easing,omitempty" yaml:"easing,omitempty"`
 }
 
-// VerifySig verifies the given data and signature.
-func (addr *PublicAddress) VerifySig(data, sig []byte) (ok bool) {
-	return ed25519.Verify(addr.PublicKey, data, sig)
+// Key returns the address's public key as a crop key pair, which crop checks
+// as it loads it: that the allow list allows the key pair type, and that the
+// key is canonically encoded and, for Ed25519, not of small order, for which
+// anyone can make signatures that verify. It fails for a key pair type that
+// is not the identity key pair type of a suite that routers support. It does
+// not check that the address's IP derives from the key: for the key of an
+// address that is not yet verified, use VerifiedKey.
+func (addr *PublicAddress) Key() (crop.KeyPair, error) {
+	return loadPublicKey(addr.Type, addr.PublicKey)
 }
 
-// VerifySigWithContext verifies the given data and signature.
+// loadPublicKey loads the public key of the key pair type t; see Key.
+func loadPublicKey(t crop.KeyPairType, key []byte) (crop.KeyPair, error) {
+	// Check the type exactly, as crop matches type names without regard to
+	// case, but the address derives from the type's name as it is.
+	if _, ok := SuiteOfKeyPairType(t); !ok {
+		return nil, errUnsupportedKeyType
+	}
+	kp, err := crop.LoadKeyPair(&crop.StoredKey{Type: string(t), Key: key})
+	if err != nil {
+		return nil, fmt.Errorf("load public key: %w", err)
+	}
+	return kp, nil
+}
+
+// VerifySigWithContext verifies the signature of the data with the address's
+// public key and the signature context; see Key for what it checks of the
+// key, and VerifyWithContext.
 func (addr *PublicAddress) VerifySigWithContext(data, sig, context []byte) error {
-	return ed25519.VerifyWithOptions(
-		addr.PublicKey, data, sig,
-		&ed25519.Options{Context: string(context)},
-	)
+	key, err := addr.Key()
+	if err != nil {
+		return err
+	}
+	return VerifyWithContext(key, data, sig, context)
 }
 
-// GeneratePrivacyAddress generates a new privacy address.
+// VerifyWithContext verifies the signature of the data with the public key
+// and the signature context. The key must have no signature options.
+func VerifyWithContext(key crop.KeyPair, data, sig, context []byte) error {
+	kp, err := crop.WithSignatureOptions(key, crop.SignatureOptions{Context: context})
+	if err != nil {
+		return fmt.Errorf("signature options: %w", err)
+	}
+	return kp.Verify(data, sig)
+}
+
+// GeneratePrivacyAddress generates a new privacy address with an Ed25519
+// key.
 func GeneratePrivacyAddress(ctx context.Context) (*Address, int, error) {
+	return GeneratePrivacyAddressOfType(ctx, AddressKeyToolID)
+}
+
+// GeneratePrivacyAddressOfType generates a new privacy address with a key of
+// the key pair type t, which must be the identity key pair type of a suite
+// that routers support.
+func GeneratePrivacyAddressOfType(ctx context.Context, t crop.KeyPairType) (*Address, int, error) {
+	if _, ok := SuiteOfKeyPairType(t); !ok {
+		return nil, 0, errUnsupportedKeyType
+	}
+
 	// With 9 bits to get right, there 512 possibilities
 	// and we should need 256 tries on average.
 	// Allow for 100 times of that.
-	addr, n, err := generateAddressSingleCore(ctx, []netip.Prefix{PrivacyAddressPrefix}, nil, 25600, 0)
+	addr, n, err := generateAddressSingleCore(ctx, t, []netip.Prefix{PrivacyAddressPrefix}, nil, 25600, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -96,8 +151,24 @@ func GeneratePrivacyAddress(ctx context.Context) (*Address, int, error) {
 	return addr, n, nil
 }
 
-// GenerateRoutableAddress generates a new routable address within the given acceptable prefixes.
+// GenerateRoutableAddress generates a new routable address within the given
+// acceptable prefixes, with a key of the key pair type AddressKeyToolID; see
+// GenerateRoutableAddressOfType.
 func GenerateRoutableAddress(ctx context.Context, acceptablePrefixes, ignorePrefixes []netip.Prefix, maxEasing uint64) (*Address, int, error) {
+	return GenerateRoutableAddressOfType(ctx, AddressKeyToolID, acceptablePrefixes, ignorePrefixes, maxEasing)
+}
+
+// GenerateRoutableAddressOfType generates a new routable address within the
+// given acceptable prefixes, outside the ignored ones, with a key of the key
+// pair type t, which must be the identity key pair type of a suite. It tries
+// up to maxEasing easing values per key before it makes a new key, which
+// makes generation faster, most of all for post-quantum key pair types,
+// whose keys take long to make.
+func GenerateRoutableAddressOfType(ctx context.Context, t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, maxEasing uint64) (*Address, int, error) {
+	if _, ok := SuiteOfKeyPairType(t); !ok {
+		return nil, 0, errUnsupportedKeyType
+	}
+
 	var highestBits int
 	for _, prefix := range acceptablePrefixes {
 		prefixBits := prefix.Bits()
@@ -110,19 +181,19 @@ func GenerateRoutableAddress(ctx context.Context, acceptablePrefixes, ignorePref
 	maxTries := int(math.Pow(2, float64(highestBits))) / 2 * 100
 
 	// Generate in the most adequate way.
-	return generateAddressWithTries(ctx, acceptablePrefixes, ignorePrefixes, maxTries, maxEasing)
+	return generateAddressWithTries(ctx, t, acceptablePrefixes, ignorePrefixes, maxTries, maxEasing)
 }
 
-func generateAddressWithTries(ctx context.Context, acceptablePrefixes, ignorePrefixes []netip.Prefix, tries int, maxEasing uint64) (*Address, int, error) {
+func generateAddressWithTries(ctx context.Context, t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, tries int, maxEasing uint64) (*Address, int, error) {
 	if tries < 10000 || runtime.NumCPU() < 2 {
-		return generateAddressSingleCore(ctx, acceptablePrefixes, ignorePrefixes, tries, maxEasing)
+		return generateAddressSingleCore(ctx, t, acceptablePrefixes, ignorePrefixes, tries, maxEasing)
 	}
-	return generateAddressMultiCore(ctx, acceptablePrefixes, ignorePrefixes, tries, maxEasing)
+	return generateAddressMultiCore(ctx, t, acceptablePrefixes, ignorePrefixes, tries, maxEasing)
 }
 
-func generateAddressSingleCore(ctx context.Context, acceptablePrefixes, ignorePrefixes []netip.Prefix, tries int, maxEasing uint64) (*Address, int, error) {
+func generateAddressSingleCore(ctx context.Context, t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, tries int, maxEasing uint64) (*Address, int, error) {
 	for i := 1; i <= tries; i++ {
-		addr, _, err := tryToGenerateAddress(acceptablePrefixes, ignorePrefixes, maxEasing)
+		addr, _, err := tryToGenerateAddress(t, acceptablePrefixes, ignorePrefixes, maxEasing)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -137,7 +208,7 @@ func generateAddressSingleCore(ctx context.Context, acceptablePrefixes, ignorePr
 	return nil, 0, ErrMaxTriesReached
 }
 
-func generateAddressMultiCore(ctx context.Context, acceptablePrefixes, ignorePrefixes []netip.Prefix, tries int, maxEasing uint64) (*Address, int, error) {
+func generateAddressMultiCore(ctx context.Context, t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, tries int, maxEasing uint64) (*Address, int, error) {
 	var wg sync.WaitGroup
 	var failedTries atomic.Uint32
 
@@ -158,7 +229,7 @@ func generateAddressMultiCore(ctx context.Context, acceptablePrefixes, ignorePre
 		go func() {
 			defer wg.Done()
 			for i := 1; i <= maxTriesPerWorker; i++ {
-				addr, _, err := tryToGenerateAddress(acceptablePrefixes, ignorePrefixes, maxEasing)
+				addr, _, err := tryToGenerateAddress(t, acceptablePrefixes, ignorePrefixes, maxEasing)
 				// Report error.
 				if err != nil {
 					select {
@@ -211,16 +282,23 @@ func generateAddressMultiCore(ctx context.Context, acceptablePrefixes, ignorePre
 	}
 }
 
-func tryToGenerateAddress(acceptablePrefixes, ignorePrefixes []netip.Prefix, maxEasing uint64) (*Address, uint64, error) {
+func tryToGenerateAddress(t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, maxEasing uint64) (*Address, uint64, error) {
 	// Generate new key pair.
-	pubKey, privKey, err := ed25519.GenerateKey(nil)
+	keyPair, err := crop.NewKeyPair(t)
+	if err != nil {
+		return nil, 0, fmt.Errorf("generate key pair: %w", err)
+	}
+	pubKey, err := publicKeyData(keyPair)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	// Prepare for hashing.
 	h := AddressDigestAlg.New()
-	baseBuf := makeAddressDigestData(crop.KeyPairTypeEd25519, pubKey)
+	baseBuf, err := makeAddressDigestData(t, pubKey)
+	if err != nil {
+		return nil, 0, err
+	}
 	easingBuf := make([]byte, 8)
 	digestBuf := make([]byte, 512/8)
 
@@ -256,20 +334,15 @@ func tryToGenerateAddress(acceptablePrefixes, ignorePrefixes []netip.Prefix, max
 		// Check if address matches of the acceptable prefixes.
 		for _, prefix := range acceptablePrefixes {
 			if prefix.Contains(generatedIP) {
-				keyPair, err := crop.MakeEd25519KeyPair(privKey, pubKey)
-				if err != nil {
-					return nil, 0, fmt.Errorf("make key pair: %w", err)
-				}
 				return &Address{
 					PublicAddress: PublicAddress{
 						IP:        generatedIP,
 						Hash:      AddressDigestAlg,
-						Type:      crop.KeyPairTypeEd25519,
+						Type:      t,
 						PublicKey: pubKey,
 						Easing:    easing,
 					},
-					PrivateKey: privKey,
-					KeyPair:    keyPair,
+					KeyPair: keyPair,
 				}, easing + 1, nil
 			}
 		}
@@ -278,35 +351,56 @@ func tryToGenerateAddress(acceptablePrefixes, ignorePrefixes []netip.Prefix, max
 	return nil, 0, nil
 }
 
-// VerifyAddressKey checks if the given IP address matches the digest of the given key type and data.
+// VerifyAddressKey checks that the IP is derived from the public key, with the
+// given hash, key type and easing. The values usually come from other nodes,
+// before anything is authenticated, so it checks them before it hashes: the
+// hash must be known, as crop's Hash.New returns nil for an unknown name, and
+// the key pair type must be the identity key pair type of a suite that
+// routers support. Once the IP matches, it loads the key through crop, which
+// checks it (see PublicAddress.Key), so that an address of a key that cannot
+// verify signatures, or for which anyone can make them, does not verify.
 func VerifyAddressKey(ip netip.Addr, digestAlg crop.Hash, keyType crop.KeyPairType, pubKeyData []byte, easing uint64) error {
+	_, err := verifyAddressKey(ip, digestAlg, keyType, pubKeyData, easing)
+	return err
+}
+
+// verifyAddressKey is VerifyAddressKey, and returns the key that it loaded.
+func verifyAddressKey(ip netip.Addr, digestAlg crop.Hash, keyType crop.KeyPairType, pubKeyData []byte, easing uint64) (crop.KeyPair, error) {
 	// Check parameters.
 	switch {
 	case !ip.IsValid():
-		return errors.New("IP not specified")
+		return nil, errors.New("IP not specified")
 	case digestAlg == "":
-		return errors.New("hash algorithm not specified")
+		return nil, errors.New("hash algorithm not specified")
+	case !digestAlg.IsValid():
+		return nil, errors.New("unknown hash algorithm")
 	case keyType == "":
-		return errors.New("key type not specified")
-	case len(pubKeyData) == 0:
-		return errors.New("key not specified")
+		return nil, errors.New("key type not specified")
+	}
+	if _, ok := SuiteOfKeyPairType(keyType); !ok {
+		return nil, errUnsupportedKeyType
 	}
 
 	// Make comparison.
-	digest := makeAddressDigest(digestAlg, keyType, pubKeyData, easing)
+	digest, err := makeAddressDigest(digestAlg, keyType, pubKeyData, easing)
+	if err != nil {
+		return nil, err
+	}
 	if len(digest) < 16 {
-		return fmt.Errorf("digest has only %d/16 of required bytes", len(digest))
+		return nil, fmt.Errorf("digest has only %d/16 of required bytes", len(digest))
 	}
 	if subtle.ConstantTimeCompare(digest[:16], ip.AsSlice()) != 1 {
-		return errors.New("address verification failed, key does not match address")
+		return nil, errors.New("address verification failed, key does not match address")
 	}
-
-	return nil
+	return loadPublicKey(keyType, pubKeyData)
 }
 
 // DigestToAddress derives an IP address from the given parameters.
 func DigestToAddress(digestAlg crop.Hash, keyToolID crop.KeyPairType, pubKeyData []byte, easing uint64) (ip netip.Addr, err error) {
-	digest := makeAddressDigest(digestAlg, keyToolID, pubKeyData, easing)
+	digest, err := makeAddressDigest(digestAlg, keyToolID, pubKeyData, easing)
+	if err != nil {
+		return netip.Addr{}, err
+	}
 	return digestToAddress(digest)
 }
 
@@ -320,31 +414,37 @@ func digestToAddress(digest []byte) (ip netip.Addr, err error) {
 	return ip, nil
 }
 
-func makeAddressDigest(digestAlg crop.Hash, keyToolID crop.KeyPairType, pubKeyData []byte, easing uint64) []byte {
-	// Create hasher.
+func makeAddressDigest(digestAlg crop.Hash, keyToolID crop.KeyPairType, pubKeyData []byte, easing uint64) ([]byte, error) {
+	// Create hasher. New returns nil for an unknown hash name.
 	h := digestAlg.New()
+	if h == nil {
+		return nil, errors.New("unknown hash algorithm")
+	}
 
 	// Hash data.
-	_, _ = h.Write(makeAddressDigestData(keyToolID, pubKeyData))
+	data, err := makeAddressDigestData(keyToolID, pubKeyData)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = h.Write(data) // hash.Hash never returns an error on Write().
 
 	// Hash easing, if used.
 	if easing > 0 {
 		easingBuf := make([]byte, 8)
 		PutUint64(easingBuf, easing)
-		h.Write(easingBuf)
+		_, _ = h.Write(easingBuf) // hash.Hash never returns an error on Write().
 	}
 
 	// Return result.
-	defer h.Reset()
-	return h.Sum(nil)
+	return h.Sum(nil), nil
 }
 
-func makeAddressDigestData(keyToolID crop.KeyPairType, pubKeyData []byte) []byte {
-	// Check sizes.
+func makeAddressDigestData(keyToolID crop.KeyPairType, pubKeyData []byte) ([]byte, error) {
+	// Check sizes, so that the lengths fit their fields. Key types and keys
+	// from other nodes can be of any size.
 	keyToolData := []byte(keyToolID)
 	if len(keyToolData) > 0xFF || len(pubKeyData) > 0xFFFF {
-		// Will be triggered in tests or generation at worst, but not in router.
-		panic("sizes out of bound")
+		return nil, errors.New("key type or key too long for an address")
 	}
 
 	// Create buf in the right size.
@@ -363,29 +463,43 @@ func makeAddressDigestData(keyToolID crop.KeyPairType, pubKeyData []byte) []byte
 		panic("buf too small")
 	}
 
-	return buf
+	return buf, nil
 }
 
-// AddressStorage is an address in a storable format.
+// AddressStorage is an address in a storable format. Its yaml tags use
+// omitempty, which is omitzero for these fields: the YAML library panics on
+// omitzero.
 type AddressStorage struct {
-	IP         string           `json:"ip,omitzero"      yaml:"ip,omitzero"`
-	Hash       crop.Hash        `json:"hash,omitzero"    yaml:"hash,omitzero"`
-	Type       crop.KeyPairType `json:"type,omitzero"    yaml:"type,omitzero"`
-	PublicKey  string           `json:"public,omitzero"  yaml:"public,omitzero"`
-	PrivateKey string           `json:"private,omitzero" yaml:"private,omitzero"`
-	Easing     uint64           `json:"easing,omitzero"  yaml:"easing,omitzero"`
+	IP         string           `json:"ip,omitzero"      yaml:"ip,omitempty"`
+	Hash       crop.Hash        `json:"hash,omitzero"    yaml:"hash,omitempty"`
+	Type       crop.KeyPairType `json:"type,omitzero"    yaml:"type,omitempty"`
+	PublicKey  string           `json:"public,omitzero"  yaml:"public,omitempty"`
+	PrivateKey string           `json:"private,omitzero" yaml:"private,omitempty"`
+	Easing     uint64           `json:"easing,omitzero"  yaml:"easing,omitempty"`
 }
 
-// Store returns the address in a storable format.
-func (addr *Address) Store() AddressStorage {
+// Store returns the address in a storable format, with the private key in
+// crop's encoding of the key pair type: for Ed25519, Go's 64-byte private key.
+func (addr *Address) Store() (AddressStorage, error) {
+	if addr.KeyPair == nil {
+		return AddressStorage{}, errors.New("address has no key pair")
+	}
+	stored, err := addr.KeyPair.Export()
+	if err != nil {
+		return AddressStorage{}, fmt.Errorf("export private key: %w", err)
+	}
+	defer clear(stored.Key)
+	if !stored.IsPrivate {
+		return AddressStorage{}, errors.New("address has no private key")
+	}
 	return AddressStorage{
 		IP:         addr.IP.String(),
 		Hash:       addr.Hash,
 		Type:       addr.Type,
 		PublicKey:  hex.EncodeToString(addr.PublicKey),
-		PrivateKey: hex.EncodeToString(addr.PrivateKey),
+		PrivateKey: hex.EncodeToString(stored.Key),
 		Easing:     addr.Easing,
-	}
+	}, nil
 }
 
 // AddressFromStorage loads and verifies an address from storage.
@@ -403,12 +517,10 @@ func AddressFromStorage(s AddressStorage) (*Address, error) {
 		return nil, fmt.Errorf("failed to parse private key: %w", err)
 	}
 
-	keyPair, err := crop.MakeEd25519KeyPair(
-		ed25519.PrivateKey(privKey),
-		ed25519.PublicKey(pubKey),
-	)
+	keyPair, err := loadPrivateKey(s.Type, privKey)
+	clear(privKey)
 	if err != nil {
-		return nil, fmt.Errorf("make key pair: %w", err)
+		return nil, err
 	}
 
 	addr := &Address{
@@ -419,14 +531,7 @@ func AddressFromStorage(s AddressStorage) (*Address, error) {
 			PublicKey: pubKey,
 			Easing:    s.Easing,
 		},
-		PrivateKey: privKey,
-		KeyPair:    keyPair,
-	}
-	if len(addr.PrivateKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("invalid private key size: %d (should be %d)", len(addr.PrivateKey), ed25519.PrivateKeySize)
-	}
-	if len(addr.PublicKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("invalid public key size: %d (should be %d)", len(addr.PublicKey), ed25519.PublicKeySize)
+		KeyPair: keyPair,
 	}
 	if !addr.Hash.IsValid() {
 		return nil, errors.New("invalid address hash algorithm")
@@ -442,10 +547,9 @@ func AddressFromStorage(s AddressStorage) (*Address, error) {
 
 // PublicAddressFromKeyPair loads and verifies a public address from a key pair and custom data.
 func PublicAddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, easing uint64) (*PublicAddress, error) {
-	// Convert to Ed25519 type.
-	ed25519KeyPair, ok := keyPair.(*crop.Ed25519KeyPair)
-	if !ok {
-		return nil, errors.New("mycoria currently only supports Ed25519 keys")
+	pubKey, err := publicKeyData(keyPair)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create and check address.
@@ -453,11 +557,8 @@ func PublicAddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Has
 		IP:        ip,
 		Hash:      hash,
 		Type:      keyPair.Type(),
-		PublicKey: ed25519.PublicKey(ed25519KeyPair.PublicKeyData()),
+		PublicKey: pubKey,
 		Easing:    easing,
-	}
-	if len(addr.PublicKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("invalid public key size: %d (should be %d)", len(addr.PublicKey), ed25519.PublicKeySize)
 	}
 	if !addr.Hash.IsValid() {
 		return nil, errors.New("invalid address hash algorithm")
@@ -468,20 +569,25 @@ func PublicAddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Has
 	return addr, nil
 }
 
-// AddressFromKeyPair loads and verifies an address from a key pair and custom data.
+// AddressFromKeyPair loads and verifies an address from a key pair and custom
+// data. It copies the private key, so that the address does not share the
+// key pair's options.
 func AddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, easing uint64) (*Address, error) {
-	// Convert to Ed25519 type.
-	ed25519KeyPair, ok := keyPair.(*crop.Ed25519KeyPair)
-	if !ok {
-		return nil, errors.New("mycoria currently only supports Ed25519 keys")
-	}
-
-	ownKeyPair, err := crop.MakeEd25519KeyPair(
-		ed25519.PrivateKey(ed25519KeyPair.PrivateKeyData()),
-		ed25519.PublicKey(ed25519KeyPair.PublicKeyData()),
-	)
+	pubKey, err := publicKeyData(keyPair)
 	if err != nil {
-		return nil, fmt.Errorf("make key pair: %w", err)
+		return nil, err
+	}
+	stored, err := keyPair.Export()
+	if err != nil {
+		return nil, fmt.Errorf("export private key: %w", err)
+	}
+	if !stored.IsPrivate {
+		return nil, errors.New("key pair has no private key")
+	}
+	ownKeyPair, err := loadPrivateKey(keyPair.Type(), stored.Key)
+	clear(stored.Key)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create and check address.
@@ -490,17 +596,10 @@ func AddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, eas
 			IP:        ip,
 			Hash:      hash,
 			Type:      keyPair.Type(),
-			PublicKey: ed25519.PublicKey(ed25519KeyPair.PublicKeyData()),
+			PublicKey: pubKey,
 			Easing:    easing,
 		},
-		PrivateKey: ed25519.PrivateKey(ed25519KeyPair.PrivateKeyData()),
-		KeyPair:    ownKeyPair,
-	}
-	if len(addr.PrivateKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("invalid private key size: %d (should be %d)", len(addr.PrivateKey), ed25519.PrivateKeySize)
-	}
-	if len(addr.PublicKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("invalid public key size: %d (should be %d)", len(addr.PublicKey), ed25519.PublicKeySize)
+		KeyPair: ownKeyPair,
 	}
 	if !addr.Hash.IsValid() {
 		return nil, errors.New("invalid address hash algorithm")
@@ -514,24 +613,77 @@ func AddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, eas
 	return addr, nil
 }
 
-// VerifyAddress check if the address is a mycoria IP and calls VerifyAddressKey.
+// VerifyAddress checks that the address is a mycoria IP that derives from its
+// key, as VerifiedKey does, without returning the key.
 func (addr *PublicAddress) VerifyAddress() error {
-	// Check if the address is in the base prefix.
-	if !BaseNetPrefix.Contains(addr.IP) {
-		return errors.New("invalid ip address")
-	}
-
-	return VerifyAddressKey(addr.IP, addr.Hash, addr.Type, addr.PublicKey, addr.Easing)
+	_, err := addr.VerifiedKey()
+	return err
 }
 
-var privateKeyVerificationData = []byte("The quick brown fox jumps over the lazy dog. ")
+// VerifiedKey verifies the address as VerifyAddress does, and returns its
+// key, which the check loads, so that a caller that verifies signatures with
+// the key does not load it again.
+func (addr *PublicAddress) VerifiedKey() (crop.KeyPair, error) {
+	// Check if the address is in the base prefix.
+	if !BaseNetPrefix.Contains(addr.IP) {
+		return nil, errors.New("invalid ip address")
+	}
 
+	return verifyAddressKey(addr.IP, addr.Hash, addr.Type, addr.PublicKey, addr.Easing)
+}
+
+var (
+	privateKeyVerificationData    = []byte("The quick brown fox jumps over the lazy dog. ")
+	privateKeyVerificationContext = []byte("mycoria private key check")
+)
+
+// verifyPrivateKey checks that the address's private key is of its key pair
+// type and belongs to its public key, and that a signature of it verifies
+// with the public key.
 func (addr *Address) verifyPrivateKey() error {
-	if !addr.PublicKey.Equal(addr.PrivateKey.Public()) {
+	if addr.KeyPair == nil || addr.KeyPair.Type() != addr.Type {
+		return errors.New("private key is not of the address's key pair type")
+	}
+	pubKey, err := publicKeyData(addr.KeyPair)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(pubKey, addr.PublicKey) {
 		return errors.New("private and public key do not fit together: public keys do not match")
 	}
-	if !addr.VerifySig(privateKeyVerificationData, addr.Sign(privateKeyVerificationData)) {
-		return errors.New("private and public key do not fit together: sign/verify failed")
+	sig, err := addr.SignWithContext(privateKeyVerificationData, privateKeyVerificationContext)
+	if err != nil {
+		return fmt.Errorf("private and public key do not fit together: sign: %w", err)
+	}
+	err = addr.VerifySigWithContext(privateKeyVerificationData, sig, privateKeyVerificationContext)
+	if err != nil {
+		return fmt.Errorf("private and public key do not fit together: verify: %w", err)
 	}
 	return nil
+}
+
+// loadPrivateKey loads the private key of the key pair type t, in crop's
+// encoding, which crop checks for consistency as it loads it.
+func loadPrivateKey(t crop.KeyPairType, key []byte) (crop.KeyPair, error) {
+	if _, ok := SuiteOfKeyPairType(t); !ok {
+		return nil, errUnsupportedKeyType
+	}
+	kp, err := crop.LoadKeyPair(&crop.StoredKey{Type: string(t), IsPrivate: true, Key: key})
+	if err != nil {
+		return nil, fmt.Errorf("load private key: %w", err)
+	}
+	return kp, nil
+}
+
+// publicKeyData returns a copy of the key pair's public key, in crop's
+// encoding of its type.
+func publicKeyData(kp crop.KeyPair) ([]byte, error) {
+	if kp == nil {
+		return nil, errors.New("no key pair")
+	}
+	stored, err := kp.ToPublic().Export()
+	if err != nil {
+		return nil, fmt.Errorf("export public key: %w", err)
+	}
+	return stored.Key, nil
 }

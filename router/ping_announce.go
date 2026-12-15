@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"github.com/mycoria/crop"
 
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
@@ -18,6 +19,16 @@ import (
 const (
 	announcePingType = "announce"
 	announceInterval = 5 * time.Minute
+
+	// maxAnnounceHops is the most routers that forward an announcement, each
+	// adding a hop attachment: it bounds the signatures that a router checks
+	// per announcement, and keeps an announcement of routers with
+	// post-quantum identities within frame.MaxFrameSize.
+	maxAnnounceHops = 16
+
+	// announceHopContext labels the signing context of hop attachments, so
+	// that their signatures never verify as signatures of other messages.
+	announceHopContext = "mycoria announce hop v2"
 )
 
 var errAnnouncementIsLooping = errors.New("announcement is looping")
@@ -56,7 +67,12 @@ type AnnouncePingMsg struct {
 	Expires time.Time `cbor:"e,omitempty" json:"e,omitempty"`
 }
 
-// AnnouncePingAttachment is an announce ping attachment.
+// AnnouncePingAttachment is an announce ping attachment. A router that
+// forwards an announcement sets as its appendix the attachment's CBOR,
+// followed by the router's signature of it, with the signing context of the
+// announcement: the signature takes the rest of the appendix, as its length
+// depends on the router's identity key pair type. NextAttachment holds the
+// appendix that the router received.
 type AnnouncePingAttachment struct {
 	Router       m.PublicAddress `cbor:"r"           json:"r"`
 	Delay        uint16          `cbor:"d,omitempty" json:"d,omitempty"`
@@ -108,8 +124,19 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingH
 		return errors.New("announce ping requires recv link for handling")
 	}
 
+	// Accept one copy of an announcement per peer, before parsing its hops,
+	// whose signatures cost up to a millisecond each to verify for routers
+	// with post-quantum identities: parsePingMsg accepts copies of the
+	// origin's latest announcement, which every peer that forwards it
+	// delivers, so that a peer could otherwise replay it until a newer one
+	// comes and make this router verify, sign and forward it each time.
+	session := h.r.instance.State().GetSession(f.SrcIP())
+	if session == nil || !session.FirstHopDelivery(f.SequenceTime(), recvLink.Peer()) {
+		return errors.New("announcement delivered by this peer before, or superseded")
+	}
+
 	// Parse announement ping, including appendix data.
-	msg, hops, err := h.parseAnnouncePing(f, data)
+	msg, hops, err := h.parseAnnouncePing(f, data, recvLink.Peer())
 	if err != nil {
 		// If the announcement is looping, ignore it.
 		if errors.Is(err, errAnnouncementIsLooping) {
@@ -117,16 +144,6 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingH
 		}
 
 		return fmt.Errorf("parse announce ping: %w", err)
-	}
-
-	// If there are no hops, check if the source matches the peer.
-	if len(hops) == 0 && f.SrcIP() != recvLink.Peer() {
-		return errors.New("announce ping has no appendix, but source does not match peer")
-	}
-
-	// If there are hops, the last hop must match the peer.
-	if len(hops) > 0 && hops[0].Router != recvLink.Peer() {
-		return errors.New("last announce ping attachment does not match peer")
 	}
 
 	// Add router info to state.
@@ -206,6 +223,12 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingH
 		return nil
 	}
 
+	// Never forward an announcement that the next router would refuse, as
+	// this router's attachment takes it over maxAnnounceHops.
+	if len(hops) >= maxAnnounceHops {
+		return nil
+	}
+
 	// Select peers to forward to.
 	var forwardTo []peering.Link
 	if f.DstIP() == m.RouterAddress {
@@ -254,9 +277,6 @@ forwardToPeers:
 			}
 		}
 
-		// Clone frame.
-		fwd := f.Clone()
-
 		// Marshal attachment.
 		attach := AnnouncePingAttachment{
 			Router:         h.r.instance.Identity().PublicAddress,
@@ -277,10 +297,17 @@ forwardToPeers:
 		}
 		attachData = append(attachData, sig...)
 
-		// Set new appendix and forward frame to peer.
-		err = fwd.SetAppendixData(attachData)
+		// Copy the frame with the attachment as its appendix and forward the
+		// copy to the peer. A copy that fails skips this peer only.
+		fwd, err := f.CloneWithAppendix(attachData)
 		if err != nil {
-			return fmt.Errorf("forward: set new appendix: %w", err)
+			w.Warn(
+				"failed to forward announce ping",
+				"src", f.SrcIP(),
+				"router", sendLink.Peer(),
+				"err", err,
+			)
+			continue forwardToPeers
 		}
 		err = h.r.instance.Switch().ForwardByPeer(fwd, sendLink.Peer())
 		if err != nil {
@@ -295,21 +322,38 @@ forwardToPeers:
 	return nil
 }
 
+// signingContext returns the signing context of the hop attachments of the
+// announcement f; see announceSigningContext.
 func (h *AnnouncePingHandler) signingContext(f frame.Frame) []byte {
-	context := make([]byte,
-		16+ // Source IP
-			8+ // Ping Timestamp
-			64) // Ed25519 Signature
-
-	// Copy all context data.
-	copy(context[:16], f.SrcIP().AsSlice())
-	m.PutUint64(context[16:24], uint64(f.SequenceTime().UnixMilli()))
-	copy(context[24:], f.AuthData())
-
-	return context
+	return announceSigningContext(f.SrcIP(), f.SequenceTime(), f.Signature())
 }
 
-func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) (*AnnouncePingMsg, []m.SwitchHop, error) {
+// announceSigningContext returns the signing context of the hop attachments
+// of the announcement of the router src, signed at signedAt with the frame
+// signature frameSig, so that an attachment verifies for that announcement
+// only and cannot be moved to another one. It is a digest of these, under
+// announceHopContext, as signing contexts take at most 255 bytes, which the
+// frame signatures of post-quantum identities exceed.
+func announceSigningContext(src netip.Addr, signedAt time.Time, frameSig []byte) []byte {
+	vh := crop.NewValueHasher(crop.BLAKE3.New())
+	vh.AddString(announceHopContext)
+	vh.Add(src.AsSlice())
+	vh.AddUint(uint64(signedAt.UnixMilli())) //nolint:gosec // Frames are dated after 1970.
+	vh.Add(frameSig)
+	return vh.Sum(nil)
+}
+
+// parseAnnouncePing returns the message and the hops of the announcement f,
+// with the ping data pingData, which the peer delivered: the hops in the
+// order of the attachments, the peer's first. It returns
+// errAnnouncementIsLooping for an announcement that this router forwarded
+// before. It decodes every attachment, and checks their number, that this
+// router is not among them and that the peer added the outermost one, or
+// sent the announcement if it has none, before it verifies any attachment,
+// as the signature of a router with a post-quantum identity costs up to a
+// millisecond to verify, so that an announcement that fails those checks
+// costs no verification.
+func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, peer netip.Addr) (*AnnouncePingMsg, []m.SwitchHop, error) {
 	// Parse announce msg.
 	msg := &AnnouncePingMsg{}
 	err := cbor.Unmarshal(pingData, msg)
@@ -317,31 +361,22 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 		return nil, nil, fmt.Errorf("unmarshal message data: %w", err)
 	}
 
-	// Parse switch path.
-	hops := make([]m.SwitchHop, 0, 10) // TODO: Can we estimate this better?
+	// Decode the attachments.
+	type signedAttachment struct {
+		attached    *AnnouncePingAttachment
+		signed, sig []byte
+	}
+	var attachments []signedAttachment
 	apx := f.AppendixData()
-	signingContext := h.signingContext(f)
-	for i := 1; i <= 100; i++ {
-		// Check if there is data left.
-		if len(apx) == 0 {
-			break
-		}
-
-		// Stop at some point.
-		if i == 100 {
-			return nil, nil, errors.New("max recursion of 100 reached")
-		}
-
-		// Check size of appendix data.
-		if len(apx) < 65 {
-			return nil, nil, errors.New("appendix too small for announce attachment")
+	for i := 1; len(apx) > 0; i++ {
+		if i > maxAnnounceHops {
+			return nil, nil, fmt.Errorf("announcement with more than %d hops", maxAnnounceHops)
 		}
 
 		// Parse attachment.
-		attached := AnnouncePingAttachment{}
-		err := cbor.Unmarshal(apx[:len(apx)-64], &attached)
+		attached, signed, sig, err := parseAnnounceAttachment(apx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("unmarshal announce attachment at layer %d: %w", i, err)
+			return nil, nil, fmt.Errorf("announce attachment at layer %d: %w", i, err)
 		}
 
 		// Check if this us.
@@ -349,56 +384,99 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte) 
 			return nil, nil, errAnnouncementIsLooping
 		}
 
-		// Get (or create) session.
-		session, err := h.sessionFromAnnouncePingAttachment(&attached)
-		if err != nil {
-			return nil, nil, fmt.Errorf("get session for %s at layer %d: %w", attached.Router.IP, i, err)
-		}
-
-		// Verify signature.
-		sigStart := len(apx) - 64
-		err = session.Address().VerifySigWithContext(apx[:sigStart], apx[sigStart:], signingContext)
-		if err != nil {
-			return nil, nil, fmt.Errorf("verify attachment of %s at layer %d: %w", attached.Router.IP, i, err)
-		}
-
-		// Add hop to list.
-		hops = append(hops, m.SwitchHop{
-			Router:       attached.Router.IP,
-			Delay:        attached.Delay,
-			ForwardLabel: attached.ForwardLabel,
-			ReturnLabel:  attached.ReturnLabel,
-		})
+		attachments = append(attachments, signedAttachment{attached, signed, sig})
 
 		// Set apx to next attachment.
 		apx = attached.NextAttachment
 	}
 
+	// Check that the peer added the outermost attachment, or sent the
+	// announcement if it has none.
+	switch {
+	case len(attachments) == 0 && f.SrcIP() != peer:
+		return nil, nil, errors.New("announce ping has no appendix, but source does not match peer")
+	case len(attachments) > 0 && attachments[0].attached.Router.IP != peer:
+		return nil, nil, errors.New("last announce ping attachment does not match peer")
+	}
+
+	// Check the attachments' signatures, add their routers if new, and
+	// return their hops.
+	hops := make([]m.SwitchHop, 0, len(attachments))
+	signingContext := h.signingContext(f)
+	for i, a := range attachments {
+		err = h.checkAnnouncePingAttachment(a.attached, a.signed, a.sig, signingContext)
+		if err != nil {
+			return nil, nil, fmt.Errorf("attachment of %s at layer %d: %w", a.attached.Router.IP, i+1, err)
+		}
+		hops = append(hops, m.SwitchHop{
+			Router:       a.attached.Router.IP,
+			Delay:        a.attached.Delay,
+			ForwardLabel: a.attached.ForwardLabel,
+			ReturnLabel:  a.attached.ReturnLabel,
+		})
+	}
+
 	return msg, hops, nil
 }
 
-func (h *AnnouncePingHandler) sessionFromAnnouncePingAttachment(a *AnnouncePingAttachment) (*state.Session, error) {
-	// Get (or create) session.
+// parseAnnounceAttachment splits the appendix apx into the hop attachment, the
+// bytes that its signature covers and the signature: the attachment's CBOR
+// ends where its first data item ends, and the signature takes the rest.
+// The signature is not checked.
+func parseAnnounceAttachment(apx []byte) (attached *AnnouncePingAttachment, signed, sig []byte, err error) {
+	attached = &AnnouncePingAttachment{}
+	sig, err = cbor.UnmarshalFirst(apx, attached)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("unmarshal: %w", err)
+	}
+	if len(sig) == 0 {
+		return nil, nil, nil, errors.New("no signature")
+	}
+	return attached, apx[:len(apx)-len(sig)], sig, nil
+}
+
+// checkAnnouncePingAttachment checks the signature of the attachment a: with
+// the key of the router in the table, or, for a new router, with the key of
+// the attached address, after it verified the address and that the router
+// accepts its identity's key pair type. It adds a new router only after its
+// signature verified, so that an attachment that does not come from the
+// router, which any node can make up from the router's public address,
+// changes no state. The signing context binds the attachment to its
+// announcement, whose signed time parsePingMsg checked before, so that an
+// old attachment cannot be replayed in another announcement.
+func (h *AnnouncePingHandler) checkAnnouncePingAttachment(a *AnnouncePingAttachment, signed, sig, context []byte) error {
 	session := h.r.instance.State().GetSession(a.Router.IP)
 	if session != nil {
-		return session, nil
+		key, err := session.Signing().RemoteKey()
+		if err != nil {
+			return err
+		}
+		err = m.VerifyWithContext(key, signed, sig, context)
+		if err != nil {
+			return fmt.Errorf("verify: %w", err)
+		}
+		return nil
 	}
 
-	// Check and add router address.
-	if err := a.Router.VerifyAddress(); err != nil {
-		return nil, fmt.Errorf("announce ping attachment address data invalid: %w", err)
+	// Refuse an identity that the router does not accept before checking
+	// the address and the signature, which costs much more for post-quantum
+	// key pair types, so that a hop of a refused type costs no verification.
+	if !h.r.instance.Config().AcceptsIdentity(a.Router.Type) {
+		return state.IdentityNotAccepted(a.Router.Type)
 	}
-	if err := h.r.instance.State().AddRouter(&a.Router); err != nil {
-		return nil, fmt.Errorf("add router to state: %w", err)
+	key, err := a.Router.VerifiedKey()
+	if err != nil {
+		return fmt.Errorf("address data invalid: %w", err)
 	}
-
-	// Get session for newly added router.
-	session = h.r.instance.State().GetSession(a.Router.IP)
-	if session == nil {
-		return nil, errors.New("internal state failure")
+	err = m.VerifyWithContext(key, signed, sig, context)
+	if err != nil {
+		return fmt.Errorf("verify: %w", err)
 	}
-
-	return session, nil
+	err = h.r.instance.State().AddRouter(&a.Router, false)
+	if err != nil {
+		return fmt.Errorf("add router to state: %w", err)
+	}
+	return nil
 }
 
 func (r *Router) announceWorker(w *mgr.WorkerCtx) error {

@@ -40,17 +40,15 @@ func NewGroup(modules ...Module) *Group {
 
 	// Initialize groups modules.
 	for _, m := range modules {
-		mgr := m.Manager()
+		// Skip nil modules, such as optional ones that the config leaves
+		// out, before calling a method that would dereference them. A nil
+		// pointer of a module type is a non-nil interface.
+		if m == nil || reflect.ValueOf(m).IsNil() {
+			continue
+		}
 
-		// Skip non-values.
+		mgr := m.Manager()
 		switch {
-		case m == nil:
-			// Skip nil values to allow for cleaner code.
-			continue
-		case reflect.ValueOf(m).IsNil():
-			// If nil values are given via a struct, they are will be interfaces to a
-			// nil type. Ignore these too.
-			continue
 		case mgr == nil:
 			// Skip modules without manager.
 			continue

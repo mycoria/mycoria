@@ -52,29 +52,74 @@ func TestSuites(t *testing.T) {
 	}
 }
 
-// TestOfferSuite checks that a router offers the legacy suite to a peer whose
-// identity is of that suite, or unknown, which may run a release that knows no
-// other, and the selected suite to every other peer.
-func TestOfferSuite(t *testing.T) {
+// TestDefaultEncryptionSuites checks that routers prefer SolidV1, then
+// LiteV1, then ClassicV1 by default, so that two routers with default configs
+// set up post-quantum encryption, and that each call returns a slice of its
+// own, so that a caller that changes it changes no other router's list.
+func TestDefaultEncryptionSuites(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name     string
-		identity crop.KeyPairType
-		want     string
-	}{
-		{name: "Ed25519 identity", identity: crop.KeyPairTypeEd25519, want: classicV1},
-		{name: "LiteV1 identity", identity: crop.LiteV1.KeyPairType(), want: liteV1},
-		{name: "SolidV1 identity", identity: crop.SolidV1.KeyPairType(), want: liteV1},
-		{name: "unknown identity", identity: "", want: classicV1},
+	got := DefaultEncryptionSuites()
+	if !slices.Equal(got, []string{solidV1, liteV1, classicV1}) {
+		t.Fatalf("DefaultEncryptionSuites() = %v", got)
 	}
-	for _, tt := range tests {
+	got[0] = classicV1
+	if DefaultEncryptionSuites()[0] != solidV1 {
+		t.Fatal("DefaultEncryptionSuites returns a shared slice")
+	}
+}
+
+// TestSuiteOfKeyPairType checks that an identity's key pair type tells its
+// suite, which router.identitySuites filters by, and that a type of no suite
+// tells none, so that it is never accepted.
+func TestSuiteOfKeyPairType(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		keyType crop.KeyPairType
+		want    string
+	}{
+		{"ClassicV1", crop.KeyPairTypeEd25519, classicV1},
+		{"LiteV1", crop.LiteV1.KeyPairType(), liteV1},
+		{"SolidV1", crop.SolidV1.KeyPairType(), solidV1},
+		{"no type", "", ""},
+		{"type of no suite", "Ed448", ""},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := OfferSuite(tt.identity, liteV1); got != tt.want {
-				t.Fatalf("OfferSuite(%q, LiteV1) = %q, want %q", tt.identity, got, tt.want)
+			got, ok := SuiteOfKeyPairType(tt.keyType)
+			if got != tt.want || ok != (tt.want != "") {
+				t.Errorf("SuiteOfKeyPairType(%q) = %q, %v, want %q", tt.keyType, got, ok, tt.want)
 			}
 		})
+	}
+}
+
+// TestSuitesAllowed checks that crop allows the algorithms of every suite that
+// routers support, which crop's default allow list does only for its
+// post-quantum suites, so that routers can also use LegacySuite.
+func TestSuitesAllowed(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range SuiteNames() {
+		suite, _ := GetSuite(name)
+		_, err := crop.NewKeyExchange(suite.KeyExchangeType())
+		if err != nil {
+			t.Errorf("%s: key exchange: %v", name, err)
+		}
+		_, err = crop.NewKeyMaker(suite.KeyMakerType(), crop.NewSecret(64))
+		if err != nil {
+			t.Errorf("%s: key maker: %v", name, err)
+		}
+		_, err = crop.NewKeyPair(suite.KeyPairType())
+		if err != nil {
+			t.Errorf("%s: key pair: %v", name, err)
+		}
+		_, err = crop.NewChallenge(suite.ChallengeType(), "test", "a", "b")
+		if err != nil {
+			t.Errorf("%s: challenge: %v", name, err)
+		}
 	}
 }

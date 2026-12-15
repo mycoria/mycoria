@@ -117,9 +117,9 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 		localPort:  srcPort,
 		remotePort: dstPort,
 	}
-	status, statusUpdate := r.checkPolicy(w, false, key, len(packetData))
+	status, statusUpdate, openedHere := r.checkPolicy(w, false, key, len(packetData))
 	// Check for similar status to reduce network clutter.
-	// Also, error pings are heavily rate limited.
+	// Also, error pings are rate limited.
 	// This ensure more reliable and stable network response.
 	if similarStatus := r.checkSimilarOutboundStatus(w, key); similarStatus != connStatusUnknown {
 		status = similarStatus
@@ -135,8 +135,24 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 		return
 	}
 
-	// Get session.
+	// Get session. Drop keys that get no frames back, as the router lost
+	// them, so that this packet sets up new ones; see
+	// state.EncryptionSession.Silent. A peering handshake with the router
+	// sets up new keys in the session itself, which dropping it would burn.
+	// A known limit: the handshake is in progress only from its step 2, while
+	// the dialler starts its key exchange at step 1, so a drop in the first
+	// round trip fails that setup, which the next dial repeats.
 	session := r.instance.State().GetSession(dst)
+	if session != nil {
+		enc := session.Encryption()
+		if enc.Silent(time.Now()) && !r.HelloPing.handshakeInProgress(dst) {
+			session.DropEncryptionSession(enc)
+			w.Debug(
+				"dropping keys that get no frames back",
+				"router", dst,
+			)
+		}
+	}
 	if session == nil || !session.Encryption().IsSetUp() {
 		// Setup encryption with hello ping.
 		notify, err := r.HelloPing.Send(dst)
@@ -192,6 +208,14 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 			)
 			return
 		}
+		if !session.Encryption().IsSetUp() {
+			// The hello failed; the response handler returned why.
+			w.Debug(
+				"hello ping failed, dropping packet",
+				"dst", dst,
+			)
+			return
+		}
 	}
 
 	// Check MTU.
@@ -209,7 +233,7 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 
 	// Make new frame from data.
 	// TODO: Stop copying data. (Don't forget about the ReturnPooledSlice above!)
-	f, err := r.instance.FrameBuilder().NewFrameV1(
+	f, err := r.instance.FrameBuilder().NewFrameV2(
 		r.instance.Identity().IP, dst,
 		frame.NetworkTraffic,
 		nil, packetData, nil,
@@ -244,6 +268,7 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 		f.ReturnToPool()
 		return
 	}
+	session.RecordTraffic(openedHere)
 }
 
 func (r *Router) respondWithError(to netip.Addr, packetData []byte, status connStatus) error {

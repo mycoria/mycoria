@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
@@ -328,6 +329,10 @@ func (link *LinkBase) Close(log func()) {
 
 		link.peering.RemoveLink(link)
 		_ = link.conn.Close()
+		// Burn the link's keys, which nothing opens or seals with any more.
+		if link.encSession != nil {
+			link.encSession.Burn()
+		}
 		close(link.closed)
 	}
 }
@@ -443,6 +448,20 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 			continue
 		}
 
+		// Close the link once its cipher needs a new key: it seals no more
+		// frames, and a new link sets up new keys.
+		if errors.Is(err, crop.ErrNewKeyNeeded) {
+			link.Close(func() {
+				w.Warn(
+					"link keys need renewal, closing link",
+					"router", link.peer,
+					"address", link.RemoteAddr(),
+					"err", err,
+				)
+			})
+			return nil
+		}
+
 		// Close link in case of a network error.
 		if errors.Is(err, ErrNetworkWriteError) {
 			link.Close(func() {
@@ -479,8 +498,13 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 	}
 }
 
+// readFrame reads a link frame and returns the frame in it, which holds the
+// pooled slice that the link frame was read into. On an error, it returns the
+// slice to the pool, which clears it: nothing else holds it, and an invalid
+// link frame must neither cost a new slice nor leave the plaintext of one
+// that opened in memory.
 func (link *LinkBase) readFrame(b *frame.Builder) (frame.Frame, error) {
-	data, err := link.readLengthAndData()
+	data, err := link.readLengthAndData(b)
 	if err != nil {
 		return nil, fmt.Errorf("read frame: %w", err)
 	}
@@ -489,13 +513,15 @@ func (link *LinkBase) readFrame(b *frame.Builder) (frame.Frame, error) {
 	// Parse LinkFrame.
 	if link.encSession != nil {
 		// Unseal linked frame.
-		lf := LinkFrame(data)
-		if err := lf.Unseal(link.encSession); err != nil {
+		frameData, err := LinkFrame(data).Unseal(link.encSession)
+		if err != nil {
+			b.ReturnPooledSlice(data)
 			return nil, fmt.Errorf("unseal link frame: %w", err)
 		}
 		// Parse Frame.
-		f, err := b.ParseFrame(lf.LinkData(), data[:cap(data)], FrameOffset)
+		f, err := b.ParseFrame(frameData, data[:cap(data)], FrameOffset)
 		if err != nil {
+			b.ReturnPooledSlice(data)
 			return nil, fmt.Errorf("parse frame (from link frame): %w", err)
 		}
 		f.SetRecvLink(link)
@@ -503,8 +529,9 @@ func (link *LinkBase) readFrame(b *frame.Builder) (frame.Frame, error) {
 	}
 
 	// Parse Frame directly.
-	f, err := b.ParseFrame(data[2:], data[:cap(data)], 2)
+	f, err := b.ParseFrame(data[plainFrameOffset:], data[:cap(data)], plainFrameOffset)
 	if err != nil {
+		b.ReturnPooledSlice(data)
 		return nil, fmt.Errorf("parse frame: %w", err)
 	}
 	f.SetRecvLink(link)
@@ -521,64 +548,68 @@ func (link *LinkBase) writeFrame(f frame.Frame) error {
 		if err != nil {
 			return fmt.Errorf("frame with margins %d,%d: %w", FrameOffset, FrameOverhead, err)
 		}
-		lf := LinkFrame(data)
-		if err := lf.Seal(link.encSession); err != nil {
+		lf, err := SealLinkFrame(link.encSession, data)
+		if err != nil {
 			return fmt.Errorf("seal link frame: %w", err)
 		}
-		if err := link.writeData(data); err != nil {
+		err = link.writeData(lf)
+		if err != nil {
 			return fmt.Errorf("write: %w", err)
 		}
 		return nil
 	}
 
 	// Otherwise, just write the frame directly.
-	data, err := f.FrameDataWithMargins(2, 0)
+	data, err := f.FrameDataWithMargins(plainFrameOffset, 0)
 	if err != nil {
-		return fmt.Errorf("frame with margins 2,0: %w", err)
+		return fmt.Errorf("frame with margins %d,0: %w", plainFrameOffset, err)
 	}
-	if len(data) > 0xFFFF {
-		return fmt.Errorf("frame is too big (%d bytes)", len(data))
-	}
-	m.PutUint16(data[:2], uint16(len(data)))
+	m.PutUint32(data[:linkLengthSize], uint32(len(data))) //nolint:gosec // A frame fits a pooled slice, far below 2³².
 	if err := link.writeData(data); err != nil {
 		return fmt.Errorf("write: %w", err)
 	}
 	return nil
 }
 
-func (link *LinkBase) readLengthAndData() ([]byte, error) {
+// readLengthAndData reads a link frame into a pooled slice of b, with room for
+// FrameOverhead after it, and returns it. On an error, it returns the slice to
+// the pool.
+func (link *LinkBase) readLengthAndData(b *frame.Builder) ([]byte, error) {
 	var read int
-	var lengthBytes [2]byte
+	var lengthBytes [linkLengthSize]byte
 
 	// Read length.
-	for read < 2 {
+	for read < linkLengthSize {
 		n, err := link.conn.Read(lengthBytes[read:])
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrNetworkReadError, err)
 		}
 		read += n
 	}
-	dataLen := int(m.GetUint16(lengthBytes[:]))
-	if dataLen <= 3 {
-		return nil, fmt.Errorf("invalid data length of %d", dataLen)
-	}
 
-	// Get pooled slice and check size.
-	pooledSlice := link.peering.instance.FrameBuilder().GetPooledSlice(dataLen)
-	if len(pooledSlice) < dataLen {
-		// Data length is longer than byte slice.
-		// Read and discard data, so we can continue with next packet.
-		link.peering.mgr.Warn("pooled slice (%d) too small for data (%d)", len(pooledSlice), dataLen)
-
-		for read < dataLen {
-			n, err := link.conn.Read(pooledSlice[:min(len(pooledSlice), dataLen-read)])
-			if err != nil {
-				return nil, fmt.Errorf("%w: %w", ErrNetworkReadError, err)
-			}
-			read += n
-		}
-		return nil, errors.New("frame too big for slice")
+	// Check the length before using it, as it comes from the peer: a length
+	// shorter than itself would panic the plain frame's parsing, and one of
+	// just itself holds no frame. A link frame that leaves less than
+	// FrameOverhead free in the largest pooled slice, or before the link's
+	// keys are set up one over maxSetupLength, is not read: its bytes would
+	// take long to skip, so the link closes.
+	length := m.GetUint32(lengthBytes[:])
+	if length <= linkLengthSize {
+		return nil, fmt.Errorf("invalid data length of %d", length)
 	}
+	limit := uint32(frame.MaxPooledSliceSize - FrameOverhead)
+	if link.encSession == nil {
+		limit = maxSetupLength
+	}
+	if length > limit {
+		return nil, fmt.Errorf("%w: link frame of %d bytes is too big", ErrNetworkReadError, length)
+	}
+	dataLen := int(length)
+
+	// Get a pooled slice with room for FrameOverhead more bytes, so that the
+	// frame in the link frame can be forwarded on a link whose cipher puts
+	// more after the frame than this link's.
+	pooledSlice := b.GetPooledSlice(dataLen + FrameOverhead)
 
 	// Copy length bytes.
 	copy(pooledSlice, lengthBytes[:])
@@ -587,6 +618,7 @@ func (link *LinkBase) readLengthAndData() ([]byte, error) {
 	for read < dataLen {
 		n, err := link.conn.Read(pooledSlice[read:dataLen])
 		if err != nil {
+			b.ReturnPooledSlice(pooledSlice)
 			return nil, fmt.Errorf("%w: %w", ErrNetworkReadError, err)
 		}
 		read += n
@@ -612,6 +644,8 @@ func (link *LinkBase) writeData(data []byte) error {
 
 func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 	peeringState, err := link.handleSetupMessages(link.outgoing)
+	// Release the router once the link is listed or closed.
+	defer peeringState.endHandshake()
 	// TODO: Improve error handling here.
 	if err == nil {
 		link.encSession, err = peeringState.finalize()
@@ -633,7 +667,8 @@ func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 	}
 	if err != nil {
 		link.Close(func() {
-			w.Warn(
+			w.Log(
+				setupErrorLevel(err),
 				"link setup failed",
 				"remote", link.RemoteAddr(),
 				"peeringURL", link.peeringURL,
@@ -657,6 +692,8 @@ func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 
 func (link *LinkBase) handleSetup(mgr *mgr.Manager) (*LinkBase, error) {
 	peeringState, err := link.handleSetupMessages(link.outgoing)
+	// Release the router once the link is listed or closed.
+	defer peeringState.endHandshake()
 	if err == nil {
 		link.encSession, err = peeringState.finalize()
 	}
@@ -692,7 +729,7 @@ func (link *LinkBase) handleSetup(mgr *mgr.Manager) (*LinkBase, error) {
 	return link, nil
 }
 
-func (link *LinkBase) handleSetupMessages(client bool) (*peeringRequestState, error) {
+func (link *LinkBase) handleSetupMessages(client bool) (_ *peeringRequestState, err error) {
 	builder := link.peering.instance.FrameBuilder()
 
 	// Initialize connection.
@@ -700,6 +737,31 @@ func (link *LinkBase) handleSetupMessages(client bool) (*peeringRequestState, er
 	if err != nil {
 		return nil, fmt.Errorf("create peering request (1): %w", err)
 	}
+	// If the setup fails, drop its key exchange, see cancelKeyExchange, and
+	// release the router, as the caller finalizes only a setup that succeeded.
+	defer func() {
+		if err != nil {
+			state.cancelKeyExchange()
+			state.endHandshake()
+		}
+	}()
+
+	// Bound the setup, so that a remote that stops answering holds neither
+	// this setup nor the router that its handshake reserved. A read from a
+	// remote that stays connected and silent never fails otherwise; TCP
+	// keep-alive, which dialled connections turn off, would not catch it.
+	err = link.conn.SetDeadline(time.Now().Add(link.peering.setupTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("set setup deadline: %w", err)
+	}
+	defer func() {
+		// Lift the deadline for the link's workers.
+		clearErr := link.conn.SetDeadline(time.Time{})
+		if clearErr != nil && err == nil {
+			err = fmt.Errorf("clear setup deadline: %w", clearErr)
+		}
+	}()
+
 	err = link.writeFrame(f)
 	if err != nil {
 		return nil, fmt.Errorf("write peering request (1): %w", err)

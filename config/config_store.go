@@ -18,8 +18,22 @@ type Store struct {
 
 // Router defines all configuration regarding the overlay network itself.
 type Router struct { //nolint:maligned
-	// Address it the identity of the router.
+	// Address is the router's identity, held in the config in place of an
+	// identity file, as for a deployment that writes one file: it counts as
+	// an identity of its suite, see storage.LoadIdentity. As it holds the
+	// router's private key, storage.LoadConfig refuses a config with it that
+	// its group or others have access to, on systems other than Windows,
+	// unless it is a secret that Kubernetes mounts, or Docker under
+	// /run/secrets, on a tmpfs on Linux, which its group and others may read
+	// but not write.
 	Address m.AddressStorage `json:"address,omitempty" yaml:"address,omitempty"`
+
+	// Suite selects the router's own identity: the one of the suite, from
+	// the file identity-<suite in lower case>.json in the config directory,
+	// which `mycoria config generate --suite <suite>` writes, or from
+	// Address. If it is not set, the router uses the only identity among
+	// them. The --identity flag names an identity file instead.
+	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
 
 	// Universe holds the "universe" the router is in.
 	Universe       string `json:"universe,omitempty"       yaml:"universe,omitempty"`
@@ -65,13 +79,29 @@ type Router struct { //nolint:maligned
 	// playing along - do not use for workarounds.
 	Lite bool `json:"lite,omitempty" yaml:"lite,omitempty"`
 
-	// Suite selects the default suite: the one whose key exchange the router
-	// offers to set up encryption with other routers, except with routers
-	// whose identity is of "ClassicV1", or unknown, which may run a release
-	// that knows no other suite and get ClassicV1. It is "SolidV1" if not set; "LiteV1" suits
-	// light devices, and "ClassicV1" networks whose routers have not all
-	// updated yet. Routers accept every suite, whichever they selected.
-	Suite string `json:"suite,omitempty" yaml:"suite,omitempty"`
+	// EncryptionSuites lists the suites with which the router sets up
+	// encryption with other routers, by preference: it offers a key exchange
+	// of each, and a router that answers one picks the first of its own list
+	// that is offered. "SolidV1" is post-quantum, "LiteV1" is post-quantum and
+	// suits light devices, and "ClassicV1" is the classic suite, which is not.
+	// It is SolidV1, LiteV1, ClassicV1 if not set. A router whose list shares
+	// no suite with another's cannot set up encryption with it: peering with
+	// it fails, and its hellos get no response, so that traffic to it is
+	// dropped.
+	EncryptionSuites []string `json:"encryptionSuites,omitempty" yaml:"encryptionSuites,omitempty"`
+
+	// IdentitySuites lists the suites of other routers' identities that the
+	// router accepts: it refuses routers whose identity is of another suite,
+	// and forgets them at startup. The router's own identity need not be of
+	// one of them. It is every supported suite if not set.
+	IdentitySuites []string `json:"identitySuites,omitempty" yaml:"identitySuites,omitempty"`
+
+	// NetworkSize is how many routers the router keeps state of, in memory
+	// and in the state file: set it to at least the number of routers in the
+	// network. When it is reached, the router forgets the routers that matter
+	// least, and refuses new ones while all are recent. It is 10,000 if not
+	// set.
+	NetworkSize int `json:"networkSize,omitempty" yaml:"networkSize,omitempty"`
 }
 
 // FriendConfig is a trusted router in the network.
@@ -102,6 +132,11 @@ type System struct { //nolint:maligned
 	DisableTun bool   `json:"disableTun,omitempty" yaml:"disableTun,omitempty"`
 
 	APIListen string `json:"apiListen,omitempty" yaml:"apiListen,omitempty"`
+	// StatePath is the file in which the router keeps its state: state.json
+	// in the state directory (--state-dir), which storage.UseStateDir sets.
+	// The setting system.statePath is deprecated: it sets the state
+	// directory to its folder, cannot be set together with --state-dir or
+	// --dir, and must name a file called state.json.
 	StatePath string `json:"statePath,omitempty" yaml:"statePath,omitempty"`
 
 	DisableChromiumWorkaround bool `json:"disableChromiumWorkaround,omitempty" yaml:"disableChromiumWorkaround,omitempty"`

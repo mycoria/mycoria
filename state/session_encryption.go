@@ -1,90 +1,237 @@
 package state
 
 import (
-	"bytes"
-	"crypto/cipher"
-	"crypto/ecdh"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"math/bits"
+	"net/netip"
 	"sync"
 	"sync/atomic"
-
-	"github.com/zeebo/blake3"
-	_ "golang.org/x/crypto/blake2b"
-	"golang.org/x/crypto/chacha20poly1305"
+	"time"
 
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/m"
 )
 
-const (
-	// legacyKXType is the key exchange type of m.LegacySuite, under which
-	// routers from before suites know it: X25519, with the session keys
-	// derived by BLAKE3. Routers send every other suite's name as its key
-	// exchange type.
-	legacyKXType = "ECDH-X25519/BLAKE3"
-
-	rolloverLowerBound = 0x0000_00FF // 255
-	rolloverUpperBound = 0xFFFF_FF00 // 255 below max
-)
-
-// kxTypeOf returns the key exchange type that routers send each other for a
-// suite.
-func kxTypeOf(suite string) string {
-	if suite == m.LegacySuite {
-		return legacyKXType
-	}
-	return suite
-}
-
-// suiteOfKXType returns the name of the suite of a key exchange type, or an
-// error if routers do not support it. It accepts only the type that kxTypeOf
-// returns, so that a suite has one key exchange type.
-func suiteOfKXType(kxType string) (string, error) {
-	switch kxType {
-	case legacyKXType:
-		return m.LegacySuite, nil
-	case m.LegacySuite:
-		return "", fmt.Errorf("kx type %q not supported, %s is %q", kxType, m.LegacySuite, legacyKXType)
-	}
-	if _, ok := m.GetSuite(kxType); !ok {
-		return "", fmt.Errorf("kx type %q not supported", kxType)
-	}
-	return kxType, nil
-}
-
-// EncryptionSession holds all necessary information for encrypting a duplex packet stream.
+// EncryptionSession holds the encryption between this router and another one:
+// the key exchange that sets it up, and a session cipher for each class of
+// frames, which seals the frames to the router and opens the ones from it. A
+// key exchange makes the ciphers of the purpose "frames"; DeriveSessionFromKX
+// makes those of another purpose, such as a link's. Its methods are safe for
+// concurrent use.
 type EncryptionSession struct {
 	lock sync.Mutex
 
-	// Key exchange and keys.
-	suite           string           // Suite whose key exchange set up the session.
-	kxSuite         string           // Suite of the key exchange that a client started.
-	kxRouterPrivate *ecdh.PrivateKey // Legacy key exchange.
-	kxRemotePublic  *ecdh.PublicKey  // Legacy key exchange.
-	kx              crop.KeyExchange // Key exchange of a client, until the server replies.
-	kxKeyMaker      crop.KeyMaker    // Completed key exchange of a suite other than the legacy one.
-	inKey           []byte
-	outKey          []byte
+	// local and remote are the parties of the session keys: the 16 bytes of
+	// this router's and the other router's IP address, which commit to their
+	// identities. A session's keys thus differ between every two routers, and
+	// a frame sealed for another router does not open here.
+	local, remote string
 
-	// Active ciphers.
-	inCipher  cipher.AEAD
-	outCipher cipher.AEAD
+	// Key exchange.
+	suite      string                      // Suite whose key exchange set up the session.
+	kx         map[string]crop.KeyExchange // Key exchanges of a client by suite, until the server replies.
+	kxKeyMaker crop.KeyMaker               // Completed key exchange, until InitCleanup.
 
-	// Replay Attack Mitigation
-	prioSeqHandler *SequenceHandler
-	reglSeqHandler *SequenceHandler
+	// Session ciphers of the priority and the regular frames; nil until a key
+	// exchange set them up, and after Burn.
+	prio, regular *sessionClass
+
+	// burned is set by Burn, after which no key exchange sets up keys again.
+	burned bool
 }
 
-// NewEncryptionSession returns a new encryption session.
-// It does not hold any keys.
-func NewEncryptionSession() *EncryptionSession {
-	return &EncryptionSession{
-		prioSeqHandler: new(SequenceHandler),
-		reglSeqHandler: new(SequenceHandler),
+// errSessionBurned is the error of a key exchange on a burned session.
+var errSessionBurned = errors.New("encryption session burned")
+
+// sessionClass is the session cipher of a class of frames, with the record of
+// what it sealed and opened. It is the Sealer that Out returns.
+type sessionClass struct {
+	cipher crop.SessionCipher
+	recv   receiveTracker
+	// sealed is the highest sequence number that the cipher sealed.
+	sealed atomic.Uint64
+	// acked is the highest acknowledgement of the class that the router sent
+	// on a frame that opened.
+	acked atomic.Uint64
+	// keys is the state of the keys that the cipher has from its key
+	// exchange, which the classes share.
+	keys *keyState
+	// traffic is whether the class is that of the regular frames, such as of
+	// traffic, which the router acknowledges also when it sends nothing
+	// back; see ackAfter.
+	traffic bool
+}
+
+// Sealer seals the frames of a class with its session cipher: see
+// crop.SessionCipher for Overhead and Seal. It records the highest sequence
+// number that it sealed, against which the session checks the router's
+// acknowledgements; see OpenAcked.
+type Sealer interface {
+	Overhead() int
+	Seal(dst, plaintext, additionalData []byte) (sealed []byte, seq uint64, err error)
+}
+
+// Overhead returns how many bytes a sealed message is longer than its
+// plaintext.
+func (c *sessionClass) Overhead() int {
+	return c.cipher.Overhead()
+}
+
+// Seal seals with the session cipher, and records the sequence number and,
+// for AckDue and Silent, that the keys sealed a frame.
+func (c *sessionClass) Seal(dst, plaintext, additionalData []byte) ([]byte, uint64, error) {
+	sealed, seq, err := c.cipher.Seal(dst, plaintext, additionalData)
+	if err != nil {
+		return nil, 0, err
 	}
+	// Seals may return in another order than they took their numbers: keep
+	// the highest.
+	raiseTo(&c.sealed, seq)
+	c.keys.unansweredTraffic.Store(0)
+	if c.traffic {
+		startClock(&c.keys.unansweredSeal)
+	}
+	return sealed, seq, nil
+}
+
+// raiseTo sets v to x if x is higher.
+func raiseTo(v *atomic.Uint64, x uint64) {
+	for {
+		highest := v.Load()
+		if x <= highest || v.CompareAndSwap(highest, x) {
+			return
+		}
+	}
+}
+
+// keyState is what a session knows about the keys of a key exchange: whether
+// they opened a frame, and the frames that failed to open while they never
+// did. Its methods are safe for concurrent use.
+type keyState struct {
+	opened atomic.Bool
+	// unansweredTraffic is when the keys opened the first regular frame since
+	// they last sealed a frame, and unansweredSeal when they sealed the first
+	// regular frame since they last opened a frame, as clock readings, or
+	// zero; see clockReading, EncryptionSession.AckDue and
+	// EncryptionSession.Silent. A known limit: where the monotonic clock
+	// stops while the host sleeps, as on Linux, they stop too, so after the
+	// host wakes, keys that the other router lost are dropped up to
+	// silentAfter later, if its "no encryption keys" errors do not come.
+	unansweredTraffic atomic.Int64
+	unansweredSeal    atomic.Int64
+
+	lock         sync.Mutex
+	failures     int
+	firstFailure time.Time
+}
+
+const (
+	// keysFailFrames and keysFailTime are how many frames must fail to open
+	// under keys that never opened one, and over how long, before the session
+	// reports that the router seals with other keys, upon which the keys are
+	// dropped. A few failures, such as of frames sealed before a key exchange
+	// that crossed this one completed, are not enough. Injected frames cannot
+	// break keys that opened a frame before; keys that only sealed, as of a
+	// one-way flow, they can make the router replace, at the cost of a key
+	// exchange, and of the frames to the router while it runs, per
+	// keysFailTime.
+	keysFailFrames = 10
+	keysFailTime   = 10 * time.Second
+
+	// ackLagLimit is how far the highest acknowledgement that the router sent
+	// for a class of frames may lag behind the highest sequence number sealed
+	// in it, before the session takes the router as soon unable to open them:
+	// a receiver that missed a whole crop key period of frames in a row never
+	// opens again.
+	// It is half the shortest key period, AES-256-GCM's 2²⁰ frames, and far
+	// more than the frames in flight on any path, some 10⁵ at 10 Gbit/s and a
+	// round trip of 100 ms. A router that sends nothing back acks after
+	// ackAfter.
+	ackLagLimit = 1 << 19
+
+	// ackAfter is how long after the keys opened a regular frame, such as of
+	// traffic, without sealing a frame since, the router sends an ack, so that
+	// a router that sends to it alone learns that its frames open; see
+	// AckDue. silentAfter is how long the keys seal regular frames without
+	// opening a frame back before they are taken as unable to reach the
+	// router, as after it lost them in a restart; see Silent. Its "no
+	// encryption keys" errors say so sooner, but errors answer frames whose
+	// source is not authenticated, out of budgets that a flood can use up.
+	// silentAfter is four times ackAfter, so that while traffic flows, the
+	// second ack, which goes at most 80 s after the frame with the router's
+	// 10 s check for due acks, comes in time also when the first is lost. As
+	// in WireGuard's passive keepalive, acks elicit no acks, so that two
+	// routers that send nothing do not ack each other. The clocks run from
+	// the first unanswered frame, not the last frame, so that a pause in
+	// traffic, however long, changes no keys: the ack of the frames before it
+	// comes during the pause. A known limit: when the last ack before a pause
+	// is lost, the next frame after the pause sets up new keys, which costs a
+	// hello.
+	ackAfter    = 30 * time.Second
+	silentAfter = 4 * ackAfter
+)
+
+// failed records a frame that failed to open at now, and returns whether the
+// session reports that the keys do not open frames; see keysFailFrames.
+func (k *keyState) failed(now time.Time) (report bool) {
+	if k.opened.Load() {
+		return false
+	}
+
+	k.lock.Lock()
+	defer k.lock.Unlock()
+
+	if k.failures == 0 {
+		k.firstFailure = now
+	}
+	k.failures++
+	return k.failures >= keysFailFrames && now.Sub(k.firstFailure) >= keysFailTime
+}
+
+const (
+	// framesPurpose is the purpose of the ciphers that a key exchange makes:
+	// those of the frames between two routers.
+	framesPurpose = "frames"
+	// prioClass and regularClass name the classes of frames in the key
+	// contexts of their ciphers.
+	prioClass    = "priority"
+	regularClass = "regular"
+)
+
+// NewEncryptionSession returns an encryption session between this router, at
+// local, and the router at remote. It holds no keys until a key exchange sets
+// them up; a session between two equal addresses fails to set them up.
+func NewEncryptionSession(local, remote netip.Addr) *EncryptionSession {
+	return &EncryptionSession{
+		local:  sessionParty(local),
+		remote: sessionParty(remote),
+	}
+}
+
+// NewEncryptionSessionWithKeys returns an encryption session between this
+// router, at local, and the router at remote, set up with the session
+// ciphers of the purpose that the key maker makes, as a key exchange of the
+// suite sets up its own. It burns the key maker. Routers set up sessions only
+// through key exchanges; the known-answer tests of what sessions seal use it
+// with fixed key makers.
+func NewEncryptionSessionWithKeys(local, remote netip.Addr, suite, purpose string, keyMaker crop.KeyMaker) (*EncryptionSession, error) {
+	s := NewEncryptionSession(local, remote)
+	s.kxKeyMaker = keyMaker
+	err := s.initFinalize(suite, purpose)
+	keyMaker.Burn()
+	s.kxKeyMaker = nil
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// sessionParty returns the party of a router in the session keys: the 16 bytes
+// of its IP address.
+func sessionParty(ip netip.Addr) string {
+	b := ip.As16()
+	return string(b[:])
 }
 
 // IsSetUp returns whether the encryption is set up and ready to use.
@@ -92,321 +239,294 @@ func (s *EncryptionSession) IsSetUp() bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	return s.inCipher != nil && s.outCipher != nil
+	return s.prio != nil && s.regular != nil
 }
 
-// InitKeyClientStart starts the key exchange of the given suite on the client,
-// and returns the exchange key and key exchange type to send to the server.
-// The suite is the one that m.OfferSuite returns for the server.
-func (s *EncryptionSession) InitKeyClientStart(suite string) (kxKey []byte, kxType string, err error) {
+// KeyShare is the exchange key that a client offers for a suite: Type is the
+// suite's name, which routers send each other as its key exchange type.
+type KeyShare struct {
+	Type string `cbor:"t,omitempty" json:"t,omitempty"`
+	Key  []byte `cbor:"k,omitempty" json:"k,omitempty"`
+}
+
+// InitKeyClientStart starts a key exchange of each of the given suites on the
+// client, and returns their exchange keys to offer to the server, which
+// completes the one of its choice; see InitKeyServer. It replaces the key
+// exchanges that the client started before. The started key exchanges are
+// kept apart from the keys of completed ones, so that a server key exchange
+// with the same peer, which crosses them, does not change what the client
+// completes with.
+func (s *EncryptionSession) InitKeyClientStart(suites []string) ([]KeyShare, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if suite == m.LegacySuite {
-		// Generate new private key.
-		private, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, "", fmt.Errorf("generate key: %w", err)
-		}
-		s.dropClientKeyExchange()
-		s.kxRouterPrivate = private
-		s.kxSuite = suite
-		return s.kxRouterPrivate.PublicKey().Bytes(), kxTypeOf(suite), nil
+	if s.burned {
+		return nil, errSessionBurned
+	}
+	if len(suites) == 0 {
+		return nil, errors.New("no suite to offer")
 	}
 
+	kxs := make(map[string]crop.KeyExchange, len(suites))
+	offers := make([]KeyShare, 0, len(suites))
+	for _, suite := range suites {
+		kxKey, err := startKeyExchange(kxs, suite)
+		if err != nil {
+			for _, kx := range kxs {
+				kx.Burn()
+			}
+			return nil, err
+		}
+		offers = append(offers, KeyShare{Type: suite, Key: kxKey})
+	}
+	s.dropClientKeyExchange()
+	s.kx = kxs
+	return offers, nil
+}
+
+// startKeyExchange starts the key exchange of the suite into kxs, and returns
+// its exchange key. It refuses a suite that routers do not support, and one
+// in kxs already, as an offer holds each suite once.
+func startKeyExchange(kxs map[string]crop.KeyExchange, suite string) ([]byte, error) {
 	cropSuite, ok := m.GetSuite(suite)
 	if !ok {
-		return nil, "", fmt.Errorf("suite %q not supported", suite)
+		return nil, fmt.Errorf("suite %q not supported", suite)
+	}
+	if kxs[suite] != nil {
+		return nil, fmt.Errorf("suite %s offered twice", suite)
 	}
 	kx, err := crop.NewKeyExchange(cropSuite.KeyExchangeType())
 	if err != nil {
-		return nil, "", fmt.Errorf("start key exchange: %w", err)
+		return nil, fmt.Errorf("start key exchange: %w", err)
 	}
-	kxKey, err = kx.ExchangeMsg()
+	kxKey, err := kx.ExchangeMsg()
 	if err != nil {
 		kx.Burn()
-		return nil, "", fmt.Errorf("get exchange message: %w", err)
+		return nil, fmt.Errorf("get exchange message: %w", err)
 	}
-	s.dropClientKeyExchange()
-	s.kx = kx
-	s.kxSuite = suite
-	return kxKey, kxTypeOf(suite), nil
+	kxs[suite] = kx
+	return kxKey, nil
 }
 
-// dropClientKeyExchange drops a key exchange that the client started.
-func (s *EncryptionSession) dropClientKeyExchange() {
-	if s.kx != nil {
-		s.kx.Burn()
-		s.kx = nil
-	}
-	s.kxRouterPrivate = nil
-	s.kxSuite = ""
-}
-
-// InitKeyServer takes the exchange key that the client offers and generates
-// the exchange key of the server, for every suite that routers support,
-// whichever this router selected. The exchange key is only as authentic as
-// the message that carries it.
-// It already uses that information to finalize the encryption keys.
-// Call InitCleanup() when done with key setup.
-func (s *EncryptionSession) InitKeyServer(kxKey []byte, kxType string) (returnKxKey []byte, returnKxType string, err error) {
+// InitKeyClientCancel drops the key exchanges that the client started and did
+// not complete, so that a hello that failed or got no reply does not keep
+// their keys. It burns them, so that a later reply fails to complete.
+func (s *EncryptionSession) InitKeyClientCancel() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	suite, err := suiteOfKXType(kxType)
+	s.dropClientKeyExchange()
+}
+
+// dropClientKeyExchange drops the key exchanges that the client started.
+func (s *EncryptionSession) dropClientKeyExchange() {
+	for _, kx := range s.kx {
+		kx.Burn()
+	}
+	s.kx = nil
+}
+
+// InitKeyServer completes the key exchange of the first suite of preference
+// that the client offers, and returns the server's exchange key and the
+// suite, as the key exchange type, to reply with. It fails with
+// ErrNoCommonSuite if the client offers none of them, and for offers that
+// hold a suite twice, or more than maxOffers, which no client sends. Offers
+// of suites that this router does not know are skipped, as a newer router
+// may offer them. The offers are only as authentic as the message that
+// carries them, which must be signed, so that no one can strip the preferred
+// suites from them. It already uses the exchange to finalize the encryption
+// keys. It does not touch a key exchange that this router started as client.
+// Call InitCleanup() when done with key setup.
+func (s *EncryptionSession) InitKeyServer(offers []KeyShare, preference []string) (returnKxKey []byte, returnKxType string, err error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.burned {
+		return nil, "", errSessionBurned
+	}
+	offer, err := chooseOffer(offers, preference)
 	if err != nil {
 		return nil, "", err
 	}
-	if suite == m.LegacySuite {
-		returnKxKey, err = s.initLegacyKeyServer(kxKey)
-	} else {
-		returnKxKey, err = s.initCropKeyServer(kxKey, suite)
+	suite := offer.Type
+	kxKey := offer.Key
+	cropSuite, ok := m.GetSuite(suite)
+	if !ok {
+		return nil, "", fmt.Errorf("kx type %q not supported", suite)
 	}
-	if err != nil {
-		return nil, "", err
-	}
-	s.suite = suite
-	return returnKxKey, kxType, nil
-}
-
-func (s *EncryptionSession) initLegacyKeyServer(kxKey []byte) (returnKxKey []byte, err error) {
-	// Parse given public key.
-	public, err := ecdh.X25519().NewPublicKey(kxKey)
-	if err != nil {
-		return nil, fmt.Errorf("parse remote public key: %w", err)
-	}
-
-	// Generate new private key.
-	private, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("generate key: %w", err)
-	}
-	s.setLegacyKeys(private, public)
-
-	// Make keys and ciphers from new shared secret.
-	if err := s.initFinalize(false, kxSetupContext); err != nil {
-		return nil, fmt.Errorf("finalize keys: %w", err)
-	}
-
-	return s.kxRouterPrivate.PublicKey().Bytes(), nil
-}
-
-func (s *EncryptionSession) initCropKeyServer(kxKey []byte, suite string) (returnKxKey []byte, err error) {
-	cropSuite, _ := m.GetSuite(suite) // Checked by suiteOfKXType.
 
 	// Respond to the client's key exchange.
 	kx, err := crop.NewKeyExchangeResponder(cropSuite.KeyExchangeType())
 	if err != nil {
-		return nil, fmt.Errorf("start key exchange: %w", err)
+		return nil, "", fmt.Errorf("start key exchange: %w", err)
 	}
 	defer kx.Burn()
 	keyMaker, err := kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
 	if err != nil {
-		return nil, fmt.Errorf("complete key exchange: %w", err)
+		return nil, "", fmt.Errorf("complete key exchange: %w", err)
 	}
 	reply, err := kx.ExchangeMsg()
 	if err != nil {
 		keyMaker.Burn()
-		return nil, fmt.Errorf("get exchange message: %w", err)
+		return nil, "", fmt.Errorf("get exchange message: %w", err)
 	}
 	s.setKeyMaker(keyMaker)
 
-	// Make keys and ciphers from the key maker.
-	err = s.initFinalize(false, kxSetupContext)
+	// Make the ciphers from the key maker.
+	err = s.initFinalize(suite, framesPurpose)
 	if err != nil {
-		return nil, fmt.Errorf("finalize keys: %w", err)
+		return nil, "", fmt.Errorf("finalize keys: %w", err)
 	}
+	return reply, suite, nil
+}
 
-	return reply, nil
+// maxOffers is the most key exchanges that a server takes in one offer: a
+// router offers each suite once, and routers support far fewer suites.
+const maxOffers = 16
+
+// chooseOffer returns the offer of the first suite of preference that offers
+// holds. It fails for more than maxOffers offers, so that a peer cannot make
+// it build a map of thousands, for offers that hold a suite twice, and with
+// ErrNoCommonSuite if they hold none of preference. Decoding the offers is
+// bounded by the size of the message only, as for the other arrays that
+// routers send.
+func chooseOffer(offers []KeyShare, preference []string) (KeyShare, error) {
+	if len(offers) > maxOffers {
+		return KeyShare{}, fmt.Errorf("%d key exchanges offered, at most %d taken", len(offers), maxOffers)
+	}
+	offered := make(map[string]KeyShare, len(offers))
+	for _, offer := range offers {
+		if _, ok := offered[offer.Type]; ok {
+			return KeyShare{}, fmt.Errorf("kx type %q offered twice", offer.Type)
+		}
+		offered[offer.Type] = offer
+	}
+	for _, suite := range preference {
+		if offer, ok := offered[suite]; ok {
+			return offer, nil
+		}
+	}
+	return KeyShare{}, fmt.Errorf("%w: offered %d suites", ErrNoCommonSuite, len(offers))
 }
 
 // InitKeyClientComplete takes the exchange key of the server to finalize the
-// encryption keys. The key exchange type must be the one that the client
-// offered.
+// encryption keys. The key exchange type must be the suite of one of the key
+// exchanges that the client offered, so that the server can only choose among
+// the client's suites.
 // Call InitCleanup() when done with key setup.
 func (s *EncryptionSession) InitKeyClientComplete(kxKey []byte, kxType string) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	switch {
-	case s.kxSuite == m.LegacySuite && s.kxRouterPrivate != nil:
-	case s.kxSuite != "" && s.kx != nil:
-	default:
+	if s.kx == nil {
 		return errors.New("key exchange not started")
 	}
-	suite, err := suiteOfKXType(kxType)
-	if err != nil || suite != s.kxSuite {
-		return fmt.Errorf("server replied with kx type %q to an offer of suite %s", kxType, s.kxSuite)
+	kx := s.kx[kxType]
+	if kx == nil {
+		return fmt.Errorf("server replied with kx type %q, which the client did not offer", kxType)
 	}
+	cropSuite, _ := m.GetSuite(kxType) // Checked by InitKeyClientStart.
 
-	if s.kxSuite == m.LegacySuite {
-		err = s.completeLegacyKeyClient(kxKey)
-	} else {
-		err = s.completeCropKeyClient(kxKey)
-	}
-	if err != nil {
-		return err
-	}
-	// Complete a key exchange once, so that a later reply cannot change the
-	// keys.
-	s.suite, s.kxSuite = s.kxSuite, ""
-	return nil
-}
-
-func (s *EncryptionSession) completeLegacyKeyClient(kxKey []byte) error {
-	// Parse given public key.
-	public, err := ecdh.X25519().NewPublicKey(kxKey)
-	if err != nil {
-		return fmt.Errorf("parse remote public key: %w", err)
-	}
-	s.setLegacyKeys(s.kxRouterPrivate, public)
-
-	// Make keys and ciphers from new shared secret.
-	if err := s.initFinalize(true, kxSetupContext); err != nil {
-		return fmt.Errorf("finalize keys: %w", err)
-	}
-	return nil
-}
-
-func (s *EncryptionSession) completeCropKeyClient(kxKey []byte) error {
-	cropSuite, _ := m.GetSuite(s.kxSuite) // Checked by InitKeyClientStart.
-
-	// Complete the key exchange. It is single-use: burn it either way.
-	keyMaker, err := s.kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
-	s.kx.Burn()
-	s.kx = nil
+	// Complete the key exchange. The key exchanges are single-use: burn all
+	// either way, so that a later reply cannot change the keys.
+	keyMaker, err := kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
+	s.dropClientKeyExchange()
 	if err != nil {
 		return fmt.Errorf("complete key exchange: %w", err)
 	}
 	s.setKeyMaker(keyMaker)
 
-	// Make keys and ciphers from the key maker.
-	err = s.initFinalize(true, kxSetupContext)
+	// Make the ciphers from the key maker.
+	err = s.initFinalize(kxType, framesPurpose)
 	if err != nil {
 		return fmt.Errorf("finalize keys: %w", err)
 	}
 	return nil
 }
 
-// setLegacyKeys sets the keys of a legacy key exchange, and drops any other.
-func (s *EncryptionSession) setLegacyKeys(private *ecdh.PrivateKey, public *ecdh.PublicKey) {
-	if s.kxKeyMaker != nil {
-		s.kxKeyMaker.Burn()
-		s.kxKeyMaker = nil
-	}
-	s.kxRouterPrivate = private
-	s.kxRemotePublic = public
-}
-
-// setKeyMaker sets the key maker of a completed key exchange of a suite other
-// than the legacy one, and drops any other.
+// setKeyMaker sets the key maker of a completed key exchange, and burns the
+// one before.
 func (s *EncryptionSession) setKeyMaker(keyMaker crop.KeyMaker) {
 	if s.kxKeyMaker != nil {
 		s.kxKeyMaker.Burn()
 	}
 	s.kxKeyMaker = keyMaker
-	s.kxRouterPrivate = nil
-	s.kxRemotePublic = nil
 }
 
-const (
-	kxBaseContext     = "mycoria key exch"
-	kxSetupContext    = " - initial setup"
-	kxExtraContext    = " - extra keys - "
-	kxRolloverContext = " - key rollover "
-
-	// sessionKeyContext starts the context of the session keys that a key
-	// maker derives. It names the cipher, so that a cipher that a later suite
-	// brings gets keys of its own.
-	sessionKeyContext = "mycoria session keys for ChaCha20-Poly1305"
-	// serverParty and clientParty name the side whose frames a key that a key
-	// maker derives encrypts.
-	serverParty = "server"
-	clientParty = "client"
-)
-
-func (s *EncryptionSession) initFinalize(reverse bool, keyContext string) error {
-	if keyContext == "" {
-		return errors.New("invalid key context")
-	}
-
-	// Derive keys: key1 for the frames of the server, key2 for the ones of
-	// the client.
-	var key1, key2 []byte
-	switch {
-	case s.kxKeyMaker != nil:
-		var err error
-		key1, err = s.kxKeyMaker.DeriveKey(sessionKeyContext+keyContext, serverParty, chacha20poly1305.KeySize)
-		if err != nil {
-			return fmt.Errorf("derive server key: %w", err)
-		}
-		key2, err = s.kxKeyMaker.DeriveKey(sessionKeyContext+keyContext, clientParty, chacha20poly1305.KeySize)
-		if err != nil {
-			return fmt.Errorf("derive client key: %w", err)
-		}
-
-	case s.kxRouterPrivate != nil && s.kxRemotePublic != nil:
-		// Compute shared key.
-		sharedKey, err := s.kxRouterPrivate.ECDH(s.kxRemotePublic)
-		if err != nil {
-			return fmt.Errorf("compute shared key: %w", err)
-		}
-
-		keys := make([]byte, chacha20poly1305.KeySize*2)
-		blake3.DeriveKey(kxBaseContext+keyContext, sharedKey, keys)
-		key1 = keys[:chacha20poly1305.KeySize]
-		key2 = keys[chacha20poly1305.KeySize:]
-
-	default:
+// initFinalize makes the session ciphers of the purpose from the key maker of
+// the completed key exchange, and burns the ones they replace. Their key
+// contexts name the suite, the purpose and the class, and their parties are
+// the two routers, so that every suite, purpose, class and pair of routers
+// gets keys of its own. A purpose that the key maker made ciphers for already
+// fails with crop.ErrCannotReuse, as a second cipher with the same keys would
+// reuse their nonces.
+func (s *EncryptionSession) initFinalize(suite, purpose string) error {
+	if s.kxKeyMaker == nil {
 		return errors.New("no key exchange keys")
 	}
-	if len(key1) != chacha20poly1305.KeySize ||
-		len(key2) != chacha20poly1305.KeySize ||
-		bytes.Equal(key1, key2) {
-		return errors.New("derived keys are faulty")
+	cropSuite, ok := m.GetSuite(suite)
+	if !ok {
+		return fmt.Errorf("suite %q not supported", suite)
 	}
 
-	// Create ciphers.
-	c1, err := chacha20poly1305.New(key1)
+	keys := &keyState{}
+	prio, err := s.newSessionClass(cropSuite.CipherType(), suite, purpose, prioClass, keys)
 	if err != nil {
-		return fmt.Errorf("create first cipher: %w", err)
+		return err
 	}
-	c2, err := chacha20poly1305.New(key2)
+	regular, err := s.newSessionClass(cropSuite.CipherType(), suite, purpose, regularClass, keys)
 	if err != nil {
-		return fmt.Errorf("create second cipher: %w", err)
+		prio.cipher.Burn()
+		return err
 	}
 
-	// Assign to session.
-	if reverse {
-		s.inKey = key1
-		s.inCipher = c1
-		s.outKey = key2
-		s.outCipher = c2
-	} else {
-		s.inKey = key2
-		s.inCipher = c2
-		s.outKey = key1
-		s.outCipher = c1
-	}
-
-	// Reset sequence handlers.
-	s.prioSeqHandler.Reset()
-	s.reglSeqHandler.Reset()
-
+	s.burnCiphers()
+	s.prio, s.regular = prio, regular
+	s.suite = suite
 	return nil
 }
 
-// InitCleanup cleans up the exchange keys after the initial setup.
+// newSessionClass makes the session cipher of a class of frames. It accepts
+// messages up to 64 sequence numbers out of order, as frames take different
+// paths through the network.
+func (s *EncryptionSession) newSessionClass(ct crop.CipherType, suite, purpose, class string, keys *keyState) (*sessionClass, error) {
+	keyContext := "mycoria " + suite + " session - " + purpose + " - " + class
+	c, err := crop.NewSessionCipher(ct, s.kxKeyMaker, keyContext, s.local, s.remote, false)
+	if err != nil {
+		return nil, fmt.Errorf("make %s cipher: %w", class, err)
+	}
+	return &sessionClass{
+		cipher:  c,
+		recv:    receiveTracker{received: fullReceived},
+		keys:    keys,
+		traffic: class == regularClass,
+	}, nil
+}
+
+// burnCiphers burns the session ciphers, so that the keys they hold are
+// cleared once nothing seals or opens with them any more.
+func (s *EncryptionSession) burnCiphers() {
+	for _, class := range []*sessionClass{s.prio, s.regular} {
+		if class != nil {
+			class.cipher.Burn()
+		}
+	}
+	s.prio, s.regular = nil, nil
+}
+
+// InitCleanup cleans up the exchange keys of the completed key exchange after
+// the initial setup, so that no more sessions can be derived from them. It
+// does not touch a key exchange that the client started and did not complete
+// yet: a server key exchange with the same peer, which crossed it, must not
+// cancel it; InitKeyClientCancel does.
 func (s *EncryptionSession) InitCleanup() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	s.dropClientKeyExchange()
 	if s.kxKeyMaker != nil {
 		s.kxKeyMaker.Burn()
 		s.kxKeyMaker = nil
 	}
-	s.kxRemotePublic = nil
 }
 
 // Suite returns the name of the suite whose key exchange set up the session,
@@ -418,14 +538,17 @@ func (s *EncryptionSession) Suite() string {
 	return s.suite
 }
 
-// DeriveSessionFromKX derives a new encryption session with the current key
-// exchange keys and a different context.
-func (s *EncryptionSession) DeriveSessionFromKX(reverse bool, purpose string) (*EncryptionSession, error) {
+// DeriveSessionFromKX returns a new encryption session with the ciphers of
+// the given purpose, from the completed key exchange of this one, which it
+// must call before InitCleanup. It fails for the purpose "frames", which is
+// this session's own, and for a purpose that it derived already, as its
+// ciphers would reuse nonces (see initFinalize).
+func (s *EncryptionSession) DeriveSessionFromKX(purpose string) (*EncryptionSession, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	// Check if we have the keys.
-	if s.suite == "" || (s.kxKeyMaker == nil && (s.kxRemotePublic == nil || s.kxRouterPrivate == nil)) {
+	if s.suite == "" || s.kxKeyMaker == nil {
 		return nil, errors.New("can only derive session if kx keys are present")
 	}
 	// Check if a purpose is given.
@@ -433,298 +556,331 @@ func (s *EncryptionSession) DeriveSessionFromKX(reverse bool, purpose string) (*
 		return nil, errors.New("invalid purpose")
 	}
 
-	// Create new session, but share the keys.
-	newS := NewEncryptionSession()
-	newS.suite = s.suite
-	newS.kxRemotePublic = s.kxRemotePublic
-	newS.kxRouterPrivate = s.kxRouterPrivate
-	newS.kxKeyMaker = s.kxKeyMaker
-	// Finalize with different context.
-	if err := newS.initFinalize(reverse, kxExtraContext+purpose); err != nil {
+	// Make the new session's ciphers with this session's key maker, which
+	// stays this session's until its InitCleanup.
+	newS := &EncryptionSession{
+		local:      s.local,
+		remote:     s.remote,
+		kxKeyMaker: s.kxKeyMaker,
+	}
+	err := newS.initFinalize(s.suite, purpose)
+	newS.kxKeyMaker = nil
+	if err != nil {
 		return nil, fmt.Errorf("finalize keys: %w", err)
 	}
-	// Drop the shared keys without burning them: they are still this
-	// session's until its InitCleanup.
-	newS.kxRemotePublic = nil
-	newS.kxRouterPrivate = nil
-	newS.kxKeyMaker = nil
-
 	return newS, nil
 }
 
-// In returns the cipher to decrypt an incoming frame.
-func (s *EncryptionSession) In(seqNum uint32, prio bool) (
-	c cipher.AEAD,
-	err error,
-) {
+// Burn makes the session unusable: it burns the session ciphers and the key
+// exchange it holds, so that every later Out and Open fails with
+// ErrEncryptionNotSetUp, a key exchange in progress fails to complete, and a
+// new one fails to start. Routers burn the sessions they drop, evict or
+// replace, and links burn theirs when they close.
+func (s *EncryptionSession) Burn() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Check if encryption is set up.
-	if s.inCipher == nil {
-		return nil, ErrEncryptionNotSetUp
+	s.burned = true
+	s.dropClientKeyExchange()
+	if s.kxKeyMaker != nil {
+		s.kxKeyMaker.Burn()
+		s.kxKeyMaker = nil
 	}
-
-	// Get correct sequence handler.
-	sh := s.reglSeqHandler
-	if prio {
-		sh = s.prioSeqHandler
-	}
-
-	// Check if we need to rollover key.
-	if sh.RolloverRequired(seqNum) {
-		if prio {
-			return nil, errors.New("prio sequence handler requested key rollover")
-		}
-		s.prioSeqHandler.Reset()
-		if err := s.rolloverInKey(); err != nil {
-			return nil, fmt.Errorf("rollover in key: %w", err)
-		}
-	}
-
-	return s.inCipher, nil
+	s.burnCiphers()
 }
 
-// Out returns all data to set on the outgoing frame and the cipher to encrypt it.
-func (s *EncryptionSession) Out(prio bool) (
-	seqNum uint32,
-	ack uint32,
-	recvRate uint8,
-	c cipher.AEAD,
-	err error,
-) {
+// class returns the session cipher of the priority or the regular frames, or
+// nil if the encryption is not set up.
+func (s *EncryptionSession) class(prio bool) *sessionClass {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Check if encryption is set up.
-	if s.outCipher == nil {
-		return 0, 0, 0, nil, errors.New("encryption is not set up")
-	}
-
-	// Get correct sequence handler.
-	sh := s.reglSeqHandler
 	if prio {
-		sh = s.prioSeqHandler
+		return s.prio
 	}
+	return s.regular
+}
 
-	// Get sequence number and check if we need to do a key rollover.
-	seqNum, rollover := sh.NextOut()
-	if rollover {
-		if prio {
-			return 0, 0, 0, nil, errors.New("prio sequence handler requested key rollover")
+// Out returns the sealer of the priority or the regular frames to the router,
+// with the acknowledgement and receive rate to put on them, from the frames of
+// the class that the session opened: see receiveTracker.ack. The caller seals
+// with the sealer and checks that it sealed in place, as the frame layouts
+// need. It returns ErrEncryptionNotSetUp before a key exchange set up the
+// ciphers.
+func (s *EncryptionSession) Out(prio bool) (sealer Sealer, ack uint64, recvRate uint8, err error) {
+	class := s.class(prio)
+	if class == nil {
+		return nil, 0, 0, ErrEncryptionNotSetUp
+	}
+	ack, recvRate = class.recv.ack()
+	return class, ack, recvRate, nil
+}
+
+// Open authenticates and decrypts a sealed message from the router with the
+// session cipher of the priority or the regular frames, and returns its
+// plaintext: see crop.SessionCipher.Open for dst, sealed and additionalData.
+// The cipher rejects every message that does not authenticate, and every
+// sequence number it accepted before or that is more than 64 behind the
+// highest. Only once a message authenticated does Open record its sequence
+// number for the acknowledgements, so that a forged message changes none. It
+// returns ErrEncryptionNotSetUp before a key exchange set up the ciphers.
+//
+// A message that fails to open under keys that never opened one counts
+// against them: once keysFailFrames did over keysFailTime, Open fails with
+// ErrKeysDoNotOpen, as the router then seals with other keys, such as those
+// of a key exchange that crossed this one.
+func (s *EncryptionSession) Open(prio bool, dst, sealed, additionalData []byte) ([]byte, error) {
+	plaintext, _, err := s.open(prio, dst, sealed, additionalData)
+	return plaintext, err
+}
+
+// OpenAcked is Open for a message that carries the router's acknowledgement
+// of the class's frames, ack. Once the message opened, it records the ack and
+// returns whether the highest one lags more than ackLagLimit, half a crop key
+// period, behind the highest sequence number sealed in the class: close to
+// where the router can no longer open them, as a receiver that missed a whole
+// key period of frames in a row, as through a one-way outage, never opens
+// again. It compares the highest ack, as a frame that opens late, up to 64
+// behind, carries an older one. It takes the ack only from a message that
+// opened, so that no one but the router can make the session give up its keys
+// through an ack, and records it with the cipher that opened the message, so
+// that an ack never counts for the keys of a key exchange that replaced them
+// meanwhile, whose numbers start again.
+func (s *EncryptionSession) OpenAcked(prio bool, dst, sealed, additionalData []byte, ack uint64) (plaintext []byte, ackBehind bool, err error) {
+	plaintext, class, err := s.open(prio, dst, sealed, additionalData)
+	if err != nil {
+		return nil, false, err
+	}
+	raiseTo(&class.acked, ack)
+	acked, sealedSeq := class.acked.Load(), class.sealed.Load()
+	return plaintext, sealedSeq > acked && sealedSeq-acked > ackLagLimit, nil
+}
+
+// open is Open, and returns the class whose cipher opened the message.
+func (s *EncryptionSession) open(prio bool, dst, sealed, additionalData []byte) ([]byte, *sessionClass, error) {
+	class := s.class(prio)
+	if class == nil {
+		return nil, nil, ErrEncryptionNotSetUp
+	}
+	plaintext, seq, err := class.cipher.Open(dst, sealed, additionalData)
+	if err != nil {
+		if class.keys.failed(time.Now()) {
+			return nil, nil, fmt.Errorf("%w: %w", ErrKeysDoNotOpen, err)
 		}
-		s.prioSeqHandler.Reset()
-		if err := s.rolloverOutKey(); err != nil {
-			return 0, 0, 0, nil, fmt.Errorf("rollover in key: %w", err)
-		}
+		return nil, nil, err
 	}
-
-	ack, recvRate = sh.Ack()
-	return seqNum, ack, recvRate, s.outCipher, nil
+	if !class.keys.opened.Load() {
+		class.keys.opened.Store(true)
+	}
+	class.keys.unansweredSeal.Store(0)
+	if class.traffic {
+		startClock(&class.keys.unansweredTraffic)
+	}
+	class.recv.record(seq)
+	return plaintext, class, nil
 }
 
-// rolloverInKey rolls over the incoming encryption key.
-func (s *EncryptionSession) rolloverInKey() error {
-	newKey, newCipher, err := rolloverKey(s.inKey)
-	if err != nil {
-		return err
-	}
-
-	s.inKey = newKey
-	s.inCipher = newCipher
-	return nil
+// AckDue reports whether the keys opened a regular frame, such as of traffic,
+// at least ackAfter before now, and sealed no frame since: the router then
+// sends an ack, so that the other router learns that its frames open. now
+// is to carry the monotonic clock reading of time.Now, as a ticker's time
+// does; see clockReading. It reports false for a session without keys. It is
+// safe for concurrent use.
+func (s *EncryptionSession) AckDue(now time.Time) bool {
+	keys := s.keyState()
+	return keys != nil && since(&keys.unansweredTraffic, now) >= ackAfter
 }
 
-// rolloverOutKey rolls over the outgoing encryption key.
-func (s *EncryptionSession) rolloverOutKey() error {
-	newKey, newCipher, err := rolloverKey(s.outKey)
-	if err != nil {
-		return err
-	}
-
-	s.outKey = newKey
-	s.outCipher = newCipher
-	return nil
+// Silent reports whether the keys sealed regular frames, such as of traffic,
+// for at least silentAfter before now without opening a frame back: they
+// then do not reach the router, as after it lost them in a restart, and are
+// to be dropped, so that the next frame sets up new ones. A router that opens
+// the frames acks them after ackAfter; see AckDue. now is to carry the
+// monotonic clock reading of time.Now; see clockReading. It reports false
+// for a session without keys. It is safe for concurrent use.
+func (s *EncryptionSession) Silent(now time.Time) bool {
+	keys := s.keyState()
+	return keys != nil && since(&keys.unansweredSeal, now) >= silentAfter
 }
 
-// Check checks the given sequence number and returns an error if there is an issue.
-func (s *EncryptionSession) Check(seqNum uint32, prio bool) error {
-	if prio {
-		return s.prioSeqHandler.Check(seqNum)
+// keyState returns the state of the session's keys, or nil before a key
+// exchange set them up and after Burn.
+func (s *EncryptionSession) keyState() *keyState {
+	if s == nil {
+		return nil
 	}
-	return s.reglSeqHandler.Check(seqNum)
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.regular == nil {
+		return nil
+	}
+	return s.regular.keys
 }
 
-func rolloverKey(oldKey []byte) (newKey []byte, newCipher cipher.AEAD, err error) {
-	// Roll over key.
-	newKey = make([]byte, chacha20poly1305.KeySize)
-	blake3.DeriveKey(kxBaseContext+kxRolloverContext, oldKey, newKey)
+// clockStart is when the process started, which clockReading counts from.
+var clockStart = time.Now()
 
-	// Create new ciper.
-	newCipher, err = chacha20poly1305.New(newKey)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create cipher: %w", err)
+// clockReading returns t as nanoseconds since clockStart, by the monotonic
+// clock, so that steps of the wall clock do not move it. t is to carry the
+// monotonic reading of time.Now: of a time without it, such as one that
+// time.Unix made or Round(0) stripped, the reading is off by every step of
+// the wall clock and, where the monotonic clock stops during suspend, every
+// suspend since clockStart. Zero means none: a time at clockStart itself
+// reads as 1 ns later.
+func clockReading(t time.Time) int64 {
+	reading := int64(t.Sub(clockStart))
+	if reading == 0 {
+		return 1
 	}
-
-	return newKey, newCipher, nil
+	return reading
 }
 
-// SequenceHandler checks sequence numbers to detect duplicate messages.
-type SequenceHandler struct {
+// startClock sets clock to the reading of now if it is zero. It reads the
+// time only then, not for every frame, and allocates nothing, as two-way
+// traffic starts a clock for about every frame.
+func startClock(clock *atomic.Int64) {
+	if clock.Load() == 0 {
+		clock.CompareAndSwap(0, clockReading(time.Now()))
+	}
+}
+
+// since returns how long before now the reading in clock is, or zero if
+// clock is zero.
+func since(clock *atomic.Int64, now time.Time) time.Duration {
+	reading := clock.Load()
+	if reading == 0 {
+		return 0
+	}
+	return time.Duration(clockReading(now) - reading)
+}
+
+// fullReceived is the record of a receive tracker that misses nothing.
+const fullReceived = ^uint64(0)
+
+// receiveTracker records the sequence numbers of the messages that a session
+// cipher opened, for the acknowledgement and receive rate of the frames sent
+// back. It sees each sequence number once, after it authenticated, as the
+// cipher opens each message at most once. It is safe for concurrent use.
+type receiveTracker struct {
 	lock    sync.Mutex
-	bitMap  uint64
-	highest uint32
-
-	outSeq atomic.Uint32
+	highest uint64
+	// received has bit i set if the message i+1 below the highest was
+	// received. It starts full, so that a new session reports no loss.
+	received uint64
 }
 
-const fullBitMap = 0xFFFF_FFFF_FFFF_FFFF
-
-// NewSequenceHandler returns a new sequence handler.
-func NewSequenceHandler() *SequenceHandler {
-	return &SequenceHandler{
-		bitMap: fullBitMap, // Start with full bit map.
-	}
-}
-
-// NextOut returns the next outgoing sequence number and if a key rollover is required.
-// It makes sure rollover only returns true once per key rollover.
-// Therefore, the rollover must be executed.
-func (sh *SequenceHandler) NextOut() (seqNum uint32, rollover bool) {
-	seqNum = sh.outSeq.Add(1)
-
-	if seqNum == 0 {
-		// Zero is only used as a rollover indicator and safeguard.
-		seqNum = sh.outSeq.Add(1)
-		rollover = true
-	}
-
-	return
-}
-
-// RolloverRequired returns whether the current sequence number allows
-// for a key rollover.
-// It makes sure to only return true once per key rollover.
-// Therefore, the rollover must be executed.
-func (sh *SequenceHandler) RolloverRequired(seqNum uint32) bool {
-	sh.lock.Lock()
-	defer sh.lock.Unlock()
+// record records an opened sequence number.
+func (rt *receiveTracker) record(seq uint64) {
+	rt.lock.Lock()
+	defer rt.lock.Unlock()
 
 	switch {
-	case sh.highest < rolloverUpperBound:
-		return false
-	case seqNum > rolloverLowerBound:
-		return false
-	default:
-		// Zero is only used as a rollover indicator and safeguard.
-		sh.highest = 0
-		return true
+	case seq > rt.highest:
+		// Move the record up to the new highest, and record the old one. A
+		// shift by 64 or more clears it, as Go defines.
+		diff := seq - rt.highest
+		rt.received <<= diff
+		if diff <= 64 {
+			rt.received |= 1 << (diff - 1)
+		}
+		rt.highest = seq
+	case seq < rt.highest && rt.highest-seq <= 64:
+		rt.received |= 1 << (rt.highest - seq - 1)
 	}
 }
 
-// Reset resets the sequence counters to zero.
-// This is only used for resetting the priority sequence,
-// when the regular triggered a key rollover.
-func (sh *SequenceHandler) Reset() {
-	sh.lock.Lock()
-	defer sh.lock.Unlock()
+// ack returns the highest sequence number opened so far, and the receive rate:
+// the percentage of the 64 messages below it that were opened.
+func (rt *receiveTracker) ack() (highest uint64, recvRate uint8) {
+	rt.lock.Lock()
+	defer rt.lock.Unlock()
 
-	sh.highest = 0
-	sh.outSeq.Store(0)
+	return rt.highest, uint8(bits.OnesCount64(rt.received) * 100 / 64) //nolint:gosec // At most 100.
 }
 
-// Ack returns the highest sequence number received so far,
-// as well as the current frame recv rate.
-func (sh *SequenceHandler) Ack() (seqNum uint32, recvRate uint8) {
-	sh.lock.Lock()
-	defer sh.lock.Unlock()
-
-	return sh.highest, sh.recvRate()
-}
-
-const oneCountToPercentRate = 1.5625
-
-func (sh *SequenceHandler) recvRate() uint8 {
-	return uint8(float32(bits.OnesCount64(sh.bitMap)) * oneCountToPercentRate)
-}
-
-// Check checks the given sequence number and returns an error if there is an issue.
-func (sh *SequenceHandler) Check(seqNum uint32) error {
-	sh.lock.Lock()
-	defer sh.lock.Unlock()
-
-	switch {
-	case seqNum == sh.highest:
-		// This is the same as the highest sequence number we already received.
-		// Must be a duplicate.
-		return ErrImmediateDuplicateFrame
-
-	case seqNum > sh.highest:
-		// The received sequence number is higher the previous highest sequence number.
-		// Update view bitmap and highest sequence number.
-		diff := seqNum - sh.highest
-		// Shift bitmap by diff
-		sh.bitMap <<= diff
-		// Update highest value
-		sh.highest = seqNum
-		return nil
-
-	case seqNum < sh.highest:
-		// The received sequence number is lower the previous highest sequence number.
-		// This means this is either a duplicate or late packet.
-		// Check the view bitmap.
-		diff := sh.highest - seqNum
-		// Return if the position would be out of view.
-		if diff > 64 {
-			return ErrDelayedFrame
-		}
-		// Calculate position in view bitmap.
-		var bitMapPosition uint64 = 1 << (diff - 1)
-		// Check if received flag is set in vie bitmap.
-		if sh.bitMap&bitMapPosition > 0 {
-			// Received flag is set, this must be a duplicate.
-			return ErrDelayedDuplicateFrame
-		}
-		// Otherwise, set the received flag.
-		sh.bitMap |= bitMapPosition
-		return nil
-	}
-
-	// In case something goes wrong, don't accept the packet.
-	return ErrUnknownDelayedFrame
-}
-
-// EncryptionSessionTestHelper is test helper.
+// EncryptionSessionTestHelper gives the tests of other packages access to the
+// state of an encryption session.
 type EncryptionSessionTestHelper struct {
 	*EncryptionSession
 }
 
-// PrioSeq returns the priority sequence handler.
-func (h *EncryptionSessionTestHelper) PrioSeq() *SequenceHandler {
-	return h.prioSeqHandler
+// Ciphers returns the session ciphers, which every key exchange replaces, or
+// nil if the encryption is not set up.
+func (h *EncryptionSessionTestHelper) Ciphers() (prio, regular crop.SessionCipher) {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+
+	if h.prio == nil || h.regular == nil {
+		return nil, nil
+	}
+	return h.prio.cipher, h.regular.cipher
 }
 
-// ReglSeq returns the regular sequence handler.
-func (h *EncryptionSessionTestHelper) ReglSeq() *SequenceHandler {
-	return h.reglSeqHandler
+// ClientKeyExchangePending returns whether a key exchange that this router
+// started as client is pending.
+func (h *EncryptionSessionTestHelper) ClientKeyExchangePending() bool {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+
+	return h.kx != nil
 }
 
-// ReglSetOut sets the regular outgoing sequence number.
-func (h *EncryptionSessionTestHelper) ReglSetOut(seq uint32) {
-	h.reglSeqHandler.outSeq.Store(seq)
+// CompletedKeyExchangeKept returns whether the session keeps the keys of a
+// completed key exchange, which InitCleanup drops.
+func (h *EncryptionSessionTestHelper) CompletedKeyExchangeKept() bool {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+
+	return h.kxKeyMaker != nil
 }
 
-// PrioSetOut sets the priority outgoing sequence number.
-func (h *EncryptionSessionTestHelper) PrioSetOut(seq uint32) {
-	h.prioSeqHandler.outSeq.Store(seq)
+// SetUnanswered makes the session's keys take traffic as when they opened
+// the first regular frame since they last sealed one, and seal as when they
+// sealed the first regular frame since they last opened one; a zero time
+// sets none. See AckDue and Silent.
+func (h *EncryptionSessionTestHelper) SetUnanswered(traffic, seal time.Time) {
+	keys := h.keyState()
+	if keys == nil {
+		return
+	}
+	keys.unansweredTraffic.Store(readingOrZero(traffic))
+	keys.unansweredSeal.Store(readingOrZero(seal))
 }
 
-// InKey returns the in key.
-func (h *EncryptionSessionTestHelper) InKey() []byte {
-	return h.inKey
+// readingOrZero returns the clock reading of t, or zero for the zero time.
+func readingOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return clockReading(t)
 }
 
-// OutKey returns the out key.
-func (h *EncryptionSessionTestHelper) OutKey() []byte {
-	return h.outKey
+// SetHighestSealed makes the session take seq as the highest sequence number
+// sealed in the class, as if it had sealed that many frames.
+func (h *EncryptionSessionTestHelper) SetHighestSealed(prio bool, seq uint64) {
+	if class := h.class(prio); class != nil {
+		class.sealed.Store(seq)
+	}
+}
+
+// WrapCipher replaces the session cipher of the class with what wrap returns
+// for it, such as one that fails. Call it before the session is used.
+func (h *EncryptionSessionTestHelper) WrapCipher(prio bool, wrap func(crop.SessionCipher) crop.SessionCipher) {
+	if class := h.class(prio); class != nil {
+		class.cipher = wrap(class.cipher)
+	}
+}
+
+// BackdateOpenFailures moves the first frame that failed to open under the
+// session's keys back by d.
+func (h *EncryptionSessionTestHelper) BackdateOpenFailures(d time.Duration) {
+	class := h.class(false)
+	if class == nil {
+		return
+	}
+	class.keys.lock.Lock()
+	defer class.keys.lock.Unlock()
+
+	class.keys.firstFailure = class.keys.firstFailure.Add(-d)
 }

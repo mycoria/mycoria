@@ -34,8 +34,14 @@ var (
 	ErrTableEmpty = errors.New("not routing: table empty")
 )
 
-// RouteFrame forwards the given frame to the next hop based on the destination IP.
+// RouteFrame forwards the given frame to the next hop based on the destination
+// IP. It refuses a frame larger than frame.MaxForwardedFrameSize with
+// frame.ErrTooLargeToForward, as the next hop would drop it.
 func (r *Router) RouteFrame(f frame.Frame) error {
+	if f.Size() > frame.MaxForwardedFrameSize {
+		return fmt.Errorf("%w: %d bytes", frame.ErrTooLargeToForward, f.Size())
+	}
+
 	// Check if destination is routable.
 	if !m.RoutingAddressPrefix.Contains(f.DstIP()) {
 		return fmt.Errorf("dst IP %s is not routable", f.DstIP())

@@ -18,6 +18,8 @@ import (
 
 	"github.com/mycoria/mycoria"
 	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/config/storage"
+	"github.com/mycoria/mycoria/m"
 )
 
 func init() {
@@ -34,21 +36,30 @@ var (
 )
 
 func run(cmd *cobra.Command, args []string) error {
-	c, err := config.LoadConfig(*configFile)
+	// Every error from here on carries its own hint, which the usage would
+	// hide.
+	cmd.SilenceUsage = true
+
+	p, err := resolvePaths(*dirFlag, *configDirFlag, *stateDirFlag, *configFile)
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		return err
+	}
+	p, err = p.withConfigDefaults()
+	if err != nil {
+		return err
+	}
+	c, err := loadConfig(p)
+	if err != nil {
+		return err
 	}
 
 	// Modify config.
 	c.SetDevMode(*devMode)
 
 	// Get log level.
-	level := slog.LevelInfo
-	if logLevel != nil && *logLevel != "" {
-		// TODO: Is this really the best way to do this?
-		if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
-			return fmt.Errorf("invalid log level: %w", err)
-		}
+	level, err := logLevelOf(*logLevel)
+	if err != nil {
+		return err
 	}
 
 	// Setup logging.
@@ -58,35 +69,46 @@ func run(cmd *cobra.Command, args []string) error {
 	var logHandler slog.Handler
 	switch runtime.GOOS {
 	case "windows":
-		logHandler = tint.NewHandler(
+		logHandler = tint.NewTextHandler(
 			colorable.NewColorable(logOutput),
 			&tint.Options{
-				AddSource:  true,
-				Level:      level,
-				TimeFormat: time.DateTime,
+				AddSource:   true,
+				Level:       level,
+				TimeFormat:  time.DateTime,
+				ReplaceAttr: cleanLogAttr,
 			},
 		)
 	case "linux":
-		logHandler = tint.NewHandler(logOutput, &tint.Options{
-			AddSource:  true,
-			Level:      level,
-			TimeFormat: time.DateTime,
-			NoColor:    !isatty.IsTerminal(logOutput.Fd()),
+		logHandler = tint.NewTextHandler(logOutput, &tint.Options{
+			AddSource:   true,
+			Level:       level,
+			TimeFormat:  time.DateTime,
+			ReplaceAttr: cleanLogAttr,
+			NoColor:     !isatty.IsTerminal(logOutput.Fd()),
 		})
 	default:
-		logHandler = tint.NewHandler(os.Stdout, &tint.Options{
-			AddSource:  true,
-			Level:      level,
-			TimeFormat: time.DateTime,
-			NoColor:    true,
+		logHandler = tint.NewTextHandler(os.Stdout, &tint.Options{
+			AddSource:   true,
+			Level:       level,
+			TimeFormat:  time.DateTime,
+			ReplaceAttr: cleanLogAttr,
+			NoColor:     true,
 		})
 	}
 	// Set as default logger.
 	slog.SetDefault(slog.New(logHandler))
 	slog.SetLogLoggerLevel(level)
 
+	identity, lock, err := lockStateAndLoadIdentity(c, p, *identityFlag)
+	if err != nil {
+		return err
+	}
+	// Keeps the lock referenced, and so held, until the router stopped: an
+	// unreferenced os.File is closed when it is garbage collected.
+	defer lock.Close() //nolint:errcheck // Closing only releases the lock.
+
 	// Setup up everything.
-	myco, err := mycoria.New(Version, c)
+	myco, err := mycoria.New(Version, c, identity)
 	if err != nil {
 		return fmt.Errorf("failed to initialize mycoria: %w", err)
 	}
@@ -95,7 +117,7 @@ func run(cmd *cobra.Command, args []string) error {
 	slog.Info(
 		"starting mycoria",
 		"version", Version,
-		"id", c.Router.Address.IP,
+		"id", identity.IP,
 	)
 
 	// Finalize and start all workers.
@@ -172,4 +194,42 @@ func printStackTo(writer io.Writer, msg string) {
 	if err != nil {
 		slog.Error("failed to write stack trace", "err", err)
 	}
+}
+
+// logLevelOf returns the log level that --log names: info if it is empty.
+func logLevelOf(name string) (slog.Level, error) {
+	level := slog.LevelInfo
+	if name == "" {
+		return level, nil
+	}
+	err := level.UnmarshalText([]byte(name))
+	if err != nil {
+		return 0, fmt.Errorf("invalid log level: %w: use debug, info, warn or error", err)
+	}
+	return level, nil
+}
+
+// lockStateAndLoadIdentity finds the router's state directory, which the
+// config's deprecated system.statePath may set, locks it against a second
+// router, and then loads the router's identity. The caller closes the lock
+// when the router stopped.
+func lockStateAndLoadIdentity(c *config.Config, p paths, identityPath string) (*m.Address, io.Closer, error) {
+	stateDir, err := p.stateDirOf(c.System.StatePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	stateDir, err = storage.UseStateDir(c, stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err := lockState(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	identity, err := storage.LoadIdentity(c, p.configDir, identityPath)
+	if err != nil {
+		_ = lock.Close() // The router does not start.
+		return nil, nil, fmt.Errorf("failed to load identity: %w", err)
+	}
+	return identity, lock, nil
 }

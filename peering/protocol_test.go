@@ -4,8 +4,8 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 
-	"github.com/stretchr/testify/assert"
 	"golang.org/x/exp/slog"
 
 	"github.com/mycoria/mycoria/config"
@@ -15,6 +15,10 @@ import (
 
 var testRequest = "hello world"
 
+// TestProtocol checks that two routers link through a peering protocol and
+// exchange a frame, that linked peers are pinned in each other's tables, and
+// that a former peer is no longer pinned once the links close, but held for a
+// week. The steps run in order on one pair of routers.
 func TestProtocol(t *testing.T) {
 	t.Parallel()
 
@@ -65,15 +69,16 @@ func TestProtocol(t *testing.T) {
 	}
 
 	// Connect to listener.
+	linked := time.Now()
 	link, err := p2.PeerWith(&m.PeeringURL{Protocol: "pipe"}, netip.IPv4Unspecified())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	testFrame, err := i2.FrameBuilder().NewFrameV1(
+	testFrame, err := i2.FrameBuilder().NewFrameV2(
 		m.RouterAddress,
 		m.RouterAddress,
-		frame.NetworkTraffic,
+		frame.RouterPing,
 		nil,
 		[]byte(testRequest),
 		nil,
@@ -88,8 +93,26 @@ func TestProtocol(t *testing.T) {
 
 	// Wait for message to arrive.
 	<-arrived1
-	assert.Equal(t, testRequest, result1, "result must match")
+	if result1 != testRequest {
+		t.Fatalf("received %q, want %q", result1, testRequest)
+	}
 	t.Log("received test message!")
+
+	// Linked peers are pinned in each other's router table, and the keys that
+	// peering set up hold them as long as unused keys stay, as keys set up by
+	// a hello do.
+	for _, view := range []struct {
+		local  instance
+		remote netip.Addr
+	}{
+		{i1, i2.Identity().IP},
+		{i2, i1.Identity().IP},
+	} {
+		info := view.local.State().ReplayInfo(view.remote)
+		if !info.Known || !info.Pinned || info.KeepUntil.Before(linked.Add(time.Hour)) {
+			t.Fatalf("table entry of linked peer: %+v", info)
+		}
+	}
 
 	err = p1.Stop()
 	if err != nil {
@@ -98,5 +121,14 @@ func TestProtocol(t *testing.T) {
 	err = p2.Stop()
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Peers whose links are closed are no longer pinned, but held for a week.
+	info := i1.State().ReplayInfo(i2.Identity().IP)
+	if info.Pinned {
+		t.Fatal("peer still pinned after its link closed")
+	}
+	if info.KeepUntil.Before(time.Now().Add(7*24*time.Hour - time.Minute)) {
+		t.Fatalf("former peer held until %v, want a week", info.KeepUntil)
 	}
 }

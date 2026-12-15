@@ -1,0 +1,11 @@
+Access {{ .Page.MapDomain }}
+
+{{ if .Page.Error -}}
+Error: {{ .Page.Error }}
+{{ else if ne .Page.MappedRouter "" -}}
+Change: {{ .Page.MapDomain }} -> {{ .Page.MapRouter }}
+Open this page in a browser to change the mapping.
+{{ else -}}
+New: {{ .Page.MapDomain }} -> {{ .Page.MapRouter }}
+Open this page in a browser to set the mapping.
+{{ end -}}

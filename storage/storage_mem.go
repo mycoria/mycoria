@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -15,7 +16,7 @@ type MemStorage struct {
 	mgr *mgr.Manager
 
 	routers     map[netip.Addr]*StoredRouter
-	routersLock sync.RWMutex
+	routersLock sync.Mutex
 
 	mappings     map[string]StoredMapping
 	mappingsLock sync.RWMutex
@@ -45,102 +46,26 @@ func (s *MemStorage) Stop() error {
 	return nil
 }
 
-// GetRouter returns a router from the storage.
-func (s *MemStorage) GetRouter(ip netip.Addr) (*StoredRouter, error) {
-	s.routersLock.RLock()
-	defer s.routersLock.RUnlock()
-
-	// Load entry, return nil if it does not exist.
-	info := s.routers[ip]
-	if info == nil {
-		return nil, ErrNotFound
-	}
-
-	// Update entry and return it.
-	now := time.Now()
-	info.UsedAt = &now
-	return info, nil
-}
-
-// QueryRouters queries the router storage.
-func (s *MemStorage) QueryRouters(q *RouterQuery) error {
-	s.routersLock.RLock()
-	defer s.routersLock.RUnlock()
-
-	for _, info := range s.routers {
-		q.Add(info)
-	}
-	return nil
-}
-
-// SaveRouter saves a router to the storage.
-func (s *MemStorage) SaveRouter(info *StoredRouter) error {
+// LoadRouters returns the stored routers.
+func (s *MemStorage) LoadRouters() []*StoredRouter {
 	s.routersLock.Lock()
 	defer s.routersLock.Unlock()
 
-	info.UpdatedAt = time.Now()
-	s.routers[info.Address.IP] = info
-	return nil
+	return slices.Collect(maps.Values(s.routers))
 }
 
-// DeleteRouter deletes a router from the storage.
-func (s *MemStorage) DeleteRouter(ip netip.Addr) error {
+// SaveRouters replaces the stored routers. Routers without an address are
+// left out.
+func (s *MemStorage) SaveRouters(routers []*StoredRouter) {
 	s.routersLock.Lock()
 	defer s.routersLock.Unlock()
 
-	delete(s.routers, ip)
-	return nil
-}
-
-// Size returns the current size of the storage.
-func (s *MemStorage) Size() int {
-	var size int
-
-	func() {
-		s.routersLock.Lock()
-		defer s.routersLock.Unlock()
-		size += len(s.routers)
-	}()
-
-	func() {
-		s.mappingsLock.Lock()
-		defer s.mappingsLock.Unlock()
-		size += len(s.mappings)
-	}()
-
-	return size
-}
-
-// Prune prunes the storage down to the specified amount of entries.
-func (s *MemStorage) Prune(keep int) {
-	s.routersLock.Lock()
-	defer s.routersLock.Unlock()
-
-	// Remove all entries that have been never used.
-	for ip, info := range s.routers {
-		if info.UsedAt == nil {
-			delete(s.routers, ip)
+	s.routers = make(map[netip.Addr]*StoredRouter, len(routers))
+	for _, router := range routers {
+		if router != nil && router.Address != nil {
+			s.routers[router.Address.IP] = router
 		}
 	}
-	if len(s.routers) <= keep {
-		return
-	}
-
-	// Remove old entries after a week.
-	oneWeekAgo := time.Now().Add(-7 * 24 * time.Hour)
-	for ip, info := range s.routers {
-		switch {
-		case info.UpdatedAt.Before(oneWeekAgo):
-			delete(s.routers, ip)
-		case info.UsedAt.Before(oneWeekAgo):
-			delete(s.routers, ip)
-		}
-	}
-	if len(s.routers) <= keep {
-		return
-	}
-
-	// TODO: Add more pruning steps.
 }
 
 // GetMapping returns a domain mapping from the storage.

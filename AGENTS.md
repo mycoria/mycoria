@@ -26,9 +26,10 @@ network, so what they send each other cannot change in place.
 |---|---|
 | root (`instance.go`) | `Instance`: builds the modules, then starts and stops them through `mgr.Group` |
 | `cmd/mycoria` | the CLI (`run`, `config generate`, `version`) and `build`, which sets the version |
-| `config` | the config file (`Store`, YAML or JSON) and its parsed form, `Config` |
+| `config` | the settings (`Store`, as a config file holds them) and their parsed form, `Config`; no file access, so that a library user sets up a `Config` without files |
+| `config/storage` | reading and writing config files (YAML or JSON) and identity files (`identity.go`), the key file mode checks (`secret.go`), the state directory; only `cmd/mycoria` and the root package import it |
 | `m` | the shared model: addresses and their verification (`address.go`), address ranges and geo markers, the routing table (`table.go`), switch labels, peering URLs |
-| `frame` | frames: the `FrameV1` layout, sealing and signing (`frame_v1_crypto.go`), message types, the pooled `Builder` |
+| `frame` | frames: the `FrameV2` layout, sealing and signing (`frame_v2_crypto.go`), message types, the pooled `Builder` |
 | `peering` | links to peers: listeners, the handshake (`init.go`), link encryption (`link_frame.go`) |
 | `switchr` | switches frames between links by switch label |
 | `router` | frame dispatch, routing, pings (`ping*.go`: hello with the session key exchange, announcements, pong, errors), TUN traffic, connection policy |
@@ -48,13 +49,14 @@ development tools; `scripts/` holds the shell scripts that CI and the `Justfile`
 
 | Command | What it does |
 |---|---|
-| `just check` | Everything CI runs: lint (including the format check), vet, tests with race detector and coverage floor, vulnerability scan, module checks, release build |
+| `just check` | Everything CI runs: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release build |
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
 | `just lint` | golangci-lint, in the version pinned in `tools/go.mod`, on the code changed since `new-from-rev` |
 | `just lint-all` | Every lint finding, also in older code |
 | `just vet` | go vet on the whole tree, for Linux and Windows |
 | `just cover` | Tests with the race detector; fails below the coverage floor in `scripts/coverage.sh` |
+| `just fuzz` | Every fuzz target for 10s (`FUZZTIME=1m just fuzz` for longer) |
 | `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod`, for Linux and Windows |
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
 | `just release` | The binaries for every supported platform, into `cmd/mycoria/dist` |
@@ -136,7 +138,7 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 
 Other nodes run older releases, and routers keep their config and state across updates.
 
-- **Wire formats are frozen once released**: the frame layout (`frame/frame_v1.go`), message
+- **Wire formats are frozen once released**: the frame layout (`frame/frame_v2.go`), message
   type numbers, link frames, peering messages, the ping header and bodies, announcements with
   their attachments and signature contexts, the session key exchange and its key derivation,
   and the derivation of addresses from keys. A change gets a new version — a frame or link
@@ -171,7 +173,7 @@ Other nodes run older releases, and routers keep their config and state across u
   - pin the new format with a known-answer test;
   - test that a router with the old format and one with the new work together, or fail as the
     transition intends;
-  - update the layout comments, such as the ones in `frame/frame_v1.go` and `router/ping.go`.
+  - update the layout comments, such as the ones in `frame/frame_v2.go` and `router/ping.go`.
 - **Errors:** conditions that callers check are sentinel errors; add detail by wrapping,
   `fmt.Errorf("%w: …", ErrX)`. Never drop an error silently. When a call cannot fail
   (`crypto/rand.Read`, writing to a hash), say so in a comment where its error is ignored.
@@ -203,15 +205,20 @@ Other nodes run older releases, and routers keep their config and state across u
   gets a test that feeds it the attack: the short frame, the forged signature, the unknown
   hash name, the replay.
 - Use table-driven subtests, and call `t.Parallel()` in every test and subtest that does not
-  change process-wide state. Tests need no root, no network and no TUN device: peering tests
-  connect through pipes (`NewConnectedPipeStacks`).
+  change process-wide state. A table whose cases are steps in order on one shared object,
+  such as a replay window, a session pair or a builder whose pool the test checks, stays a
+  plain loop: running such steps as parallel subtests would make them race or test nothing.
+  Its test's doc comment says so, e.g. "The steps run in order on one session." Tests need
+  no root, no network and no TUN device: peering tests connect through pipes
+  (`NewConnectedPipeStacks`).
 - New tests use only the standard library's `testing` package; the older tests that use
   testify's `assert` move to it when they change.
 - A test's doc comment states the invariant it guards and the failure it prevents, in the
   present tense — not the story of the bug that led to it.
 - New code that parses input from other nodes gets a fuzz target; a crash saves its input
   under the package's `testdata/fuzz/`: fix the bug and commit that file, so that it stays a
-  regression test.
+  regression test. In CI, the input is in the run's `fuzz-crashers` artifact, whose root is the
+  repository's: `gh run download <run-id> -n fuzz-crashers -D .` puts it in place.
 - CI fails when total coverage drops below the floor in `scripts/coverage.sh`. Raise the floor
   when coverage rises; never lower it to make a change pass.
 

@@ -87,17 +87,9 @@ For changes to `go.mod`, `go.sum`, `tools/`, `.github/`, `.golangci.yml`, `scrip
   linter, moving `new-from-rev` forward, or dropping a CI step or flag; the coverage floor is
   never lowered to make a change pass. CI stays green when a check is weakened, so only the
   review can catch it.
-- **Claude Code settings** in `.claude/` and `.mcp.json`:
-  - A skill that reads text written by outsiders, such as PR comments or release notes,
-    pre-approves (`allowed-tools`) only `Read`, `Grep`, `Glob`, `AskUserQuestion` and exact
-    commands whose arguments that text cannot change: no `Edit`, `Write` or `Skill`, and no
-    prefix rule (`:*`). Text from curated sources, such as the Go vulnerability database that
-    `govulncheck` quotes or an RFC from its publisher, does not count as outsiders' text.
-  - A prefix rule such as `Bash(go test:*)` also approves `go test -exec <program>`: a skill
-    that needs one says which flags to use, and only the user can start it.
-  - Any other Claude Code configuration, such as `.claude/settings.json`, a subagent in
-    `.claude/agents/`, `.mcp.json` or `hooks` in a skill, needs the maintainer's approval
-    (`AGENTS.md`, _Compatibility_): it applies to every session.
+- **Claude Code settings:** Claude Code configuration other than skills, such as
+  `.claude/settings.json`, a subagent in `.claude/agents/`, `.mcp.json` or `hooks` in a skill,
+  needs the maintainer's approval (`AGENTS.md`, _Compatibility_): it applies to every session.
 
 ## Reporting findings
 

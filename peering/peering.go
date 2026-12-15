@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
@@ -14,6 +15,14 @@ import (
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/tun"
 )
+
+// defaultSetupTimeout bounds a link's setup; see handleSetupMessages.
+const defaultSetupTimeout = 30 * time.Second
+
+// minTriggerUptime is how long the last link must have been up for its loss
+// to trigger peering at once; see RemoveLink. Uptime counts from when the
+// link's connection opened, handshake included.
+const minTriggerUptime = 10 * time.Second
 
 // Peering is a peering manager.
 type Peering struct {
@@ -24,7 +33,13 @@ type Peering struct {
 
 	links        map[netip.Addr]Link
 	linksByLabel map[m.SwitchLabel]Link
+	handshakes   map[netip.Addr]struct{} // Routers with a handshake in progress; see startHandshake.
 	linksLock    sync.RWMutex
+
+	// setupTimeout is defaultSetupTimeout, or shorter in tests.
+	setupTimeout time.Duration
+	// setups bounds the inbound link setups.
+	setups *setupLimits
 
 	listeners     map[string]Listener
 	listenersLock sync.RWMutex
@@ -57,6 +72,9 @@ func New(instance instance, frameHandler chan frame.Frame) *Peering {
 		triggerPeering: make(chan struct{}, 1),
 		links:          make(map[netip.Addr]Link),
 		linksByLabel:   make(map[m.SwitchLabel]Link),
+		handshakes:     make(map[netip.Addr]struct{}),
+		setupTimeout:   defaultSetupTimeout,
+		setups:         newSetupLimits(),
 		listeners:      make(map[string]Listener),
 		protocols:      make(map[string]Protocol),
 	}
@@ -147,10 +165,18 @@ func (p *Peering) GetLinks() []Link {
 	return list
 }
 
-// AddLink adds the link to the peering list.
+// AddLink adds the link to the peering list. It returns ErrAlreadyLinked,
+// and leaves the listed link alone, if another link to the same peer is
+// listed: a router keeps one link per peer. startHandshake already refuses a
+// handshake with a listed peer, so this guards that rule rather than
+// enforcing it.
 func (p *Peering) AddLink(link Link) error {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()
+
+	if listed := p.links[link.Peer()]; listed != nil && listed != link {
+		return ErrAlreadyLinked
+	}
 
 	_, err := p.instance.RoutingTable().AddRoute(m.RoutingTableEntry{
 		DstIP:   link.Peer(),
@@ -163,7 +189,57 @@ func (p *Peering) AddLink(link Link) error {
 
 	p.links[link.Peer()] = link
 	p.linksByLabel[link.SwitchLabel()] = link
+	p.instance.State().LinkUp(link.Peer())
 	return nil
+}
+
+// HandshakeInProgress returns whether a peering handshake with the router is
+// in progress; see startHandshake. From its step 2 on, the handshake sets up
+// keys with the key exchange of the router's session, which nothing else
+// should change until the handshake ends. It is safe for concurrent use, but
+// its answer can change as soon as it returns: a handshake that starts right
+// after it returned false can still meet what the caller does next.
+func (p *Peering) HandshakeInProgress(router netip.Addr) bool {
+	p.linksLock.RLock()
+	defer p.linksLock.RUnlock()
+
+	_, ok := p.handshakes[router]
+	return ok
+}
+
+// startHandshake reserves the router for one handshake, until endHandshake
+// releases it. Two handshakes with one router, as when two routers dial each
+// other at the same time, would share the key exchange of the router's
+// session and could end with session keys that differ between the two
+// routers. startHandshake returns ErrHandshakeInProgress while another
+// handshake with the router runs, and an error that wraps ErrAlreadyLinked
+// and names the router while a link to it is listed. Call it only once the
+// router has signed this connection's challenge, opposite this router, so
+// that relaying the router's frames reserves it only for an attacker that one
+// of the two routers dialled, which could relay a link between them as well.
+// While a handshake that such an attacker stalls runs, until the setup
+// deadline ends it, the two routers also ignore each other's hellos; see
+// HandshakeInProgress.
+func (p *Peering) startHandshake(router netip.Addr) error {
+	p.linksLock.Lock()
+	defer p.linksLock.Unlock()
+
+	if p.links[router] != nil {
+		return &alreadyLinkedError{router: router}
+	}
+	if _, ok := p.handshakes[router]; ok {
+		return ErrHandshakeInProgress
+	}
+	p.handshakes[router] = struct{}{}
+	return nil
+}
+
+// endHandshake releases the router that startHandshake reserved.
+func (p *Peering) endHandshake(router netip.Addr) {
+	p.linksLock.Lock()
+	defer p.linksLock.Unlock()
+
+	delete(p.handshakes, router)
 }
 
 // RemoveLink removes the link from the peering list.
@@ -172,13 +248,29 @@ func (p *Peering) RemoveLink(link Link) {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()
 
-	delete(p.links, link.Peer())
-	delete(p.linksByLabel, link.SwitchLabel())
-	p.instance.RoutingTable().RemoveNextHop(link.Peer())
+	// Only the listed link removes its peer: a link that AddLink refused,
+	// or whose setup failed after its peer was known, leaves the peer, its
+	// route, its pin and a label that it shares with the listed link alone.
+	if p.links[link.Peer()] == link {
+		delete(p.links, link.Peer())
+		p.instance.RoutingTable().RemoveNextHop(link.Peer())
+		// The router table holds one former peer per source that the setup
+		// limits count, so that a source cannot get a new network for each
+		// setup.
+		p.instance.State().LinkDown(link.Peer(), sourcePrefix(link.RemoteAddr()))
 
-	// If we reach zero links, trigger peering.
-	if len(p.links) == 0 && !p.mgr.IsDone() {
-		p.TriggerPeering()
+		// If we lost the last link, trigger peering, but only for a link that
+		// was up for minTriggerUptime. A link whose setup failed was never
+		// listed and triggers nothing either. Both are dialled again on the
+		// connect schedule, not at once, so that a router that fails each
+		// handshake, or completes it and closes the link, is not dialled in a
+		// tight loop.
+		if len(p.links) == 0 && link.Uptime() >= minTriggerUptime && !p.mgr.IsDone() {
+			p.TriggerPeering()
+		}
+	}
+	if p.linksByLabel[link.SwitchLabel()] == link {
+		delete(p.linksByLabel, link.SwitchLabel())
 	}
 }
 
@@ -297,8 +389,8 @@ func (p *Peering) closeAllListeners() {
 }
 
 func (p *Peering) copyLinksWithLocking() map[netip.Addr]Link {
-	p.listenersLock.Lock()
-	defer p.listenersLock.Unlock()
+	p.linksLock.RLock()
+	defer p.linksLock.RUnlock()
 
 	return maps.Clone[map[netip.Addr]Link, netip.Addr, Link](p.links)
 }

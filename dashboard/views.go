@@ -8,7 +8,7 @@ import (
 	"runtime/debug"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/peering"
@@ -122,7 +122,8 @@ func (d *Dashboard) discoverPage(w http.ResponseWriter, r *http.Request) {
 		},
 		1024, // TODO: Unlimited? Paginated?
 	)
-	if err := d.instance.Storage().QueryRouters(q); err != nil {
+	err := d.instance.State().QueryRouters(q)
+	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to query router: %s", err), http.StatusInternalServerError)
 		return
 	}

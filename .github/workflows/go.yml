@@ -42,10 +42,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
+          # The go line in go.mod names the patch release that every job
+          # installs, so that lint and the tests see the Go release that
+          # builds releases.
           go-version-file: go.mod
-          # Take the latest patch release, not the runner's cached one, so
-          # that lint and the tests see the Go release that builds releases.
-          check-latest: true
           cache: true
           cache-dependency-path: |
             go.sum
@@ -102,6 +102,26 @@ jobs:
         if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
         run: sh scripts/coverage.sh
 
+      # Briefly fuzz every fuzz target, with the same loop as `just fuzz`.
+      - name: Run fuzz smoke test
+        id: fuzz
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
+        run: sh scripts/fuzz.sh
+
+      # A crash saves its input under the package's testdata/fuzz/, which the
+      # log does not show. Keep it, so that it can be committed as a
+      # regression test. The fuzz targets are public, so the input tells an
+      # attacker little that a short fuzz run of their own would not; keep it
+      # no longer than needed.
+      - name: Upload the inputs of fuzz crashes
+        if: ${{ failure() && steps.fuzz.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers
+          path: "**/testdata/fuzz/"
+          if-no-files-found: ignore
+          retention-days: 14
+
   supply-chain:
     name: Supply chain
     runs-on: ubuntu-latest
@@ -116,10 +136,9 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
+          # The patch release in go.mod's go line, as in every job, so that
+          # govulncheck sees the Go release that builds releases.
           go-version-file: go.mod
-          # Take the latest patch release, not the runner's cached one, so
-          # that govulncheck sees the Go release that builds releases.
-          check-latest: true
           # No cache: the jobs would share one cache key, and this job, which
           # finishes first, would save a cache without the golangci-lint and
           # test builds that the lint job needs.
@@ -152,7 +171,6 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          check-latest: true
           # No cache, for the same reason as in the supply chain job.
           cache: false
 
@@ -183,7 +201,6 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          check-latest: true
           # No cache, so that a release is built only from modules that were
           # downloaded and checked against go.sum in this job.
           cache: false
@@ -194,7 +211,7 @@ jobs:
           cmd/mycoria/dist/mycoria_linux_amd64 version
 
       - name: Publish the draft release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           fail_on_unmatched_files: true
