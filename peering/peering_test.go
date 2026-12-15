@@ -639,6 +639,71 @@ func TestRemoveLinkTriggersPeering(t *testing.T) {
 	}
 }
 
+// remoteAddrConn is a net.Conn with the remote address addr, so that a link
+// over a pipe has the remote address of a network connection.
+type remoteAddrConn struct {
+	net.Conn
+
+	addr net.Addr
+}
+
+// RemoteAddr returns addr.
+func (c remoteAddrConn) RemoteAddr() net.Addr { return c.addr }
+
+// TestRemoveLinkHoldsOneFormerPeerPerSource checks that removing a listed link
+// holds its peer as a former peer of the link's source, an IPv4 address or an
+// IPv6 /48, so that the router table holds only the latest former peer of
+// each source, and the former peers of other sources stay held. The steps run
+// in order on one Peering.
+func TestRemoveLinkHoldsOneFormerPeerPerSource(t *testing.T) {
+	t.Parallel()
+
+	i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(i, nil)
+	// formerPeerHeld returns whether the router table holds the router as a
+	// former peer: of the holds that these routers can have, only that one
+	// lasts a day.
+	formerPeerHeld := func(router netip.Addr) bool {
+		return i.State().ReplayInfo(router).KeepUntil.After(time.Now().Add(24 * time.Hour))
+	}
+
+	steps := []struct {
+		peer   netip.Addr
+		remote string
+	}{
+		{netip.MustParseAddr("fd00::1"), "192.0.2.1:1001"},
+		{netip.MustParseAddr("fd00::2"), "192.0.2.1:1002"},
+		{netip.MustParseAddr("fd00::3"), "198.51.100.1:1001"},
+		{netip.MustParseAddr("fd00::4"), "[2001:db8:1:1::1]:1001"},
+		{netip.MustParseAddr("fd00::5"), "[2001:db8:1:2::1]:1001"},
+		{netip.MustParseAddr("fd00::6"), "[2001:db8:2::1]:1001"},
+	}
+	for n, step := range steps {
+		err := i.State().AddRouter(&m.PublicAddress{IP: step.peer, Type: crop.KeyPairTypeEd25519}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := testLink(t, p, step.peer, m.SwitchLabel(n+1), true)
+		link.conn = remoteAddrConn{Conn: link.conn, addr: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(step.remote))}
+		err = p.AddLink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.RemoveLink(link)
+		if !formerPeerHeld(step.peer) {
+			t.Fatalf("%s from %s not held after its link was removed", step.peer, step.remote)
+		}
+	}
+
+	// fd00::1 and fd00::4 had the source of a later former peer.
+	for _, step := range steps {
+		want := step.peer != netip.MustParseAddr("fd00::1") && step.peer != netip.MustParseAddr("fd00::4")
+		if formerPeerHeld(step.peer) != want {
+			t.Errorf("%s from %s: held %v, want %v", step.peer, step.remote, !want, want)
+		}
+	}
+}
+
 // TestSetupErrorLevel checks that a setup refused because the router is
 // linked, or because a handshake with it is in progress, is logged at Debug,
 // as it is normal when two routers dial each other, and any other failure at
