@@ -62,7 +62,7 @@ type sessionClass struct {
 // Sealer seals the frames of a class with its session cipher: see
 // crop.SessionCipher for Overhead and Seal. It records the highest sequence
 // number that it sealed, against which the session checks the router's
-// acknowledgements; see AckBehind.
+// acknowledgements; see OpenAcked.
 type Sealer interface {
 	Overhead() int
 	Seal(dst, plaintext, additionalData []byte) (sealed []byte, seq uint64, err error)
@@ -576,25 +576,6 @@ func (s *EncryptionSession) Out(prio bool) (sealer Sealer, ack uint64, recvRate 
 	return class, ack, recvRate, nil
 }
 
-// AckBehind records the router's acknowledgement of the priority or the
-// regular frames, ack, and returns whether the highest one lags more than
-// ackLagLimit, half a crop key period, behind the highest sequence number
-// sealed in the class: close to where the router can no longer open them, as
-// a receiver that missed a whole key period of frames in a row, as through a
-// one-way outage, never opens again. It compares the highest ack, as a frame
-// that opens late, up to 64 behind, carries an older one. The ack must come
-// from a frame that opened, so that no one but the router can make the
-// session give up its keys through an ack.
-func (s *EncryptionSession) AckBehind(prio bool, ack uint64) bool {
-	class := s.class(prio)
-	if class == nil {
-		return false
-	}
-	raiseTo(&class.acked, ack)
-	acked, sealed := class.acked.Load(), class.sealed.Load()
-	return sealed > acked && sealed-acked > ackLagLimit
-}
-
 // Open authenticates and decrypts a sealed message from the router with the
 // session cipher of the priority or the regular frames, and returns its
 // plaintext: see crop.SessionCipher.Open for dst, sealed and additionalData.
@@ -609,22 +590,50 @@ func (s *EncryptionSession) AckBehind(prio bool, ack uint64) bool {
 // ErrKeysDoNotOpen, as the router then seals with other keys, such as those
 // of a key exchange that crossed this one.
 func (s *EncryptionSession) Open(prio bool, dst, sealed, additionalData []byte) ([]byte, error) {
+	plaintext, _, err := s.open(prio, dst, sealed, additionalData)
+	return plaintext, err
+}
+
+// OpenAcked is Open for a message that carries the router's acknowledgement
+// of the class's frames, ack. Once the message opened, it records the ack and
+// returns whether the highest one lags more than ackLagLimit, half a crop key
+// period, behind the highest sequence number sealed in the class: close to
+// where the router can no longer open them, as a receiver that missed a whole
+// key period of frames in a row, as through a one-way outage, never opens
+// again. It compares the highest ack, as a frame that opens late, up to 64
+// behind, carries an older one. It takes the ack only from a message that
+// opened, so that no one but the router can make the session give up its keys
+// through an ack, and records it with the cipher that opened the message, so
+// that an ack never counts for the keys of a key exchange that replaced them
+// meanwhile, whose numbers start again.
+func (s *EncryptionSession) OpenAcked(prio bool, dst, sealed, additionalData []byte, ack uint64) (plaintext []byte, ackBehind bool, err error) {
+	plaintext, class, err := s.open(prio, dst, sealed, additionalData)
+	if err != nil {
+		return nil, false, err
+	}
+	raiseTo(&class.acked, ack)
+	acked, sealedSeq := class.acked.Load(), class.sealed.Load()
+	return plaintext, sealedSeq > acked && sealedSeq-acked > ackLagLimit, nil
+}
+
+// open is Open, and returns the class whose cipher opened the message.
+func (s *EncryptionSession) open(prio bool, dst, sealed, additionalData []byte) ([]byte, *sessionClass, error) {
 	class := s.class(prio)
 	if class == nil {
-		return nil, ErrEncryptionNotSetUp
+		return nil, nil, ErrEncryptionNotSetUp
 	}
 	plaintext, seq, err := class.cipher.Open(dst, sealed, additionalData)
 	if err != nil {
 		if class.keys.failed(time.Now()) {
-			return nil, fmt.Errorf("%w: %w", ErrKeysDoNotOpen, err)
+			return nil, nil, fmt.Errorf("%w: %w", ErrKeysDoNotOpen, err)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	if !class.keys.opened.Load() {
 		class.keys.opened.Store(true)
 	}
 	class.recv.record(seq)
-	return plaintext, nil
+	return plaintext, class, nil
 }
 
 // fullReceived is the record of a receive tracker that misses nothing.

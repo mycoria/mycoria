@@ -87,7 +87,7 @@ func FuzzParseFrame(f *testing.F) {
 			t.Fatalf("parsed a %T", fr)
 		}
 		if v2.MessageType().IsEncrypted() {
-			_ = v2.open(opener, v2.MessageType().Class() == MessageClassPriorityEncrypted)
+			_, _ = v2.open(opener, v2.MessageType().Class() == MessageClassPriorityEncrypted)
 			_ = v2.MessageData()
 		} else {
 			_ = v2.Verify(pubKey)

@@ -713,14 +713,15 @@ func TestOpenReportsKeysThatDoNotOpen(t *testing.T) {
 	}
 }
 
-// TestAckBehind checks that a session takes the router as soon unable to
-// open the frames of a class once the highest ack the router sent lags more
-// than ackLagLimit behind the highest sequence number sealed in it, and not
-// before, also when a late frame brings an older ack; and that the sealer
-// records the highest number also when frames are sealed concurrently, so
-// that a router gets new keys before it misses a whole key period and one
-// that keeps up never loses them.
-func TestAckBehind(t *testing.T) {
+// TestOpenAcked checks that a session takes the router as soon unable to
+// open the frames of a class once the highest ack the router sent on a
+// message that opened lags more than ackLagLimit behind the highest sequence
+// number sealed in it, and not before, also when a late frame brings an older
+// ack; and that the sealer records the highest number also when frames are
+// sealed concurrently, so that a router gets new keys before it misses a
+// whole key period and one that keeps up never loses them. A message that
+// does not open records no ack.
+func TestOpenAcked(t *testing.T) {
 	t.Parallel()
 
 	client, server := newSessionPair()
@@ -769,17 +770,34 @@ func TestAckBehind(t *testing.T) {
 				t.Fatal(err)
 			}
 			(&EncryptionSessionTestHelper{EncryptionSession: client}).SetHighestSealed(false, ackLagLimit+10)
+			sealer, _, _, err := server.Out(tt.prio)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var got bool
 			for _, ack := range tt.acks {
-				got = client.AckBehind(tt.prio, ack)
+				sealed, _, err := sealer.Seal(nil, testData, testAdditionalData)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// A forged message records no ack, which would hide the lag.
+				_, behind, err := client.OpenAcked(tt.prio, nil, sealed[:len(sealed)-1], testAdditionalData, ^uint64(0))
+				if err == nil || behind {
+					t.Fatalf("%s: forged message opened: %v, behind %v", tt.name, err, behind)
+				}
+				_, got, err = client.OpenAcked(tt.prio, nil, sealed, testAdditionalData, ack)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if got != tt.want {
 				t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
 			}
 		})
 	}
-	if sessionOfA().AckBehind(false, 0) {
-		t.Error("a session without keys takes an ack as behind")
+	_, behind, err := sessionOfA().OpenAcked(false, nil, []byte("sealed"), nil, 0)
+	if !errors.Is(err, ErrEncryptionNotSetUp) || behind {
+		t.Errorf("a session without keys: %v, behind %v", err, behind)
 	}
 }
 

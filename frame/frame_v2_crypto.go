@@ -62,7 +62,7 @@ func (f *FrameV2) Seal(s *state.Session) error {
 // frame that fails to unseal is unusable, as its sealed message may be
 // cleared: drop it. When a sealed frame's ack lags so far behind the frames
 // sealed in its class that the router may soon open none of them, it drops
-// the session's keys; see state.EncryptionSession.AckBehind. So it does when
+// the session's keys; see state.EncryptionSession.OpenAcked. So it does when
 // frames keep failing to open under keys that never opened one; see
 // state.ErrKeysDoNotOpen.
 func (f *FrameV2) Unseal(s *state.Session) error {
@@ -81,7 +81,7 @@ func (f *FrameV2) Unseal(s *state.Session) error {
 	case MessageClassPriorityEncrypted, MessageClassEncrypted:
 		prio := class == MessageClassPriorityEncrypted
 		enc := s.Encryption()
-		err := f.open(enc, prio)
+		ackBehind, err := f.open(enc, prio)
 		if err != nil {
 			// Frames that keep failing to open under keys that never opened
 			// one show that the router seals with other keys: drop them, so
@@ -98,7 +98,7 @@ func (f *FrameV2) Unseal(s *state.Session) error {
 		// the class that the router may soon open none of it, drop the keys,
 		// so that the next frame to the router sets up new ones. The frame
 		// itself opened.
-		if enc.AckBehind(prio, f.Ack()) {
+		if ackBehind {
 			s.DropEncryptionSession(enc)
 		}
 		return nil
@@ -279,30 +279,32 @@ func (f *FrameV2) seal(enc *state.EncryptionSession, prio bool) error {
 
 // open decrypts and authenticates the sealed message of the frame in place,
 // with the session cipher of its class; see seal. Its plaintext then becomes
-// the message data. The session rejects a replayed frame. A frame that fails
-// to open is unusable, as its sealed message may be cleared: drop it.
-func (f *FrameV2) open(enc *state.EncryptionSession, prio bool) error {
+// the message data. The session rejects a replayed frame, and records the
+// frame's ack: open returns whether it lags; see
+// state.EncryptionSession.OpenAcked. A frame that fails to open is unusable,
+// as its sealed message may be cleared: drop it.
+func (f *FrameV2) open(enc *state.EncryptionSession, prio bool) (ackBehind bool, err error) {
 	if !f.sealed {
-		return errNotSealed
+		return false, errNotSealed
 	}
 
 	h := f.messageIndex
 	done := f.putFieldsIntoCryptoState()
 	// Open into the sealed message, and never past it, so that the
 	// appendix stays as it is.
-	plaintext, err := enc.Open(prio, f.data[h+frameV2SeqSize:h+frameV2SeqSize:f.dataEnd], f.data[h:f.dataEnd], f.data[:h])
+	plaintext, ackBehind, err := enc.OpenAcked(prio, f.data[h+frameV2SeqSize:h+frameV2SeqSize:f.dataEnd], f.data[h:f.dataEnd], f.data[:h], f.Ack())
 	done()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(plaintext) > 0 && &plaintext[0] != &f.data[h+frameV2SeqSize] {
-		return errors.New("message was not opened in place")
+		return false, errors.New("message was not opened in place")
 	}
 
 	f.dataStart = h + frameV2SeqSize
 	f.dataEnd = f.dataStart + len(plaintext)
 	f.sealed = false
-	return nil
+	return ackBehind, nil
 }
 
 // checkRoom checks that the frame can grow to end, and keep the margin after
