@@ -6,7 +6,10 @@
 # give the same binary wherever it is built. -trimpath keeps the paths of the
 # build machine out of it, and the build time is the time of the commit, not
 # of the build. The build source is MYCORIA_BUILD_SOURCE if it is set, as CI
-# sets it to the repository that it builds, else the URL of the remote origin.
+# sets it to the repository that it builds, else the URL of the remote origin,
+# or of the first remote if there is no origin, without the user name and
+# password that it may hold: the binary must not carry the credentials of
+# whoever built it.
 set -eo pipefail
 
 # Get version.
@@ -16,7 +19,11 @@ test -n "$DEV_VERSION" && VERSION="${DEV_VERSION}_dev_build"
 test -z "$VERSION" && VERSION="dev_build"
 BUILD_SOURCE="${MYCORIA_BUILD_SOURCE:-}"
 if [ -z "$BUILD_SOURCE" ]; then
-	BUILD_SOURCE="$(git remote get-url origin 2>/dev/null)" || true
+	REMOTE=origin
+	if ! git remote get-url origin >/dev/null 2>&1; then
+		REMOTE="$(git remote 2>/dev/null | head -n 1)" || true
+	fi
+	BUILD_SOURCE="$(git remote get-url "$REMOTE" 2>/dev/null | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#')" || true
 fi
 BUILD_SOURCE="${BUILD_SOURCE:-unknown}"
 BUILD_TIME="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || true
