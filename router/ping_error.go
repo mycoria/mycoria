@@ -188,7 +188,10 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 	// Handle depending on error code.
 	switch errCode(hdr.PingCode) {
 	case pingCodeErrorGeneric:
-		w.Warn(
+		// Log at Debug, as the other errors: no router sends generic errors,
+		// and any router can send them as fast as it likes, each with a text
+		// of up to a frame, which would fill the log at the default level.
+		w.Debug(
 			"received generic error ping",
 			"router", f.SrcIP(),
 			"err", m.SafeString(string(data)),

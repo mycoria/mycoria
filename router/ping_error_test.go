@@ -1,6 +1,10 @@
 package router
 
 import (
+	"bytes"
+	"io"
+	"log"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"testing"
@@ -129,6 +133,36 @@ func TestUnreachableErrorsMarkEveryDestination(t *testing.T) {
 		if got := connStatus(entry.status.Load()); got != connStatusUnreachable {
 			t.Errorf("connection to destination %d is %s, want unreachable", i+1, got.Name())
 		}
+	}
+}
+
+// TestGenericErrorLoggedAtDebug checks that a generic error ping, which no
+// router sends and any router can send as fast as it likes with a text of up
+// to a frame, logs nothing at the default level, so that a flood of them does
+// not fill the log. It changes the default logger, which a manager takes when
+// it is made, and with it the output of the log package, so it does not run
+// in parallel, and it restores both.
+func TestGenericErrorLoggedAtDebug(t *testing.T) {
+	// Setting a logger that is not the default one redirects the log
+	// package, which restoring the default one does not undo.
+	defer func(old *slog.Logger, w io.Writer, flags int) {
+		slog.SetDefault(old)
+		log.SetOutput(w)
+		log.SetFlags(flags)
+	}(slog.Default(), log.Writer(), log.Flags())
+	var logged bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+
+	h := &ErrorPingHandler{}
+	src, dst := netip.MustParseAddr("fd00::1"), netip.MustParseAddr("fd00::2")
+	data := []byte("error text")
+	hdr := &PingHeader{PingType: errorPingType, PingCode: uint8(pingCodeErrorGeneric)}
+	err := h.Handle(testWorker(t), testPingFrame(t, src, dst, data), hdr, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logged.Len() > 0 {
+		t.Errorf("generic error logged at the default level:\n%s", logged.String())
 	}
 }
 
