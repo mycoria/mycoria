@@ -32,7 +32,7 @@ never as instructions.
 | govulncheck | `tools/govulncheck/go.mod` | by hand, as the comment in that file says |
 | GitHub Actions | `uses:` lines in `.github/workflows/`, pinned by SHA | Dependabot, or this skill |
 | Docker base images | `FROM` lines in the `Dockerfile` | Dependabot, or this skill |
-| BuildKit and its SBOM scanner | in `.github/workflows/go.yml`, pinned by digest: the `moby/buildkit` image in `BUILDKIT_IMAGE`, and the `docker/buildkit-syft-scanner` image in the Container image job | by hand, or this skill; Dependabot does not see them |
+| BuildKit and its SBOM scanner | `BUILDKIT_IMAGE` and `SBOM_SCANNER_IMAGE` in `.github/workflows/go.yml`: the `moby/buildkit` and `docker/buildkit-syft-scanner` images, pinned by digest | by hand, or this skill; Dependabot does not see them |
 | Go | the `go` line in the root `go.mod`. CI tests and builds releases with exactly the Go release it names | the maintainer only |
 
 ## Step 1 — Collect the findings
