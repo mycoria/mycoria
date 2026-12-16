@@ -1,16 +1,60 @@
 #!/bin/bash
+# Builds mycoria with the version, build source and build time that
+# `mycoria version` reports; the arguments go to `go build`, such as -o.
+#
+# The build is reproducible: one commit, Go release, version and build source
+# give the same binary wherever it is built. -trimpath keeps the paths of the
+# build machine out of it, and the build time is the time of the commit, not
+# of the build. Go also records the module's version, which it takes from the
+# version tags of the commit, so those are an input too: see "Verifying a
+# Download" in the README.
 set -eo pipefail
 
-# Get version.
-VERSION="$(git tag --points-at)" || true
-test -z "$VERSION" && DEV_VERSION="$(git describe --tags --first-parent --abbrev=0)" || true
-test -n "$DEV_VERSION" && VERSION="${DEV_VERSION}_dev_build"
-test -z "$VERSION" && VERSION="dev_build"
-BUILD_SOURCE=$( ( git remote -v | cut -f2 | cut -d" " -f1 | head -n 1 ) || echo "unknown" )
-BUILD_TIME=$(date -u "+%Y-%m-%dT%H:%M:%SZ" || echo "unknown")
+# Get version: MYCORIA_VERSION if it is set, as CI sets it to the tag that it
+# releases; else the one version tag on HEAD that git describe picks; else the
+# latest tag, as a dev build; else a dev build. Underscores print as spaces.
+VERSION="${MYCORIA_VERSION:-}"
+if [ -z "$VERSION" ]; then
+	VERSION="$(git describe --tags --exact-match --match 'v*' 2>/dev/null)" || true
+fi
+if [ -z "$VERSION" ]; then
+	VERSION="$(git describe --tags --first-parent --abbrev=0 2>/dev/null)" || true
+	VERSION="${VERSION:+${VERSION}_dev_build}"
+fi
+VERSION="${VERSION:-dev_build}"
+# Get build source: MYCORIA_BUILD_SOURCE if it is set, as CI sets it to the
+# repository that it builds; else the URL of the remote origin, or of the first
+# remote if there is no origin, without the user name and password that it may
+# hold: the binary must not carry the credentials of whoever built it.
+BUILD_SOURCE="${MYCORIA_BUILD_SOURCE:-}"
+if [ -z "$BUILD_SOURCE" ]; then
+	REMOTE=origin
+	if ! git remote get-url origin >/dev/null 2>&1; then
+		REMOTE="$(git remote 2>/dev/null | head -n 1)" || true
+	fi
+	BUILD_SOURCE="$(git remote get-url "$REMOTE" 2>/dev/null | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#')" || true
+fi
+BUILD_SOURCE="${BUILD_SOURCE:-unknown}"
+BUILD_TIME="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || true
+BUILD_TIME="${BUILD_TIME:-unknown}"
 
-LDFLAGS="-X main.Version=${VERSION} -X main.BuildSource=${BUILD_SOURCE} -X main.BuildTime=${BUILD_TIME}"
+# The values go into the linker flags, which whitespace or a quote in one would
+# split into other flags.
+for value in "$VERSION" "$BUILD_SOURCE" "$BUILD_TIME"; do
+	case "$value" in
+	*[[:space:]\"\']*)
+		echo "build: \"$value\" holds whitespace or a quote, which the linker flags cannot take" >&2
+		exit 1
+		;;
+	esac
+done
+
+# -s leaves out the symbol table and the debug information: a third of the
+# binary's size, and half of its compressed size. Stack traces keep their
+# function names and lines, which come from the Go runtime's own table. A
+# debugger needs the debug information, so build with go build or dlv to debug.
+LDFLAGS="-s -X main.Version=${VERSION} -X main.BuildSource=${BUILD_SOURCE} -X main.BuildTime=${BUILD_TIME}"
 
 # Build.
 export CGO_ENABLED=0
-go build -ldflags "$LDFLAGS" "$@"
+go build -trimpath -ldflags "$LDFLAGS" "$@"

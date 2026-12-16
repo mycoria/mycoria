@@ -1,9 +1,5 @@
-# Binaries
-cmd/mycoria/mycoria*
-
-# Test Data
-testdata
-
-# Release Builds
-cmd/mycoria/dist
-
+# The image packs the Linux release binaries and nothing else of the
+# repository, see the Dockerfile. Keeping the rest out of the build context
+# also keeps out local files that hold private keys, such as /testdata.
+*
+!cmd/mycoria/dist/mycoria_linux_*
