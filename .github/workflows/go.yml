@@ -247,13 +247,11 @@ jobs:
           path: cmd/mycoria/dist/
           if-no-files-found: error
 
-  # Publishes the release files of a version tag, as scripts/publish-release.sh
-  # describes: into a new draft release with the notes that GitHub generates,
-  # or into the release that the maintainer made for the tag, even a published
-  # one, whose notes it leaves alone. It is the only job that may write to the
-  # repository, so it only builds and uploads, and it runs only once every
-  # other job has passed. Two runs for one tag, such as a re-run while the
-  # first still runs, take turns, as both could find no release and create one.
+  # Publishes the release files of a version tag with
+  # scripts/publish-release.sh, once the lint, supply chain and build jobs have
+  # passed. It is the only job that may write to the repository, so it only
+  # builds and uploads. Two runs for one tag, such as a re-run while the first
+  # still runs, take turns, as both could find no release and create one.
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/')
@@ -327,15 +325,8 @@ jobs:
         run: sh scripts/publish-release.sh
 
   # Publishes the container image of a published release to ghcr.io, with the
-  # binaries that the build job built and the Release job checked, with the
-  # tags that scripts/image-tags.sh chooses: its version, such as 0.6.1, and
-  # the minor version, such as 0.6, and latest if it is the highest published
-  # release of its minor version and of all. If the release is still a draft,
-  # the job fails: publish it, then re-run the job. The image is pushed by its
-  # digest, then attested and signed, and only then tagged. Once its version
-  # has an image, a re-run only moves the tags to that image, which needs
-  # neither the build job's binaries nor a new build. Besides the Release
-  # job, the only job that may write, to the image's package only.
+  # tags that scripts/image-tags.sh chooses; the steps say how. Besides the
+  # Release job, the only job that may write, to the image's package only.
   # The first push creates the package as private: make it public in its
   # settings once, or nobody else can pull the image.
   image:

@@ -6,13 +6,8 @@
 # give the same binary wherever it is built. -trimpath keeps the paths of the
 # build machine out of it, and the build time is the time of the commit, not
 # of the build. Go also records the module's version, which it takes from the
-# version tags of the commit: a commit with two, such as a release candidate
-# that became the release, builds as the higher one, so rebuilding the lower
-# needs a clone without the higher tag. The build source is
-# MYCORIA_BUILD_SOURCE if it is set, as CI sets it to the repository that it
-# builds, else the URL of the remote origin, or of the first remote if there
-# is no origin, without the user name and password that it may hold: the
-# binary must not carry the credentials of whoever built it.
+# version tags of the commit, so those are an input too: see "Verifying a
+# Download" in the README.
 set -eo pipefail
 
 # Get version: MYCORIA_VERSION if it is set, as CI sets it to the tag that it
@@ -27,6 +22,10 @@ if [ -z "$VERSION" ]; then
 	VERSION="${VERSION:+${VERSION}_dev_build}"
 fi
 VERSION="${VERSION:-dev_build}"
+# Get build source: MYCORIA_BUILD_SOURCE if it is set, as CI sets it to the
+# repository that it builds; else the URL of the remote origin, or of the first
+# remote if there is no origin, without the user name and password that it may
+# hold: the binary must not carry the credentials of whoever built it.
 BUILD_SOURCE="${MYCORIA_BUILD_SOURCE:-}"
 if [ -z "$BUILD_SOURCE" ]; then
 	REMOTE=origin
