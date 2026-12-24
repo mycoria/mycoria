@@ -97,7 +97,7 @@ func loadPublicKey(t crop.KeyPairType, key []byte) (crop.KeyPair, error) {
 	if _, ok := SuiteOfKeyPairType(t); !ok {
 		return nil, errUnsupportedKeyType
 	}
-	kp, err := crop.LoadKeyPair(&crop.StoredKey{Type: string(t), Key: key})
+	kp, err := crop.LoadKeyPair(crop.NewStoredKey(string(t), false, key))
 	if err != nil {
 		return nil, fmt.Errorf("load public key: %w", err)
 	}
@@ -488,16 +488,18 @@ func (addr *Address) Store() (AddressStorage, error) {
 	if err != nil {
 		return AddressStorage{}, fmt.Errorf("export private key: %w", err)
 	}
-	defer clear(stored.Key)
+	defer stored.Burn()
 	if !stored.IsPrivate {
 		return AddressStorage{}, errors.New("address has no private key")
 	}
+	privKey := stored.Key()
+	defer clear(privKey)
 	return AddressStorage{
 		IP:         addr.IP.String(),
 		Hash:       addr.Hash,
 		Type:       addr.Type,
 		PublicKey:  hex.EncodeToString(addr.PublicKey),
-		PrivateKey: hex.EncodeToString(stored.Key),
+		PrivateKey: hex.EncodeToString(privKey),
 		Easing:     addr.Easing,
 	}, nil
 }
@@ -584,8 +586,10 @@ func AddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, eas
 	if !stored.IsPrivate {
 		return nil, errors.New("key pair has no private key")
 	}
-	ownKeyPair, err := loadPrivateKey(keyPair.Type(), stored.Key)
-	clear(stored.Key)
+	privKey := stored.Key()
+	stored.Burn()
+	ownKeyPair, err := loadPrivateKey(keyPair.Type(), privKey)
+	clear(privKey)
 	if err != nil {
 		return nil, err
 	}
@@ -668,7 +672,9 @@ func loadPrivateKey(t crop.KeyPairType, key []byte) (crop.KeyPair, error) {
 	if _, ok := SuiteOfKeyPairType(t); !ok {
 		return nil, errUnsupportedKeyType
 	}
-	kp, err := crop.LoadKeyPair(&crop.StoredKey{Type: string(t), IsPrivate: true, Key: key})
+	stored := crop.NewStoredKey(string(t), true, key)
+	defer stored.Burn()
+	kp, err := crop.LoadKeyPair(stored)
 	if err != nil {
 		return nil, fmt.Errorf("load private key: %w", err)
 	}
@@ -685,5 +691,5 @@ func publicKeyData(kp crop.KeyPair) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("export public key: %w", err)
 	}
-	return stored.Key, nil
+	return stored.Key(), nil
 }
