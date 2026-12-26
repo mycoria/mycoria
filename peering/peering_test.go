@@ -579,7 +579,7 @@ func TestCheckConnectRecordsLinkedRouter(t *testing.T) {
 
 	connected := make(map[string]netip.Addr)
 	err = p1.mgr.Do("check connect", func(w *mgr.WorkerCtx) error {
-		p1.checkConnect(w, connected)
+		p1.checkConnect(w, connected, new(autoConnectPosition))
 		return nil
 	})
 	if err != nil {
@@ -1269,6 +1269,189 @@ func noAnswer(p *Peering) (Link, error) {
 		return nil, errors.New("no answer")
 	case <-p.mgr.Ctx().Done():
 		return nil, p.mgr.Ctx().Err()
+	}
+}
+
+// TestRedialHandsOver checks that a router whose link is lost for longer than
+// redialTime is dialled as usual from then on, also in a check that began
+// before: skipping it as one that redialLost dials would leave it out until the
+// next check.
+func TestRedialHandsOver(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		const silent, lost = "192.0.2.1", "192.0.2.2"
+		p := New(getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{
+			Connect: []string{"tcp://" + silent + ":47369", "tcp://" + lost + ":47369"},
+		}})), nil)
+		err := p.AddLink(testLink(t, p, netip.MustParseAddr("fd00::2"), false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var (
+			link *LinkBase
+			up   time.Time
+		)
+		p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+			switch {
+			case u.Domain == silent:
+				return noAnswer(p)
+			case time.Now().Before(up):
+				return nil, errors.New("connection refused")
+			}
+			link = testLink(t, p, netip.MustParseAddr("fd00::1"), true)
+			link.peeringURL = u
+			return link, p.AddLink(link)
+		}, nil))
+		p.mgr.Go("connect", p.connectMgr)
+		defer p.mgr.Cancel()
+
+		// The checks run every minute and dial the silent router for 30 seconds
+		// first. Lose the link so that redialTime ends in the middle of that.
+		time.Sleep(75 * time.Second)
+		synctest.Wait()
+		up = time.Now().Add(redialTime)
+		p.RemoveLink(link)
+		time.Sleep(redialTime + 16*time.Second)
+		synctest.Wait()
+		if p.GetLink(link.Peer()) == nil {
+			t.Error("router not dialled in the check in which redialTime ended")
+		}
+	})
+}
+
+// numbered returns the name with the numbers 1 to n.
+func numbered(name string, n int) []string {
+	list := make([]string, n)
+	for i := range list {
+		list[i] = fmt.Sprintf("%s-%d", name, i+1)
+	}
+	return list
+}
+
+// TestAutoConnectPerRouter checks that a near router that announces 1000 dead
+// addresses, on any number of listeners, has this router dial only a few of
+// them, and holds up neither the bootstrap routers for long nor the near routers
+// after it for good, even if another such router appears that is nearer:
+// otherwise, one announcement could keep a router offline. After the last near
+// router, this router begins with the nearest one again.
+func TestAutoConnectPerRouter(t *testing.T) {
+	t.Parallel()
+
+	const (
+		answers   = "answers"
+		bootstrap = "bootstrap"
+	)
+	for name, test := range map[string]struct {
+		listeners int
+		answer    bool // Whether the dead addresses refuse at once.
+		want      []string
+	}{
+		"no answer": {1, false, []string{
+			"dead-1", "dead-2", bootstrap, "dead-3", "dead-4", bootstrap, "dead-5", "dead-6", bootstrap,
+			"dead-7", "dead-8", bootstrap, "dead-9", "dead-10", bootstrap, answers,
+			"nearer-1", "nearer-2", "nearer-3", "nearer-4",
+		}},
+		"refused": {1, true, slices.Concat(
+			numbered("dead", 10), []string{answers}, numbered("dead", 10),
+		)},
+		"refused on many listeners": {1000, true, slices.Concat(
+			numbered("dead", 10), []string{answers}, numbered("dead", 10),
+		)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				inst := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{
+					AutoConnect: true,
+					Bootstrap:   []string{"tcp://" + bootstrap + ":47369"},
+				}}))
+				dead := addNearRouter(t, inst, 2, "dead")
+				err := inst.State().AddPublicRouterInfo(dead, &m.RouterInfo{
+					IANA:      numbered("dead", 1000),
+					Listeners: slices.Repeat([]string{"tcp:47369"}, test.listeners),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				near := addNearRouter(t, inst, 3, answers)
+
+				p := New(inst, nil)
+				var dialled []string
+				p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+					dialled = append(dialled, u.Domain)
+					switch {
+					case u.Domain == answers:
+						link := testLink(t, p, near, true)
+						return link, p.AddLink(link)
+					case u.Domain == bootstrap && len(dialled) == 3:
+						addNearRouter(t, inst, 1, numbered("nearer", 1000)...)
+					case u.Domain != bootstrap && !test.answer:
+						return noAnswer(p)
+					}
+					return nil, errors.New("connection refused")
+				}, nil))
+				p.mgr.Go("connect", p.connectMgr)
+				defer p.mgr.Cancel()
+
+				time.Sleep(9 * time.Minute)
+				synctest.Wait()
+				if len(dialled) < len(test.want) || !slices.Equal(dialled[:len(test.want)], test.want) {
+					t.Errorf("dialled %q, want first %q", dialled, test.want)
+				}
+			})
+		})
+	}
+}
+
+// TestAutoConnectPerMinute checks how many addresses of near routers a router
+// that has a link dials in each minute: if they refuse at once, a limited
+// number, so that many routers that announce the addresses of someone else do
+// not make it flood them; and if they do not answer, as many as fit, so that it
+// gets to the routers that do answer as soon as it can.
+func TestAutoConnectPerMinute(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		answer bool // Whether the addresses refuse at once.
+		want   []int
+	}{
+		"refused":   {true, []int{20, 20, 10, 20, 20, 10}},
+		"no answer": {false, []int{2, 2, 2, 2, 2, 2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				inst := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{AutoConnect: true}}))
+				for i := range 5 {
+					addNearRouter(t, inst, byte(1+i), numbered(fmt.Sprintf("router%d", i), 10)...)
+				}
+				p := New(inst, nil)
+				err := p.AddLink(testLink(t, p, netip.MustParseAddr("fd00::2"), false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				dials := make([]int, len(test.want))
+				p.AddProtocol("tcp", NewProtocol("tcp", func(*Peering, *m.PeeringURL, netip.Addr) (Link, error) {
+					dials[int(time.Since(start).Minutes())]++
+					if test.answer {
+						return nil, errors.New("connection refused")
+					}
+					return noAnswer(p)
+				}, nil))
+				p.mgr.Go("connect", p.connectMgr)
+				defer p.mgr.Cancel()
+
+				time.Sleep(time.Duration(len(test.want))*time.Minute - time.Second)
+				synctest.Wait()
+				if !slices.Equal(dials, test.want) {
+					t.Errorf("dialled %v addresses in each minute, want %v", dials, test.want)
+				}
+			})
+		})
 	}
 }
 

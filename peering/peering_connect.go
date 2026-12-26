@@ -12,6 +12,43 @@ import (
 	"github.com/mycoria/mycoria/mgr"
 )
 
+const (
+	// maxAutoConnectAddresses is how many of the addresses that a router
+	// announces, each of its listeners on each of its hosts, are dialled to
+	// connect to it automatically. Any router can announce as many as fit into
+	// an announcement, dead ones or those of someone else. A known limit: a
+	// router that announces more is not reached if only the later ones work.
+	maxAutoConnectAddresses = 10
+
+	// maxAutoConnectDials is how many addresses of the nearest routers one check
+	// dials, so that many routers that announce the addresses of someone else,
+	// who refuses the connections, do not have this router dial those as fast
+	// as it can. A host name counts once, although dialling it can try several
+	// IP addresses.
+	maxAutoConnectDials = 20
+
+	// autoConnectTime is how long after its start a check still dials the next
+	// address of the nearest routers, so that those that do not answer hold up
+	// the configured routers, and the bootstrap ones, for 3 minutes at most:
+	// the last dial can take a minute, and so can that of a lost link before it.
+	autoConnectTime = time.Minute
+)
+
+// autoConnectPosition is where a check that reached maxAutoConnectDials or
+// autoConnectTime stopped, and where the next one goes on: at the router, after
+// the number of its addresses that were dialled. The zero value stands for the
+// nearest router. As the checks go on by distance until they are through, near
+// routers that do not answer, and new ones that appear nearer than them, only
+// delay the dials to the others. A known limit: this holds for the 100 nearest
+// routers, so that whoever makes up 100 that are nearer than all others keeps
+// this router from connecting to those automatically, though not from its
+// configured and bootstrap ones. Configured routers that do not answer delay
+// the others as well, as each check dials those first.
+type autoConnectPosition struct {
+	router    netip.Addr
+	addresses int
+}
+
 // TriggerPeering has the connect manager dial a lost link again, if one is due,
 // and check for routers to connect to if there is no link. It returns at once
 // and is safe for concurrent use.
@@ -25,38 +62,48 @@ func (p *Peering) TriggerPeering() {
 // connectMgr dials the configured routers that this router has no link to, and
 // the nearest ones, if it connects to them automatically: when it starts, when
 // it loses the last link, see RemoveLink, and then every minute, or more often
-// in the first minute while it has no link. A link that it dialled and lost, it
-// dials again at once, see redialLost. A known limit: it dials one router after
-// another, as handlePeeringRequest expects, so that each address that does not
-// answer holds up the next one, for up to 30 seconds, and for as long again if
-// it takes the connection but does not set up a link.
+// in the first minute while it has no link. A check that takes longer than a
+// minute, as one that stops at autoConnectTime does, is followed by the next one
+// at once. A link that it dialled and lost, it dials again at once, see
+// redialLost. A known limit: it dials one router after another, as
+// handlePeeringRequest expects, so that each address that does not answer holds
+// up the next one, for up to 30 seconds, and for as long again if it takes the
+// connection but does not set up a link.
 func (p *Peering) connectMgr(w *mgr.WorkerCtx) error {
 	var ticks int
 	ticker := time.NewTicker(time.Second)
 	connected := make(map[string]netip.Addr)
+	var (
+		position  autoConnectPosition
+		lastCheck time.Time
+	)
+	check := func() {
+		lastCheck = time.Now()
+		p.checkConnect(w, connected, &position)
+	}
 
-	p.checkConnect(w, connected)
+	check()
 	for {
 		select {
 		case <-ticker.C:
 			ticks++
 			p.redialLost(w)
 			switch {
-			case ticks%60 == 0:
+			case time.Since(lastCheck) >= time.Minute:
 				// Every minute.
-				p.checkConnect(w, connected)
+				check()
 			case ticks < 10 && p.LinkCnt() == 0:
 				// Every second for 10s while having no links.
-				p.checkConnect(w, connected)
+				check()
 			case ticks < 60 && ticks%5 == 0 && p.LinkCnt() == 0:
 				// Every 5 seconds for 1m while having no links.
-				p.checkConnect(w, connected)
+				check()
 			}
 
 		case <-p.triggerPeering:
 			p.redialLost(w)
 			if p.LinkCnt() == 0 {
-				p.checkConnect(w, connected)
+				check()
 			}
 			ticks = 0 // Signal no links.
 
@@ -155,7 +202,11 @@ func (p *Peering) redials(u *m.PeeringURL) bool {
 	return false
 }
 
-func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr) {
+// checkConnect dials the configured routers that this router has no link to,
+// then the nearest ones, if it connects to them automatically, and then, if it
+// still has no link, the bootstrap ones. It keeps the routers at the configured
+// URLs in connected, and in position where to go on with the nearest routers.
+func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr, position *autoConnectPosition) {
 	// Check if worker is done.
 	if w.IsDone() {
 		return
@@ -216,7 +267,7 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 
 	// Connect to the nearest routers in the address space.
 	if p.instance.Config().Router.AutoConnect || p.instance.Config().Router.MinAutoConnect != 0 {
-		p.connectNearest(w)
+		p.connectNearest(w, position)
 	}
 
 	// Bootstrap if we have no link.
@@ -260,8 +311,10 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 }
 
 // connectNearest dials the nearest routers in the address space that this
-// router has no link to, until it is linked to as many of them as configured.
-func (p *Peering) connectNearest(w *mgr.WorkerCtx) {
+// router has no link to, until it is linked to as many of them as configured,
+// or reaches maxAutoConnectDials or autoConnectTime. It starts at the position,
+// and sets it to where the next call goes on.
+func (p *Peering) connectNearest(w *mgr.WorkerCtx, position *autoConnectPosition) {
 	minConnect := p.instance.Config().Router.MinAutoConnect
 	switch {
 	case minConnect <= 0:
@@ -272,7 +325,8 @@ func (p *Peering) connectNearest(w *mgr.WorkerCtx) {
 		minConnect = 25
 	}
 
-	nearest, err := p.instance.State().QueryNearestRouters(p.instance.Identity().IP, 100)
+	self := p.instance.Identity().IP
+	nearest, err := p.instance.State().QueryNearestRouters(self, 100)
 	if err != nil {
 		w.Warn(
 			"failed to query nearest routers",
@@ -281,7 +335,11 @@ func (p *Peering) connectNearest(w *mgr.WorkerCtx) {
 		return
 	}
 
-	var connectedCnt int
+	var connectedCnt, dials int
+	start := time.Now()
+	from := *position
+	// Unless this call stops early, the next one begins with the nearest router.
+	*position = autoConnectPosition{}
 
 connectToNearest:
 	for _, near := range nearest {
@@ -297,6 +355,17 @@ connectToNearest:
 			continue connectToNearest
 		}
 
+		// Skip what earlier calls dialled.
+		var skip int
+		if from.router.IsValid() {
+			switch m.IPDistance(self, near.Address.IP).Compare(m.IPDistance(self, from.router)) {
+			case -1:
+				continue connectToNearest
+			case 0:
+				skip = from.addresses
+			}
+		}
+
 		// Check if we are already connected to a peer with any of the advertised IANA IPs.
 		for _, iana := range near.PublicInfo.IANA {
 			if p.GetLinkByRemoteHost(iana) != nil {
@@ -307,6 +376,7 @@ connectToNearest:
 		}
 
 		// Attempt to connect.
+		var addresses int
 		for _, listener := range near.PublicInfo.Listeners {
 			u, err := m.ParsePeeringURL(listener)
 			if err != nil {
@@ -321,10 +391,24 @@ connectToNearest:
 
 			// Try to connect on all available Domains/IPs.
 			for _, iana := range near.PublicInfo.IANA {
+				if addresses >= maxAutoConnectAddresses {
+					continue connectToNearest
+				}
+				if addresses < skip {
+					addresses++
+					continue
+				}
+				if dials >= maxAutoConnectDials || time.Since(start) >= autoConnectTime {
+					*position = autoConnectPosition{router: near.Address.IP, addresses: addresses}
+					return
+				}
+				addresses++
+
 				u.Domain = iana
 				if p.redials(u) {
 					continue
 				}
+				dials++
 				p.redialLost(w)
 				if p.GetLink(near.Address.IP) != nil {
 					// The lost link to this router is back.
