@@ -15,6 +15,11 @@ import (
 
 const disconnectPingType = "disconnect"
 
+// maxDisconnected is how many lost links a disconnect ping may name, so that a
+// ping cannot make each router compare every hop of its routes with thousands
+// of addresses.
+const maxDisconnected = 100
+
 // DisconnectPingHandler handles disconnect pings.
 type DisconnectPingHandler struct {
 	r *Router
@@ -56,7 +61,8 @@ type DisconnectPingMsg struct {
 	// GoingDown signifies that the router is about to go offline.
 	GoingDown bool `cbor:"off,omitempty" json:"off,omitempty"`
 
-	// Disconnected holds a list of routers that are no longer connected to the announcing router.
+	// Disconnected holds a list of routers that are no longer connected to the announcing router,
+	// at least one and at most maxDisconnected.
 	// Ignored when GoingDown is set.
 	Disconnected []netip.Addr `cbor:"d,omitempty" json:"d,omitempty"`
 }
@@ -103,15 +109,16 @@ func (h *DisconnectPingHandler) Send(goingDown bool, disconnected []netip.Addr) 
 
 // Handle handles incoming ping frames.
 func (h *DisconnectPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHeader, data []byte) error {
-	// Parse announce msg.
+	// Parse disconnect msg.
 	msg := &DisconnectPingMsg{}
 	err := cbor.Unmarshal(data, msg)
 	if err != nil {
 		return fmt.Errorf("unmarshal message data: %w", err)
 	}
 
-	// Mark router as offline in state/storage.
-	if msg.GoingDown {
+	switch {
+	case msg.GoingDown:
+		// Mark router as offline in state/storage.
 		if err := h.r.instance.State().MarkRouterOffline(f.SrcIP()); err != nil {
 			w.Warn(
 				"failed to mark router as offline",
@@ -120,12 +127,22 @@ func (h *DisconnectPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *Pin
 			)
 		}
 		msg.Disconnected = nil
+	case len(msg.Disconnected) == 0:
+		// The routing table takes an empty list as every link of the router.
+		return errors.New("disconnect ping names no lost link")
+	case len(msg.Disconnected) > maxDisconnected:
+		return fmt.Errorf("disconnect ping names %d lost links, over the limit of %d", len(msg.Disconnected), maxDisconnected)
 	}
 
-	// Remove any applicable routes.
-	removed := h.r.table.RemoveDisconnected(f.SrcIP(), nil)
+	// Remove the routes through the router, or only those over the links that
+	// it lost: a router signs its pings, and so can only remove routes that
+	// lead through itself.
+	removed := h.r.table.RemoveDisconnected(f.SrcIP(), msg.Disconnected)
 
-	// If nothing was removed, do not process further.
+	// If nothing was removed, do not process further: a ping spreads only as
+	// far as it removes routes. A known limit: a router that learned a route
+	// from this one, which this one replaced with a better one since, may
+	// keep it until it expires.
 	if removed == 0 {
 		return nil
 	}
