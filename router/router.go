@@ -37,8 +37,11 @@ type Router struct {
 	connStates map[connStateKey]*connStateEntry
 	// connStatesByRemote holds the entries of connStates by remote router,
 	// so that the checks that every outbound packet and every error ping
-	// run look only at that router's entries. connStatesLock guards both.
+	// run look only at that router's entries.
 	connStatesByRemote map[netip.Addr]map[connStateKey]*connStateEntry
+	// openableConnStates is how many entries of connStates are openable; see
+	// maxOpenableConnStates. connStatesLock guards the three.
+	openableConnStates int
 	connStatesLock     sync.RWMutex
 
 	HelloPing      *HelloPingHandler

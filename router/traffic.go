@@ -177,11 +177,11 @@ func (r *Router) cleanConnStates() {
 		switch {
 		case entry.shortLived:
 			if entry.lastSeen.Load() < shortRemoveThreshold {
-				r.removeConnState(key)
+				r.removeConnState(key, entry)
 			}
 		default:
 			if entry.lastSeen.Load() < removeThreshold {
-				r.removeConnState(key)
+				r.removeConnState(key, entry)
 			}
 		}
 	}

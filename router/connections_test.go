@@ -1,11 +1,19 @@
 package router
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+
+	"github.com/mycoria/mycoria/config"
 )
 
 // TestUnreachableMarkExpires checks that an "unreachable" error from a router
@@ -91,21 +99,30 @@ func TestSimilarUnreachableExpires(t *testing.T) {
 }
 
 // BenchmarkCheckSimilarOutboundStatus measures the check that every outbound
-// packet runs, with 8192 connections, spread over 1024 routers.
+// packet runs, with as many entries as the router keeps of connections that
+// other routers can open: spread over 1024 routers, and over as few as
+// maxConnStatesToOpen allows, which is what a router can bring about for the
+// packets to itself.
 func BenchmarkCheckSimilarOutboundStatus(b *testing.B) {
-	r := newTestRouter(b)
-	for i := range 8192 {
-		remote := netip.AddrFrom16([16]byte{0xfd, 14: byte(i >> 8 & 3), 15: byte(i)})
-		entry := &connStateEntry{}
-		entry.lastSeen.Store(time.Now().Unix())
-		entry.status.Store(uint32(connStatusAllowed))
-		r.setConnState(connStateKey{remoteIP: remote, protocol: 6, remotePort: uint16(i)}, entry)
-	}
-	key := connStateKey{remoteIP: netip.AddrFrom16([16]byte{0xfd, 15: 1}), protocol: 6, remotePort: 1}
-	w := testWorker(b)
+	for _, routers := range []int{1024, maxOpenableConnStates / maxConnStatesToOpen} {
+		b.Run(fmt.Sprintf("%d routers", routers), func(b *testing.B) {
+			r := newTestRouter(b)
+			remote := func(i int) netip.Addr {
+				return netip.MustParseAddr(fmt.Sprintf("fd00::%x", i%routers+1))
+			}
+			for i := range maxOpenableConnStates {
+				entry := &connStateEntry{openable: true}
+				entry.lastSeen.Store(time.Now().Unix())
+				entry.status.Store(uint32(connStatusAllowed))
+				r.setConnState(connStateKey{remoteIP: remote(i), protocol: 6, remotePort: uint16(i)}, entry)
+			}
+			key := connStateKey{remoteIP: remote(1), protocol: 6, remotePort: 1}
+			w := testWorker(b)
 
-	for b.Loop() {
-		r.checkSimilarOutboundStatus(w, key)
+			for b.Loop() {
+				r.checkSimilarOutboundStatus(w, key)
+			}
+		})
 	}
 }
 
@@ -160,7 +177,88 @@ func TestConnStatesIndex(t *testing.T) {
 		t.Error("index keeps a router whose entries the cleaner removed")
 	}
 	r.connStatesLock.Lock()
-	r.removeConnState(a)
+	r.removeConnState(a, r.connStates[a])
 	r.connStatesLock.Unlock()
 	check("removed")
+}
+
+// recordedLog is a log line that recordingHandler recorded.
+type recordedLog struct {
+	level slog.Level
+	msg   string
+}
+
+// recordingHandler records the level and message of every log line.
+type recordingHandler struct {
+	lines *[]recordedLog
+}
+
+func (h recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h recordingHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h recordingHandler) WithGroup(string) slog.Handler            { return h }
+func (h recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	*h.lines = append(*h.lines, recordedLog{r.Level, r.Message})
+	return nil
+}
+
+// TestConnPolicyLogLevels checks the levels at which the connection policy
+// logs: at Debug what any router can cause once per packet, the denied
+// inbound packets and the prohibited packets that get no entry, so that a
+// router cannot fill the log at the default level; and at Warn a prohibited connection when its entry is saved, once per
+// entry. It changes the default logger, which a manager takes when it is
+// made, and with it the output of the log package, so it does not run in
+// parallel, and it restores both. The steps run in order on one router.
+func TestConnPolicyLogLevels(t *testing.T) {
+	// Setting a logger that is not the default one redirects the log
+	// package, which restoring the default one does not undo.
+	defer func(old *slog.Logger, w io.Writer, flags int) {
+		slog.SetDefault(old)
+		log.SetOutput(w)
+		log.SetFlags(flags)
+	}(slog.Default(), log.Writer(), log.Flags())
+	var lines []recordedLog
+	slog.SetDefault(slog.New(recordingHandler{&lines}))
+
+	r := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+		Router:         config.Router{Isolate: true},
+		ServiceConfigs: testServiceConfigs(),
+	}))
+	w := testWorker(t)
+	icmp := func(remote string) connStateKey {
+		return connStateKey{localIP: r.instance.Identity().IP, remoteIP: netip.MustParseAddr(remote), protocol: 58}
+	}
+	const prohibited = "outgoing connection prohibited"
+	for _, step := range []struct {
+		name    string
+		fill    bool
+		inbound bool
+		key     connStateKey
+		want    []recordedLog
+	}{
+		{
+			"inbound packet without a service", false, true, testConnKey(r, "fd00::1", 22, 1000),
+			[]recordedLog{{slog.LevelDebug, "incoming connection denied"}},
+		},
+		{
+			"connection to a router that is not a friend", false, false, testConnKey(r, "fd00::2", 1000, 443),
+			[]recordedLog{{slog.LevelWarn, prohibited}},
+		},
+		{
+			"ICMPv6 to a router that is not a friend", false, false, icmp("fd00::3"),
+			[]recordedLog{{slog.LevelWarn, prohibited}},
+		},
+		{
+			"ICMPv6 to a router that is not a friend over the limit", true, false, icmp("fd00::4"),
+			[]recordedLog{{slog.LevelDebug, prohibited}},
+		},
+	} {
+		if step.fill {
+			fillOpenableConnStates(r)
+		}
+		lines = nil
+		r.checkPolicy(w, step.inbound, step.key, 10)
+		if !slices.Equal(lines, step.want) {
+			t.Errorf("%s: logged %v, want %v", step.name, lines, step.want)
+		}
+	}
 }
