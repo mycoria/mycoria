@@ -242,6 +242,10 @@ func (r *Router) handleFrame(w *mgr.WorkerCtx, f frame.Frame) error {
 		// If the frame is a hop ping, handle as incoming frame.
 		return r.handleIncomingFrame(w, f)
 
+	case f.MessageType() == frame.RouterPing && f.DstIP() == m.RouterAddress:
+		// If the frame is a ping to all routers, handle as incoming frame.
+		return r.handleIncomingFrame(w, f)
+
 	default:
 		// Otherwise, handle as unsolicited frame.
 		return r.handleUnsolicitedFrame(f)

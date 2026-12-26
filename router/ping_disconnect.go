@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
@@ -15,10 +16,24 @@ import (
 
 const disconnectPingType = "disconnect"
 
-// maxDisconnected is how many lost links a disconnect ping may name, so that a
-// ping cannot make each router compare every hop of its routes with thousands
-// of addresses.
-const maxDisconnected = 100
+const (
+	// disconnectForwardInterval is how long after forwarding a disconnect
+	// ping of a router this router forwards none of the router's, counted on
+	// their own for those that say that it goes offline; see
+	// state.Session.ForwardDisconnect. The routes of a ping that is not
+	// forwarded stay beyond the peers, until they expire.
+	disconnectForwardInterval = 10 * time.Second
+
+	// maxDisconnected is how many lost links a disconnect ping may name, so
+	// that a ping cannot make each router compare every hop of its routes
+	// with thousands of addresses.
+	maxDisconnected = 100
+
+	// maxDisconnectPingSize is the most bytes that the message of a disconnect
+	// ping may take: its header and maxDisconnected addresses of 17 bytes each,
+	// with room to spare.
+	maxDisconnectPingSize = pingFixedSize + maxPingHeaderSize + 2000
+)
 
 // DisconnectPingHandler handles disconnect pings.
 type DisconnectPingHandler struct {
@@ -67,7 +82,12 @@ type DisconnectPingMsg struct {
 	Disconnected []netip.Addr `cbor:"d,omitempty" json:"d,omitempty"`
 }
 
-// Send sends a hello message to the given destination.
+// Send tells every peer that this router goes offline, or else that it lost
+// its links to the disconnected routers, at least one and at most
+// maxDisconnected. The peers that remove a route for it forward it. A known
+// limit: a router of v0.6.0 does not take the ping, but routes it on as
+// traffic, so that it, and the routers that only it links to this one, keep
+// their routes until these expire.
 func (h *DisconnectPingHandler) Send(goingDown bool, disconnected []netip.Addr) error {
 	// Create msg.
 	msg := DisconnectPingMsg{
@@ -81,13 +101,17 @@ func (h *DisconnectPingHandler) Send(goingDown bool, disconnected []netip.Addr) 
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	// Send announcement.
-	err = h.r.sendPingMsg(sendPingOpts{
+	// Send it on all links.
+	f, err := h.r.pingFrame(sendPingOpts{
 		dst:      m.RouterAddress,
 		msgType:  frame.RouterPing,
 		pingType: disconnectPingType,
 		pingData: data,
-	})
+	}, time.Now())
+	if err != nil {
+		return fmt.Errorf("create ping: %w", err)
+	}
+	err = sendToEach(f, h.links(), nil, h.send)
 	if err != nil {
 		return fmt.Errorf("send ping: %w", err)
 	}
@@ -109,6 +133,14 @@ func (h *DisconnectPingHandler) Send(goingDown bool, disconnected []netip.Addr) 
 
 // Handle handles incoming ping frames.
 func (h *DisconnectPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHeader, data []byte) error {
+	// Refuse a ping larger than any that a router sends before it changes
+	// anything: every router that removes a route for it forwards it on all
+	// its links, so that a router could otherwise make each of them send the
+	// 64 KB that a message can take.
+	if size := len(f.MessageData()); size > maxDisconnectPingSize {
+		return fmt.Errorf("disconnect ping of %d bytes, at most %d", size, maxDisconnectPingSize)
+	}
+
 	// Parse disconnect msg.
 	msg := &DisconnectPingMsg{}
 	err := cbor.Unmarshal(data, msg)
@@ -165,10 +197,28 @@ func (h *DisconnectPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *Pin
 		return errors.New("disconnect ping requires recv link for handling")
 	}
 
+	// Forward a router's disconnect pings at most once per
+	// disconnectForwardInterval.
+	session := h.r.instance.State().GetSession(f.SrcIP())
+	if session == nil || !session.ForwardDisconnect(msg.GoingDown, disconnectForwardInterval) {
+		return nil
+	}
+
 	// Forward to every peer but the origin and the peer that delivered it,
-	// and to lite routers only from a lite router.
+	// and to lite routers only from a lite router. Give the ping a new TTL: it
+	// is not signed, so that a peer that hands the ping on first, with a TTL
+	// that is about to run out, could keep it from the routers beyond, which
+	// get no other copy. Each router takes a ping once, which ends its spread.
+	// Leave out its appendix for the same reason: routers send none, and a
+	// peer that adds one could make every router beyond send up to 256 KB on
+	// each link. Refusing the ping instead would let the peer stop it.
+	fwd, err := f.CloneWithAppendix(nil)
+	if err != nil {
+		return fmt.Errorf("copy ping to forward: %w", err)
+	}
+	fwd.SetTTL(frame.DefaultTTL)
 	lite := h.r.instance.Config().Router.Lite
-	err = sendToEach(f.Clone(), h.links(), func(link peering.Link) bool {
+	err = sendToEach(fwd, h.links(), func(link peering.Link) bool {
 		return link == nil ||
 			(link.Lite() && !lite) ||
 			link.Peer() == f.SrcIP() ||

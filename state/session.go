@@ -65,6 +65,11 @@ type Session struct {
 	// forwardedHop is the sequence time of the router's hop frame that this
 	// router forwarded last; see ForwardHop.
 	forwardedHop time.Time
+	// disconnectForwardedAt is when this router forwarded the router's last
+	// disconnect ping that names lost links, and offlineForwardedAt the last
+	// one that says that the router goes offline; see ForwardDisconnect.
+	disconnectForwardedAt time.Time
+	offlineForwardedAt    time.Time
 	// evicted is whether the session was evicted from the router table; see
 	// evict.
 	evicted bool

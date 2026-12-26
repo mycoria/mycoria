@@ -349,8 +349,14 @@ func (r *Router) answerPingWithoutKeys(w *mgr.WorkerCtx, f frame.Frame, err erro
 	return nil
 }
 
-// errHopPingType is returned for a hop ping that is not an announcement.
-var errHopPingType = errors.New("hop ping is not an announcement")
+var (
+	// errHopPingType is returned for a hop ping that is not an announcement.
+	errHopPingType = errors.New("hop ping is not an announcement")
+
+	// errPingToAllType is returned for a ping to all routers, hop pings aside,
+	// that is not a disconnect ping.
+	errPingToAllType = errors.New("ping to all routers is not a disconnect ping")
+)
 
 func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err error) {
 	// Get (or create) session.
@@ -391,6 +397,12 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 	// which lets duplicates of hop pings through, and repeat its effect.
 	if hopPing && hdr.PingType != announcePingType {
 		return nil, nil, fmt.Errorf("%w: %s", errHopPingType, m.SafeString(hdr.PingType))
+	}
+	// Take only disconnect pings as other pings to all routers: routers send no
+	// others as such, and one that is answered, such as a hello, could have
+	// every router that gets it answer.
+	if !hopPing && f.DstIP() == m.RouterAddress && hdr.PingType != disconnectPingType {
+		return nil, nil, fmt.Errorf("%w: %s", errPingToAllType, m.SafeString(hdr.PingType))
 	}
 
 	return hdr, f.MessageData()[dataOffset:], nil

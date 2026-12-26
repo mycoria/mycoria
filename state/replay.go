@@ -185,6 +185,35 @@ func (s *Session) ForwardHop(seqTime time.Time, minInterval time.Duration) bool 
 	return true
 }
 
+// ForwardDisconnect reports whether this router forwards a disconnect ping of
+// the router, and records it if so: at most one every minInterval of those
+// that say that the router goes offline, and one of those that name lost
+// links, so that a router that lost a link just before it goes offline still
+// tells the routers beyond its peers. Each router that forwards one sends it
+// on all its links, so that a router that sends one again and again, and
+// announces itself in between, so that each removes routes, would otherwise
+// make the routers beyond its peers verify each one; this router still removes
+// the routes of those that it does not forward. It is safe for concurrent use.
+func (s *Session) ForwardDisconnect(offline bool, minInterval time.Duration) bool {
+	return s.forwardDisconnect(offline, minInterval, time.Now())
+}
+
+// forwardDisconnect is ForwardDisconnect at now.
+func (s *Session) forwardDisconnect(offline bool, minInterval time.Duration, now time.Time) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	forwardedAt := &s.disconnectForwardedAt
+	if offline {
+		forwardedAt = &s.offlineForwardedAt
+	}
+	if !forwardedAt.IsZero() && now.Sub(*forwardedAt) < minInterval {
+		return false
+	}
+	*forwardedAt = now
+	return true
+}
+
 // CheckNewRouterTime checks the sequence time of a signed frame from the
 // router, which is not in the table yet and whose signature verified, before
 // the router is added: it refuses a frame dated more than maxTimeSkew from now

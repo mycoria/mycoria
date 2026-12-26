@@ -373,3 +373,35 @@ func TestForwardHop(t *testing.T) {
 		}
 	}
 }
+
+// TestForwardDisconnect checks that a router forwards a router's disconnect
+// pings at most once per interval, so that a router that sends one again and
+// again cannot make every router forward each, and that those that say that
+// the router goes offline have an interval of their own, so that one that
+// follows a lost link is forwarded. The steps run in order on one session.
+func TestForwardDisconnect(t *testing.T) {
+	t.Parallel()
+
+	const interval = 10 * time.Second
+	now := time.Now()
+	s := testSession(time.Time{})
+	steps := []struct {
+		name    string
+		offline bool
+		at      time.Time
+		want    bool
+	}{
+		{"first ping", false, now, true},
+		{"next ping within the interval", false, now.Add(interval - time.Millisecond), false},
+		{"offline ping within the interval", true, now.Add(interval - time.Millisecond), true},
+		{"next ping after the interval", false, now.Add(interval), true},
+		{"next offline ping within its interval", true, now.Add(interval), false},
+		{"next ping within the new interval", false, now.Add(interval + time.Second), false},
+		{"next offline ping after its interval", true, now.Add(2 * interval), true},
+	}
+	for _, step := range steps {
+		if got := s.forwardDisconnect(step.offline, interval, step.at); got != step.want {
+			t.Fatalf("%s: got %v, want %v", step.name, got, step.want)
+		}
+	}
+}

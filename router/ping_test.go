@@ -334,7 +334,9 @@ func TestPingFromPostQuantumIdentity(t *testing.T) {
 // copy of it, which comes through each peer that forwards it: a hop ping of
 // another type, which routers do not send, is refused at once, as the replay
 // check lets duplicates of hop pings through, so that its effect could be
-// repeated. An ordinary ping of any type is taken once.
+// repeated. Of the other pings to all routers, it takes disconnect pings, once
+// each, and refuses those of other types, so that a hello to all routers does
+// not have each of them answer.
 func TestHopPingsAreAnnouncements(t *testing.T) {
 	t.Parallel()
 
@@ -350,6 +352,8 @@ func TestHopPingsAreAnnouncements(t *testing.T) {
 		{frame.RouterHopPing, helloPingType, errHopPingType, errHopPingType},
 		{frame.RouterHopPingDeprecated, disconnectPingType, errHopPingType, errHopPingType},
 		{frame.RouterPing, disconnectPingType, nil, state.ErrImmediateDuplicateFrame},
+		{frame.RouterPing, helloPingType, errPingToAllType, state.ErrImmediateDuplicateFrame},
+		{frame.RouterPing, announcePingType, errPingToAllType, state.ErrImmediateDuplicateFrame},
 	} {
 		t.Run(fmt.Sprintf("%s type %d", test.pingType, test.msgType), func(t *testing.T) {
 			t.Parallel()
