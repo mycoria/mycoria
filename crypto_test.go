@@ -1,14 +1,25 @@
 package mycoria
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 )
@@ -233,4 +244,424 @@ func TestRefusedImport(t *testing.T) {
 			}
 		})
 	}
+}
+
+// listedPackage is what `go list -json` reports of a package.
+type listedPackage struct {
+	ImportPath string
+	Dir        string
+	Export     string
+	GoFiles    []string
+	Module     *struct{ Main bool }
+}
+
+// goList runs go list for the operating system goos with the arguments and
+// returns the packages that it reports, or an error if it fails, as it does
+// for a package that does not build. It lists what a build for amd64 takes,
+// without cgo and the race detector, as Go can build that for each of
+// supportedOS on every machine. It ignores a go.work file, as in a workspace
+// every member counts as a main module, so that crop's own code would pass
+// for Mycoria's.
+func goList(goos string, args ...string) ([]listedPackage, error) {
+	cmd := exec.Command("go", append([]string{"list", "-race=false"}, args...)...)
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOOS="+goos, "GOARCH=amd64", "CGO_ENABLED=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list: %w\n%s", err, stderr.String())
+	}
+
+	var pkgs []listedPackage
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var p listedPackage
+		err := dec.Decode(&p)
+		if errors.Is(err, io.EOF) {
+			return pkgs, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode go list output: %w", err)
+		}
+		pkgs = append(pkgs, p)
+	}
+}
+
+// supportedOS are the operating systems that Mycoria supports. The code is
+// type-checked for each, so that the tests see the files of all of them.
+var supportedOS = []string{"linux", "windows"}
+
+// checkedPackage is a package of the main module, type-checked from source:
+// its non-test files for one of supportedOS, and what the type check found
+// out about them.
+type checkedPackage struct {
+	files []*ast.File
+	info  *types.Info
+}
+
+// checkedModule is the main module, type-checked from source: its file set,
+// whose file names are slash-separated paths relative to the module root; its
+// packages for each of supportedOS, so that most files are in it once for
+// each; and the paths of the export data of its packages and their
+// dependencies for the last of supportedOS, by import path.
+type checkedModule struct {
+	fset    *token.FileSet
+	pkgs    []checkedPackage
+	exports map[string]string
+}
+
+// typeCheckOnce type-checks the module once for all tests.
+var typeCheckOnce = sync.OnceValues(typeCheck)
+
+// typeCheckModule returns the main module, type-checked from source with the
+// export data of its dependencies, which `go list -export` builds. It
+// type-checks once for all tests, and fails every test that calls it if the
+// type check fails.
+func typeCheckModule(t *testing.T) checkedModule {
+	t.Helper()
+
+	mod, err := typeCheckOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mod
+}
+
+// typeCheck is typeCheckModule without the cache. It runs in the module
+// root, as the tests do.
+func typeCheck() (checkedModule, error) {
+	mod := checkedModule{fset: token.NewFileSet()}
+	for _, goos := range supportedOS {
+		err := mod.add(goos)
+		if err != nil {
+			return checkedModule{}, fmt.Errorf("for %s: %w", goos, err)
+		}
+	}
+	return mod, nil
+}
+
+// add type-checks the main module for goos and adds its packages.
+func (mod *checkedModule) add(goos string) error {
+	root, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	// Without -buildvcs=false, go list asks git about the main package, and
+	// fails where git refuses to answer, such as in another user's checkout.
+	listed, err := goList(goos, "-buildvcs=false", "-deps", "-export", "-json=ImportPath,Dir,Export,GoFiles,Module", "./...")
+	if err != nil {
+		return err
+	}
+	mod.exports = make(map[string]string)
+	for _, p := range listed {
+		mod.exports[p.ImportPath] = p.Export
+	}
+
+	imp := exportImporter(mod.fset, mod.exports)
+	for _, p := range listed {
+		if p.Module == nil || !p.Module.Main {
+			continue
+		}
+		files := make([]*ast.File, 0, len(p.GoFiles))
+		for _, name := range p.GoFiles {
+			file := filepath.Join(p.Dir, name)
+			src, err := os.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(root, file)
+			if err != nil {
+				return err
+			}
+			f, err := parser.ParseFile(mod.fset, filepath.ToSlash(rel), src, parser.SkipObjectResolution)
+			if err != nil {
+				return err
+			}
+			files = append(files, f)
+		}
+		pkg, err := checkFiles(imp, mod.fset, p.ImportPath, files)
+		if err != nil {
+			return err
+		}
+		mod.pkgs = append(mod.pkgs, pkg)
+	}
+	return nil
+}
+
+// TestTypeCheckModule checks that typeCheckModule covers every non-test Go
+// file of the module, so that the tests that search its result, such as
+// TestSecretsStayOutOfLogs, miss nothing in a file that is built for one
+// system only, or that goList lists for none of supportedOS.
+func TestTypeCheckModule(t *testing.T) {
+	t.Parallel()
+
+	mod := typeCheckModule(t)
+	checked := make(map[string]bool)
+	for _, p := range mod.pkgs {
+		for _, f := range p.files {
+			checked[mod.fset.Position(f.Package).Filename] = true
+		}
+	}
+	files, err := moduleGoFiles(os.DirFS("."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if !checked[file] {
+			t.Errorf("%s is not type-checked: goList lists it for none of %s", file, strings.Join(supportedOS, ", "))
+		}
+	}
+}
+
+// exportImporter returns an importer that reads the export data of the
+// files in exports, by import path. Like every gc importer, it is not safe
+// for concurrent use.
+func exportImporter(fset *token.FileSet, exports map[string]string) types.Importer {
+	return importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		file := exports[path]
+		if file == "" {
+			return nil, fmt.Errorf("no export data for %s", path)
+		}
+		return os.Open(file)
+	})
+}
+
+// checkFiles type-checks the files as the package at path, with imp for
+// their imports.
+func checkFiles(imp types.Importer, fset *token.FileSet, path string, files []*ast.File) (checkedPackage, error) {
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}
+	conf := types.Config{Importer: imp}
+	_, err := conf.Check(path, fset, files, info)
+	if err != nil {
+		return checkedPackage{}, fmt.Errorf("type-check %s: %w", path, err)
+	}
+	return checkedPackage{files: files, info: info}, nil
+}
+
+// secretTypes are the types whose values can show a private key when they are
+// logged, by package path. An address in storage holds the key as a string,
+// which fmt prints, also in what holds the address, such as config.Store. A
+// stored key hides its key from fmt, but not from an encoder, such as slog's
+// JSON handler. crop's other objects, such as key pairs, show their keys to
+// neither.
+var secretTypes = map[string][]string{
+	cropPath:                       {"StoredKey"},
+	"github.com/mycoria/mycoria/m": {"AddressStorage"},
+}
+
+// TestSecretsStayOutOfLogs checks that no call in Mycoria's non-test code
+// passes a value of secretTypes, or one that holds such a value, to a
+// parameter of type any that fmt formats: one of a function of fmt, log or
+// log/slog, or a variadic one, which logging and error helpers have, so that a
+// log line or an error cannot print a key. Encoders such as json.Marshal,
+// which take one value of type any, stay allowed: they write the identity
+// file. It checks the files of every system in supportedOS.
+func TestSecretsStayOutOfLogs(t *testing.T) {
+	t.Parallel()
+
+	mod := typeCheckModule(t)
+	reported := make(map[string]bool)
+	for _, p := range mod.pkgs {
+		for _, arg := range formattedSecrets(p) {
+			// A file is in mod once for each system that it is built for.
+			pos := mod.fset.Position(arg.Pos())
+			if reported[pos.String()] {
+				continue
+			}
+			reported[pos.String()] = true
+			t.Errorf("%s:%d: passes a %s to be formatted, which is or holds a value of secretTypes and so can show a private key: pass only what the line needs of it, and no key", pos.Filename, pos.Line, p.info.Types[arg].Type)
+		}
+	}
+}
+
+// formattedSecrets returns the arguments in the package's files that hold a
+// value of secretTypes and that a call passes to be formatted.
+func formattedSecrets(p checkedPackage) []ast.Expr {
+	var found []ast.Expr
+	for _, f := range p.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			for _, arg := range formattedArgs(p.info, call) {
+				if tv, ok := p.info.Types[arg]; ok && holdsSecret(tv.Type, nil) {
+					found = append(found, arg)
+				}
+			}
+			return true
+		})
+	}
+	return found
+}
+
+// secretsProbe is a package whose lines that end in "// flagged" pass a
+// value that can show a private key to be formatted, and whose other lines
+// pass only what shows none, or a key to an encoder.
+const secretsProbe = `package probe
+
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+
+	"github.com/mycoria/crop"
+	"github.com/mycoria/mycoria/config"
+	"github.com/mycoria/mycoria/m"
+)
+
+type node struct {
+	next *node
+	key  *crop.StoredKey
+}
+
+type list struct{ next *list }
+
+func logf(format string, args ...any) {}
+
+func probe(kp crop.KeyPair, stored *crop.StoredKey, storage m.AddressStorage, cfg *config.Config, addr *m.Address, public m.PublicAddress) {
+	slog.Info("key", "stored", stored) // flagged
+	_ = fmt.Errorf("address: %v", storage) // flagged
+	logf("config: %v", cfg) // flagged
+	_ = slog.Any("stored", stored) // flagged
+	logf("", node{}) // flagged
+	logf("", []m.AddressStorage{storage}) // flagged
+	logf("", [1]*crop.StoredKey{stored}) // flagged
+	logf("", map[string]*crop.StoredKey{}) // flagged
+	logf("", map[m.AddressStorage]bool{}) // flagged
+	fmt.Println(kp, addr, public, addr.IP, list{})
+	_, _ = json.Marshal(storage)
+}
+`
+
+// TestFormattedSecrets checks that the search of TestSecretsStayOutOfLogs
+// finds each kind of value that can show a private key where a call passes it
+// to be formatted, and nothing else, so that a change to the search that
+// makes it find nothing, or flag an address, fails.
+func TestFormattedSecrets(t *testing.T) {
+	t.Parallel()
+
+	mod := typeCheckModule(t)
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "probe.go", secretsProbe, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := checkFiles(exportImporter(fset, mod.exports), fset, "probe", []*ast.File{f})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var want []int
+	for _, c := range f.Comments {
+		if c.Text() == "flagged\n" {
+			want = append(want, fset.Position(c.Pos()).Line)
+		}
+	}
+	found := formattedSecrets(p)
+	got := make([]int, 0, len(found))
+	for _, arg := range found {
+		got = append(got, fset.Position(arg.Pos()).Line)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("flagged lines %v, want %v", got, want)
+	}
+}
+
+// formattedArgs returns the arguments of the call that it passes to a
+// parameter of type any of a function of fmt, log or log/slog, or to a
+// variadic parameter of type any.
+func formattedArgs(info *types.Info, call *ast.CallExpr) []ast.Expr {
+	tv, ok := info.Types[call.Fun]
+	if !ok || tv.IsType() {
+		return nil
+	}
+	sig, ok := types.Unalias(tv.Type).Underlying().(*types.Signature)
+	if !ok {
+		return nil
+	}
+	formatter := false
+	if fn, ok := calledFunc(info, call.Fun); ok && fn.Pkg() != nil {
+		switch fn.Pkg().Path() {
+		case "fmt", "log", "log/slog":
+			formatter = true
+		}
+	}
+	params := sig.Params()
+	var args []ast.Expr
+	for i, arg := range call.Args {
+		var param types.Type
+		variadic := sig.Variadic() && i >= params.Len()-1
+		switch {
+		case variadic && call.Ellipsis.IsValid():
+			continue
+		case variadic:
+			param = params.At(params.Len() - 1).Type().(*types.Slice).Elem() //nolint:forcetypeassert // A variadic parameter is a slice.
+		case i < params.Len():
+			param = params.At(i).Type()
+		default:
+			continue
+		}
+		iface, ok := types.Unalias(param).Underlying().(*types.Interface)
+		if ok && iface.Empty() && (variadic || formatter) {
+			args = append(args, arg)
+		}
+	}
+	return args
+}
+
+// calledFunc returns the function or method that the call expression fun
+// names, if it names one.
+func calledFunc(info *types.Info, fun ast.Expr) (*types.Func, bool) {
+	switch fun := ast.Unparen(fun).(type) {
+	case *ast.Ident:
+		fn, ok := info.Uses[fun].(*types.Func)
+		return fn, ok
+	case *ast.SelectorExpr:
+		fn, ok := info.Uses[fun.Sel].(*types.Func)
+		return fn, ok
+	}
+	return nil, false
+}
+
+// holdsSecret reports whether a value of type t is of secretTypes, or a
+// pointer, struct, array, slice or map that leads to such a value. It follows
+// every pointer, as encoders do, although fmt follows only the operand itself.
+// It does not look into the types in seen, so that it ends for a type that
+// leads to itself.
+func holdsSecret(t types.Type, seen map[*types.Named]bool) bool {
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		obj := named.Obj()
+		if obj.Pkg() != nil && slices.Contains(secretTypes[obj.Pkg().Path()], obj.Name()) {
+			return true
+		}
+		if seen[named] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*types.Named]bool)
+		}
+		seen[named] = true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		return holdsSecret(u.Elem(), seen)
+	case *types.Struct:
+		for field := range u.Fields() {
+			if holdsSecret(field.Type(), seen) {
+				return true
+			}
+		}
+	case *types.Array:
+		return holdsSecret(u.Elem(), seen)
+	case *types.Slice:
+		return holdsSecret(u.Elem(), seen)
+	case *types.Map:
+		return holdsSecret(u.Key(), seen) || holdsSecret(u.Elem(), seen)
+	}
+	return false
 }
