@@ -374,8 +374,8 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 	if err := f.Unseal(session); err != nil {
 		// Hop pings may have immediate duplicate frames, as the pings hop and
 		// spread and we might receive variants of the same message from different
-		// peers. The handler of announcements, the only hop pings, takes one
-		// copy from each peer; see state.Session.FirstHopDelivery.
+		// peers. The handler of announcements, the only hop pings, takes the
+		// copy of each path once; see state.Session.TakeHopCopy.
 		if !hopPing || !errors.Is(err, state.ErrImmediateDuplicateFrame) {
 			return nil, nil, fmt.Errorf("unseal: %w", err)
 		}

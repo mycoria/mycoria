@@ -1,11 +1,13 @@
 package state
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"time"
+
+	"github.com/mycoria/crop"
 )
 
 // maxTimeSkew is how far the sequence time of a signed frame may be from the
@@ -69,18 +71,51 @@ func (s *Session) checkSignedTime(seqTime, now time.Time) error {
 	return nil
 }
 
-// FirstHopDelivery reports whether the peer is the first to deliver the
-// router's hop frame dated seqTime, which the replay check accepted, and
-// records that it did. A hop frame, such as an announcement, reaches a router
-// through every peer that forwards it, and the replay check accepts its
-// copies as immediate duplicates: accepting one copy per peer keeps a peer
-// from making the router handle and forward the router's latest announcement
-// again by replaying it, and still takes the copies that other peers
-// deliver. It refuses a frame that is not dated as the router's latest
-// accepted frame, as one dated later followed it, so that it records only
-// the latest time, and as many peers as deliver it. It is safe for
-// concurrent use.
-func (s *Session) FirstHopDelivery(seqTime time.Time, peer netip.Addr) bool {
+// TakeHopCopy reports whether this router takes the copy of the router's hop
+// frame dated seqTime, which the replay check accepted, that the peer
+// delivered along path, the routers that forwarded it, the peer first, and
+// records it if so. A hop frame, such as an announcement, reaches a router
+// through every peer that forwards it, and a peer forwards each copy that
+// reaches it on another path; the replay check accepts the copies as
+// immediate duplicates. Taking the copy of each path once lets the router see
+// the paths, also a better one that a peer forwards after another, while a
+// peer cannot make it handle and forward a path again, by replaying its copy
+// or by changing what the copy says of the hops, such as their delays; and
+// taking at most maxPerPeer copies from each peer bounds the work that a peer
+// can cause with paths of its own making, as each one costs the router the
+// verification of its attachments. The first maxPerPeer paths of a peer are
+// taken: a better one that the peer delivers after them waits for the
+// router's next hop frame. Of the copies after a peer's first one, it takes at
+// most maxFurther from all peers together, so that a node with many links can
+// make this router neither verify nor remember that many for each of them; a
+// peer's first copy is always taken, so that such a node cannot keep out the
+// path of another peer. It refuses a frame that is not dated as the
+// router's latest accepted frame, as one dated later followed it, so that it
+// records the copies of the latest time only.
+//
+// The path is as the copy claims it: the caller takes the copy before it
+// verifies the hops, so that a copy that the router refuses costs no
+// verification, and drops a copy whose hops fail. The router's signature over
+// the frame is verified, and peer must be the peer of the authenticated link
+// that the copy came over, so that a copy whose hops fail spends no slot of
+// another peer, but, if it is not its peer's first, one of the maxFurther. A
+// known limit: a node with enough links can use those up with such copies, so
+// that the router takes only the first copy of each peer until the router's
+// next hop frame. It is safe for concurrent use.
+func (s *Session) TakeHopCopy(seqTime time.Time, peer netip.Addr, path []netip.Addr, maxPerPeer, maxFurther int) bool {
+	// Hash the path, rather than keep it, so that each copy takes the same
+	// small space, for every router in the table. 8 bytes are enough: a path
+	// is compared only with those of the same peer, which gains nothing from
+	// two that are taken for one. Every address takes 16 bytes, so that the
+	// bytes in a row tell the paths apart; addresses that differ only in their
+	// zone or IPv4 form count as one, which only refuses more.
+	routers := make([]byte, 0, 16*len(path))
+	for _, router := range path {
+		b := router.As16()
+		routers = append(routers, b[:]...)
+	}
+	digest := binary.BigEndian.Uint64(crop.BLAKE3.Digest(routers))
+
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
@@ -88,14 +123,37 @@ func (s *Session) FirstHopDelivery(seqTime time.Time, peer netip.Addr) bool {
 		return false
 	}
 	if !seqTime.Equal(s.hopTime) {
+		// Drop the copies of the frame before, with their memory, so that
+		// one that came through many peers does not keep it for good.
 		s.hopTime = seqTime
-		s.hopPeers = s.hopPeers[:0]
+		s.hopCopies = nil
+		s.furtherHopCopies = 0
 	}
-	if slices.Contains(s.hopPeers, peer) {
-		return false
+	fromPeer := 0
+	for _, c := range s.hopCopies {
+		if c.peer != peer {
+			continue
+		}
+		if c.digest == digest {
+			return false
+		}
+		fromPeer++
 	}
-	s.hopPeers = append(s.hopPeers, peer)
+	if fromPeer > 0 {
+		if fromPeer >= maxPerPeer || s.furtherHopCopies >= maxFurther {
+			return false
+		}
+		s.furtherHopCopies++
+	}
+	s.hopCopies = append(s.hopCopies, hopCopy{peer: peer, digest: digest})
 	return true
+}
+
+// hopCopy is a copy of a router's hop frame that a peer delivered, by the
+// digest of the path that it came along; see TakeHopCopy.
+type hopCopy struct {
+	peer   netip.Addr
+	digest uint64
 }
 
 // ForwardHop reports whether this router forwards the router's hop frame dated

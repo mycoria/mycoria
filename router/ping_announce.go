@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -36,15 +37,31 @@ const (
 	// announceInterval, and 5 s after they start, so it holds back only the first
 	// announcement of a router that restarted within 5 s of its last one: the
 	// routers beyond its peers then learn of it only from its next announcement,
-	// announceInterval later. The copies of an announcement cycle are all
-	// forwarded, as a router dates the cycle's announcements the same; see
-	// AnnouncePingHandler.Send. A router of v0.6.0
+	// announceInterval later. The copies
+	// of an announcement cycle that this router takes, see announceCopiesPerPeer,
+	// and that add a route are all forwarded, as a router dates the cycle's
+	// announcements the same; see AnnouncePingHandler.Send. A router of v0.6.0
 	// dates each of them on its own, so that only the copies of its first-dated
 	// one are forwarded, and a peer of it that forwards a later-dated one can
 	// make the routers beyond refuse the other copies as delayed, and route to
 	// the router through that peer. TODO(router): drop the note on routers of
 	// v0.6.0 — waits on them being gone from the network.
 	announceForwardInterval = 10 * time.Second
+
+	// announceCopiesPerPeer is how many copies of an announcement, each of
+	// another path, this router takes from each peer; see
+	// state.Session.TakeHopCopy. A peer forwards each copy that reaches it on
+	// another path and adds a route, and this router keeps the best routes of
+	// them. Each copy costs this router the verification of up to
+	// maxAnnounceHops attachments, and one that adds a route a signature for
+	// each link that it is forwarded on, so that a peer can make it forward
+	// an announcement up to this many times.
+	announceCopiesPerPeer = 4
+
+	// announceFurtherCopies is how many copies of an announcement this router
+	// takes from all peers together after the first copy of each: enough for
+	// ten peers to have announceCopiesPerPeer each.
+	announceFurtherCopies = 30
 )
 
 var errAnnouncementIsLooping = errors.New("announcement is looping")
@@ -192,25 +209,39 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, _ *PingHea
 		return errors.New("announce ping requires recv link for handling")
 	}
 
-	// Accept one copy of an announcement per peer, before parsing its hops,
-	// whose signatures cost up to a millisecond each to verify for routers
-	// with post-quantum identities: parsePingMsg accepts copies of the
-	// origin's latest announcement, which every peer that forwards it
-	// delivers, so that a peer could otherwise replay it until a newer one
-	// comes and make this router verify, sign and forward it each time.
-	session := h.r.instance.State().GetSession(f.SrcIP())
-	if session == nil || !session.FirstHopDelivery(f.SequenceTime(), recvLink.Peer()) {
-		return errors.New("announcement delivered by this peer before, or superseded")
-	}
-
-	// Parse announement ping, including appendix data.
-	msg, hops, err := h.parseAnnouncePing(f, data, recvLink.Peer())
+	// Decode the announcement, including appendix data.
+	msg, attachments, err := h.decodeAnnouncePing(f, data, recvLink.Peer())
 	if err != nil {
 		// If the announcement is looping, ignore it.
 		if errors.Is(err, errAnnouncementIsLooping) {
 			return nil
 		}
 
+		return fmt.Errorf("parse announce ping: %w", err)
+	}
+
+	// Take the copy of each path once, and at most announceCopiesPerPeer of them
+	// from a peer and announceFurtherCopies after the first ones, before
+	// verifying its attachments, whose signatures cost up to a millisecond each
+	// to verify for routers with post-quantum identities: parsePingMsg accepts
+	// copies of the origin's latest announcement, which every peer that forwards
+	// it delivers, one for each path that reaches the peer, so that a peer could
+	// otherwise replay one until a newer one comes, or make up copies, and make
+	// this router verify, sign and forward each one. A copy whose attachments
+	// then fail to verify still counts; see TakeHopCopy for what that costs the
+	// other peers.
+	path := make([]netip.Addr, len(attachments))
+	for i, a := range attachments {
+		path[i] = a.attached.Router.IP
+	}
+	session := h.r.instance.State().GetSession(f.SrcIP())
+	if session == nil || !session.TakeHopCopy(f.SequenceTime(), recvLink.Peer(), path, announceCopiesPerPeer, announceFurtherCopies) {
+		return errors.New("announcement path taken before, over the limits, or superseded")
+	}
+
+	// Verify the attachments.
+	hops, err := h.verifyAnnounceHops(f, attachments)
+	if err != nil {
 		return fmt.Errorf("parse announce ping: %w", err)
 	}
 
@@ -458,18 +489,19 @@ func checkAnnounceChain(self, msgTo netip.Addr, attachments []signedAttachment) 
 	return nil
 }
 
-// parseAnnouncePing returns the message and the hops of the announcement f,
-// with the ping data pingData, which the peer delivered: the hops in the
-// order of the attachments, the peer's first. It returns
+// decodeAnnouncePing returns the message and the attachments of the
+// announcement f, with the ping data pingData, which the peer delivered: the
+// attachments in their order, the peer's first. It returns
 // errAnnouncementIsLooping for an announcement that this router forwarded
-// before. It decodes every attachment, and checks their number, that this
-// router is not among them, that the peer added the outermost one, or sent
-// the announcement if it has none, and the chain of the routers that the
-// parts name, see checkAnnounceChain, before it verifies any attachment,
-// as the signature of a router with a post-quantum identity costs up to a
-// millisecond to verify, so that an announcement that fails those checks
-// costs no verification.
-func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, peer netip.Addr) (*AnnouncePingMsg, []m.SwitchHop, error) {
+// before. It checks the number of attachments, that this router, the origin
+// and no router twice are among them, that the peer added the outermost one,
+// or sent the announcement if it has none, and the chain of the routers that
+// the parts name, see
+// checkAnnounceChain, but verifies no signature, which verifyAnnounceHops
+// does: the signature of a router with a post-quantum identity costs up to a
+// millisecond to verify, so that an announcement that fails those checks, or
+// a copy that this router does not take, costs no verification.
+func (h *AnnouncePingHandler) decodeAnnouncePing(f frame.Frame, pingData []byte, peer netip.Addr) (*AnnouncePingMsg, []signedAttachment, error) {
 	// Parse announce msg.
 	msg := &AnnouncePingMsg{}
 	err := cbor.Unmarshal(pingData, msg)
@@ -496,6 +528,16 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, 
 			return nil, nil, errAnnouncementIsLooping
 		}
 
+		// Refuse a path through the origin or through a router twice, which
+		// no router forwards, so that a peer cannot make up paths by
+		// repeating its own hop.
+		repeated := slices.ContainsFunc(attachments, func(a signedAttachment) bool {
+			return a.attached.Router.IP == attached.Router.IP
+		})
+		if repeated || attached.Router.IP == f.SrcIP() {
+			return nil, nil, fmt.Errorf("announce attachment at layer %d: path through %s twice", i, attached.Router.IP)
+		}
+
 		attachments = append(attachments, signedAttachment{attached, signed, sig})
 
 		// Set apx to next attachment.
@@ -515,14 +557,19 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, 
 		return nil, nil, err
 	}
 
-	// Check the attachments' signatures, add their routers if new, and
-	// return their hops.
+	return msg, attachments, nil
+}
+
+// verifyAnnounceHops verifies the signatures of the attachments of the
+// announcement f, as decodeAnnouncePing returns them, adds their routers if
+// new, and returns their hops in the order of the attachments.
+func (h *AnnouncePingHandler) verifyAnnounceHops(f frame.Frame, attachments []signedAttachment) ([]m.SwitchHop, error) {
 	hops := make([]m.SwitchHop, 0, len(attachments))
 	signingContext := h.signingContext(f)
 	for i, a := range attachments {
-		err = h.checkAnnouncePingAttachment(a.attached, a.signed, a.sig, signingContext)
+		err := h.checkAnnouncePingAttachment(a.attached, a.signed, a.sig, signingContext)
 		if err != nil {
-			return nil, nil, fmt.Errorf("attachment of %s at layer %d: %w", a.attached.Router.IP, i+1, err)
+			return nil, fmt.Errorf("attachment of %s at layer %d: %w", a.attached.Router.IP, i+1, err)
 		}
 		hops = append(hops, m.SwitchHop{
 			Router:       a.attached.Router.IP,
@@ -532,7 +579,7 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, 
 		})
 	}
 
-	return msg, hops, nil
+	return hops, nil
 }
 
 // parseAnnounceAttachment splits the appendix apx into the hop attachment, the

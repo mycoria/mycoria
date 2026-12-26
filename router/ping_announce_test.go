@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"net/netip"
 	"slices"
@@ -203,6 +204,12 @@ func testOriginAt(t *testing.T, receiver *Router, origin *m.Address, msg *Announ
 func testForwarded(t *testing.T, receiver *Router, f frame.Frame, forwarders []*m.Address) frame.Frame {
 	t.Helper()
 
+	return testHops(t, receiver, f, testPath(receiver, forwarders...))
+}
+
+// testPath returns a hop attachment of each of the forwarders, the first one
+// added first, each naming the next forwarder, or the receiver.
+func testPath(receiver *Router, forwarders ...*m.Address) []testHop {
 	hops := make([]testHop, len(forwarders))
 	for i, id := range forwarders {
 		hops[i] = testHop{id: id, to: receiver.instance.Identity().IP}
@@ -210,14 +217,16 @@ func testForwarded(t *testing.T, receiver *Router, f frame.Frame, forwarders []*
 			hops[i].to = forwarders[i+1].IP
 		}
 	}
-	return testHops(t, receiver, f, hops)
+	return hops
 }
 
 // testHop is a hop attachment of the router id that names to, or no router if
-// to is the zero address, signed by signer, or by id if signer is nil.
+// to is the zero address, with the delay, signed by signer, or by id if
+// signer is nil.
 type testHop struct {
 	id     *m.Address
 	to     netip.Addr
+	delay  uint16
 	signer *m.Address
 }
 
@@ -229,7 +238,7 @@ func testHops(t *testing.T, receiver *Router, f frame.Frame, hops []testHop) fra
 	signingContext := receiver.AnnouncePing.signingContext(f)
 	var apx []byte
 	for _, hop := range hops {
-		data, err := cbor.Marshal(AnnouncePingAttachment{Router: hop.id.PublicAddress, NextAttachment: apx, To: hop.to})
+		data, err := cbor.Marshal(AnnouncePingAttachment{Router: hop.id.PublicAddress, Delay: hop.delay, NextAttachment: apx, To: hop.to})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -248,6 +257,17 @@ func testHops(t *testing.T, receiver *Router, f frame.Frame, hops []testHop) fra
 		t.Fatal(err)
 	}
 	return forwarded
+}
+
+// parseAnnouncePing returns the hops of the announcement f, with the ping
+// data pingData, which the peer delivered, decoded and verified as Handle
+// does, but without taking the copy.
+func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, peer netip.Addr) ([]m.SwitchHop, error) {
+	_, attachments, err := h.decodeAnnouncePing(f, pingData, peer)
+	if err != nil {
+		return nil, err
+	}
+	return h.verifyAnnounceHops(f, attachments)
 }
 
 // deliveringPeer returns the peer that delivers an announcement from origin
@@ -297,7 +317,7 @@ func TestAnnouncementHops(t *testing.T) {
 			}
 			for _, n := range []int{0, 1, maxAnnounceHops, maxAnnounceHops + 1} {
 				f, body := testAnnouncement(t, receiver, origin, forwarders[:n])
-				_, hops, err := receiver.AnnouncePing.parseAnnouncePing(f, body, deliveringPeer(origin, forwarders[:n]))
+				hops, err := receiver.AnnouncePing.parseAnnouncePing(f, body, deliveringPeer(origin, forwarders[:n]))
 				f.ReturnToPool()
 				switch {
 				case n > maxAnnounceHops && err == nil:
@@ -382,7 +402,7 @@ func testBadHopSignature(t *testing.T, kpType crop.KeyPairType, known, otherID b
 		apx[len(apx)-1] ^= 1
 	}
 
-	_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body, signer.IP)
+	_, err := receiver.AnnouncePing.parseAnnouncePing(f, body, signer.IP)
 	if err == nil {
 		t.Fatal("announcement taken")
 	}
@@ -423,7 +443,7 @@ func TestAnnouncementWithRefusedHopIdentity(t *testing.T) {
 			apx := f.AppendixData()
 			apx[len(apx)-1] ^= 1
 
-			_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body, hop.IP)
+			_, err := receiver.AnnouncePing.parseAnnouncePing(f, body, hop.IP)
 			if !errors.Is(err, state.ErrIdentityNotAccepted) {
 				t.Fatalf("got %v, want %v", err, state.ErrIdentityNotAccepted)
 			}
@@ -474,7 +494,7 @@ func TestAnnouncementChecksBeforeVerifying(t *testing.T) {
 			f, body := testAnnouncement(t, receiver, origin, forwarders)
 			defer f.ReturnToPool()
 
-			_, _, err := receiver.AnnouncePing.parseAnnouncePing(f, body, peer)
+			_, err := receiver.AnnouncePing.parseAnnouncePing(f, body, peer)
 			switch {
 			case err == nil:
 				t.Fatal("announcement taken")
@@ -504,23 +524,44 @@ func (l testLink) SwitchLabel() m.SwitchLabel { return l.label }
 func (l testLink) Latency() uint16            { return 1 }
 func (l testLink) Lite() bool                 { return false }
 
-// TestAnnouncementReplayFromPeer checks that a router handles an
-// announcement once per peer that delivers it, so that a peer cannot make it
-// verify, sign and forward the origin's latest announcement again by
-// replaying it, while the copies that other peers deliver are still handled.
-// The handler leaves the frame of every copy to its caller, which returns it to
+// TestAnnouncementReplayFromPeer checks that a router handles the copy of
+// each path of an announcement once, and at most announceCopiesPerPeer of them
+// from a peer, so that a peer cannot make it verify, sign and forward the
+// origin's latest announcement again by replaying it or by changing or
+// repeating its own hop, nor more than a few times with paths of its own
+// making, while the
+// copies of other paths, which the peer or other peers deliver, are still
+// handled, and a better path that the peer delivers after another becomes a
+// route. A path is taken after its decoding checks and before its hops are
+// verified, so that a copy that fails those checks takes no slot, and a peer
+// cannot make the router verify a path again with a forged copy first. The
+// handler leaves the frame of every copy to its caller, which returns it to
 // the pool: a second return would panic. The steps run in order on one receiving router.
 func TestAnnouncementReplayFromPeer(t *testing.T) {
 	t.Parallel()
 
+	if announceCopiesPerPeer < 3 {
+		t.Fatal("the steps take three paths from the peer before those up to its limit")
+	}
+
 	receiver := newTestRouterWithConfig(t, &config.Config{Router: config.Router{Stub: true}})
-	origin := newTestIdentity(t, crop.KeyPairTypeEd25519)
+	// The origin has a routing address, so that the receiver keeps routes to
+	// it.
+	origin, _, err := m.GenerateRoutableAddressOfType(t.Context(), crop.KeyPairTypeEd25519, []netip.Prefix{m.RoutingAddressPrefix}, nil, 0xFFFF)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a, b := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519)
+	// Routers before a, which make other paths through it.
+	before := make([]*m.Address, announceCopiesPerPeer)
+	for i := range before {
+		before[i] = newTestIdentity(t, crop.KeyPairTypeEd25519)
+	}
 	// The message names no peer, as v0.6.0's do, as the test delivers it
-	// through two.
-	announcement, body := testOrigin(t, receiver, origin, &AnnouncePingMsg{})
+	// through two, and expires, so that its paths become routes.
+	announcement, body := testOrigin(t, receiver, origin, &AnnouncePingMsg{Expires: time.Now().Add(time.Hour)})
 	defer announcement.ReturnToPool()
-	err := receiver.instance.State().AddRouter(&origin.PublicAddress, false)
+	err = receiver.instance.State().AddRouter(&origin.PublicAddress, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,24 +570,57 @@ func TestAnnouncementReplayFromPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, step := range []struct {
+	type step struct {
 		name    string
-		via     *m.Address
+		hops    []testHop // the last one's router delivers it
 		handled bool
-	}{
-		{"copy from a peer", a, true},
-		{"replay from the peer", a, false},
-		{"copy from another peer", b, true},
-		{"replay from the other peer", b, false},
-	} {
-		f := testForwarded(t, receiver, announcement, []*m.Address{step.via})
-		f.SetRecvLink(testLink{peer: step.via.IP, label: 1})
+		best    int // the routers on the best route to the origin after it, if not 0
+	}
+	delayed := testPath(receiver, a)
+	delayed[0].delay = 7
+	forged := testPath(receiver, before[1], a)
+	forged[0].signer = before[2]
+	broken := testPath(receiver, before[0], a)
+	broken[0].to = b.IP
+	steps := []step{
+		{"the peer's copy of a path with a broken chain", broken, false, 0},
+		{"copy of a longer path from a peer", testPath(receiver, before[0], a), true, 4},
+		{"replay of that copy", testPath(receiver, before[0], a), false, 0},
+		{"copy of a shorter path from the peer", testPath(receiver, a), true, 3},
+		{"replay from the peer", testPath(receiver, a), false, 0},
+		{"the peer's copy of a path that repeats its hop", testPath(receiver, a, a), false, 0},
+		{"the peer's copy of a path through the origin", testPath(receiver, origin, a), false, 0},
+		{"the peer's copy of that path with another delay", delayed, false, 0},
+		{"copy from another peer", testPath(receiver, b), true, 0},
+		{"replay from the other peer", testPath(receiver, b), false, 0},
+		{"the peer's copy of a path with a forged hop", forged, false, 0},
+		{"the peer's copy of that path with the hop signed", testPath(receiver, before[1], a), false, 0},
+	}
+	// Further paths from the peer, which delivered three, up to its limit and
+	// one over it.
+	for i := 2; i < len(before); i++ {
+		steps = append(steps, step{
+			fmt.Sprintf("path %d of the peer, which takes %d", i+2, announceCopiesPerPeer),
+			testPath(receiver, before[i], a),
+			i+2 <= announceCopiesPerPeer,
+			0,
+		})
+	}
+	for _, step := range steps {
+		f := testHops(t, receiver, announcement, step.hops)
+		f.SetRecvLink(testLink{peer: step.hops[len(step.hops)-1].id.IP, label: 1})
 		err := receiver.AnnouncePing.Handle(testWorker(t), f, &PingHeader{}, body)
 		if handled := err == nil; handled != step.handled {
 			t.Errorf("%s: handled %v (%v), want %v", step.name, handled, err, step.handled)
 		}
 		if testutil.ReturnedToPool(f) {
 			t.Errorf("%s: frame not left to the caller", step.name)
+		}
+		if step.best != 0 {
+			rte, _ := receiver.table.LookupNearest(origin.IP)
+			if rte == nil || rte.DstIP != origin.IP || rte.NextHop != a.IP || len(rte.Path.Hops) != step.best {
+				t.Errorf("%s: best route %+v, want %d routers through the peer", step.name, rte, step.best)
+			}
 		}
 	}
 }
@@ -818,7 +892,7 @@ func TestAnnounceChain(t *testing.T) {
 				peer = hops[len(hops)-1].id.IP
 			}
 
-			_, _, err := receiver.AnnouncePing.parseAnnouncePing(forwarded, body, peer)
+			_, err := receiver.AnnouncePing.parseAnnouncePing(forwarded, body, peer)
 			if test.broken != errors.Is(err, errAnnounceChainBroken) || (!test.broken && err != nil) {
 				t.Fatalf("got %v; want a broken chain: %v", err, test.broken)
 			}
@@ -1042,7 +1116,7 @@ func TestForwardNamesEachLink(t *testing.T) {
 		{"c takes its copy", c, sent[cIP], false},
 		{"b refuses the copy of c", b, sent[cIP], true},
 	} {
-		_, _, err := test.receiver.AnnouncePing.parseAnnouncePing(test.f, body, forwarder.instance.Identity().IP)
+		_, err := test.receiver.AnnouncePing.parseAnnouncePing(test.f, body, forwarder.instance.Identity().IP)
 		if test.broken != errors.Is(err, errAnnounceChainBroken) || (!test.broken && err != nil) {
 			t.Errorf("%s: got %v; want a broken chain: %v", test.name, err, test.broken)
 		}
@@ -1088,7 +1162,7 @@ func TestForwardAnnouncementAfterHeldBackOne(t *testing.T) {
 		link      peering.Link
 		forwarded bool
 	}{
-		{"held back", held, []testHop{{id: holder, to: forwarder.instance.Identity().IP}}, fromHolder, true},
+		{"held back", held, testPath(forwarder, holder), fromHolder, true},
 		{"next", held.Add(announceForwardInterval), nil, fromOrigin, true},
 		{"too soon after", held.Add(announceForwardInterval + time.Second), nil, fromOrigin, false},
 	} {

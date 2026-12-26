@@ -55,10 +55,13 @@ type Session struct {
 	// latest is the latest sequence time accepted from the router; see
 	// checkSignedTime.
 	latest time.Time
-	// hopTime is the sequence time of the router's hop frame that the peers
-	// in hopPeers delivered; see FirstHopDelivery.
-	hopTime  time.Time
-	hopPeers []netip.Addr
+	// hopTime is the sequence time of the router's hop frame whose copies
+	// this router took, which hopCopies holds, at most maxPerPeer for each
+	// peer that delivered one, and furtherHopCopies is how many of them came
+	// after the first one of their peer; see TakeHopCopy.
+	hopTime          time.Time
+	hopCopies        []hopCopy
+	furtherHopCopies int
 	// forwardedHop is the sequence time of the router's hop frame that this
 	// router forwarded last; see ForwardHop.
 	forwardedHop time.Time

@@ -8,7 +8,7 @@ transition from v0.6.0 ends.
 
 With the formats of v0.6.0, a router that forwards an announcement can strip the hop
 attachments before its own and claim to neighbour the origin (`router/ping_announce.go`,
-`parseAnnouncePing`). The routing table prefers the shorter route, so the forwarder attracts
+`decodeAnnouncePing`). The routing table prefers the shorter route, so the forwarder attracts
 the traffic for the origin, and can drop it or delay it. Each attachment is signed by its
 hop, but nothing in it names the router that comes after it, so the signed parts still
 verify once the parts between them are gone.
@@ -79,9 +79,9 @@ type AnnouncePingAttachment struct {
 - The forward loop sets `attach.To` to the peer of the link that it sends on; it already
   marshals and signs one attachment per link. It sends through the handler's `send` hook,
   as the origin's cycle does, so that a test sees each forwarded frame.
-- `parseAnnouncePing` checks the chain with `checkAnnounceChain`, after its check that the
-  peer added the outermost attachment and **before** it verifies any signature, as cheap
-  checks come first. The check walks the attachments outermost first: the first's `To` must be self, each
+- `decodeAnnouncePing` checks the chain with `checkAnnounceChain`, after its check that the
+  peer added the outermost attachment, and **before** `Handle` takes the copy and
+  `verifyAnnounceHops` verifies any signature, as cheap checks come first. The check walks the attachments outermost first: the first's `To` must be self, each
   next one's `To` the `Router.IP` of the one before; after the loop, `msg.To` must be the
   innermost attachment's router, or self without attachments. A set `To` that is not the
   next router fails with a sentinel error, `errAnnounceChainBroken`; a part without `To`
@@ -96,7 +96,7 @@ type AnnouncePingAttachment struct {
   no `To`: when the transition ends, "without `To`" covers them too.
 
 The doc comments of `AnnouncePingMsg`, `AnnouncePingAttachment`, `checkAnnounceChain` and
-`parseAnnouncePing` describe the field.
+`decodeAnnouncePing` describe the field.
 
 ## Security
 
