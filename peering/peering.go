@@ -1,6 +1,7 @@
 package peering
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -165,20 +166,26 @@ func (p *Peering) GetLinks() []Link {
 	return list
 }
 
-// AddLink adds the link to the peering list. It returns ErrAlreadyLinked,
-// and leaves the listed link alone, if another link to the same peer is
-// listed: a router keeps one link per peer. startHandshake already refuses a
-// handshake with a listed peer, so this guards that rule rather than
-// enforcing it.
-func (p *Peering) AddLink(link Link) error {
+// AddLink adds the link to the peering list and assigns its switch label. It
+// returns ErrAlreadyLinked, and leaves the listed link alone, if a link to the
+// same peer is listed: a router keeps one link per peer. startHandshake
+// already refuses a handshake with a listed peer, so this guards that rule
+// rather than enforcing it. The lock that lists the link also covers the
+// choice of its label, so that two links that are added at once cannot get the
+// same one: the switch would send the frames for one to the other.
+func (p *Peering) AddLink(link *LinkBase) error {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()
 
-	if listed := p.links[link.Peer()]; listed != nil && listed != link {
+	if p.links[link.Peer()] != nil {
 		return ErrAlreadyLinked
 	}
+	label, err := p.freeSwitchLabel(link.Peer())
+	if err != nil {
+		return err
+	}
 
-	_, err := p.instance.RoutingTable().AddRoute(m.RoutingTableEntry{
+	_, err = p.instance.RoutingTable().AddRoute(m.RoutingTableEntry{
 		DstIP:   link.Peer(),
 		NextHop: link.Peer(),
 		Source:  m.RouteSourcePeer,
@@ -187,10 +194,42 @@ func (p *Peering) AddLink(link Link) error {
 		return fmt.Errorf("add link to routing table: %w", err)
 	}
 
+	link.switchLabel = label
 	p.links[link.Peer()] = link
-	p.linksByLabel[link.SwitchLabel()] = link
+	p.linksByLabel[label] = link
 	p.instance.State().LinkUp(link.Peer())
 	return nil
+}
+
+// freeSwitchLabel returns a switch label for a link to the peer that no listed
+// link has: the one derived from the peer's IP, or else a random one. The
+// caller holds linksLock, and lists the link before it releases it.
+func (p *Peering) freeSwitchLabel(peer netip.Addr) (m.SwitchLabel, error) {
+	// Derive label from address.
+	label, ok := m.DeriveSwitchLabelFromIP(peer)
+	if ok && label != 0 && p.linksByLabel[label] == nil {
+		return label, nil
+	}
+
+	// Try 100 times to generate a random short label for routable addresses.
+	if m.RoutingAddressPrefix.Contains(peer) {
+		for range 100 {
+			label, ok := m.GetRandomSwitchLabel(true)
+			if ok && label != 0 && p.linksByLabel[label] == nil {
+				return label, nil
+			}
+		}
+	}
+
+	// Then try 1000 time for a longer one.
+	for range 1000 {
+		label, ok := m.GetRandomSwitchLabel(false)
+		if ok && label != 0 && p.linksByLabel[label] == nil {
+			return label, nil
+		}
+	}
+
+	return 0, errors.New("no suitable switch label found")
 }
 
 // HandshakeInProgress returns whether a peering handshake with the router is
@@ -250,9 +289,10 @@ func (p *Peering) RemoveLink(link Link) {
 
 	// Only the listed link removes its peer: a link that AddLink refused,
 	// or whose setup failed after its peer was known, leaves the peer, its
-	// route, its pin and a label that it shares with the listed link alone.
+	// route and its pin alone.
 	if p.links[link.Peer()] == link {
 		delete(p.links, link.Peer())
+		delete(p.linksByLabel, link.SwitchLabel())
 		p.instance.RoutingTable().RemoveNextHop(link.Peer())
 		// The router table holds one former peer per source that the setup
 		// limits count, so that a source cannot get a new network for each
@@ -268,9 +308,6 @@ func (p *Peering) RemoveLink(link Link) {
 		if len(p.links) == 0 && link.Uptime() >= minTriggerUptime && !p.mgr.IsDone() {
 			p.TriggerPeering()
 		}
-	}
-	if p.linksByLabel[link.SwitchLabel()] == link {
-		delete(p.linksByLabel, link.SwitchLabel())
 	}
 }
 

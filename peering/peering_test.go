@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,14 +24,13 @@ import (
 
 // testLink returns a link to peer over one end of a pipe, so that Close can
 // close it.
-func testLink(t *testing.T, p *Peering, peer netip.Addr, label m.SwitchLabel, outgoing bool) *LinkBase {
+func testLink(t *testing.T, p *Peering, peer netip.Addr, outgoing bool) *LinkBase {
 	t.Helper()
 
 	conn, other := net.Pipe()
 	t.Cleanup(func() { _ = other.Close() })
 	link := newLinkBase(conn, nil, outgoing, p)
 	link.peer = peer
-	link.switchLabel = label
 	return link
 }
 
@@ -89,51 +89,88 @@ func waitFor(t *testing.T, what string, done func() bool) {
 // TestAddLinkKeepsListedLink checks that AddLink refuses a second link to a
 // listed peer and leaves the listed link open, and that removing the refused
 // link leaves the peer listed, routed and pinned, and the listed link's label
-// listed, also when both links have the same label, as links to one peer
-// derive it from the peer's IP.
+// listed.
 func TestAddLinkKeepsListedLink(t *testing.T) {
 	t.Parallel()
 
+	i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(i, nil)
 	peer := netip.MustParseAddr("fd00::1")
+	listed, added := testLink(t, p, peer, false), testLink(t, p, peer, true)
+	err := p.AddLink(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = p.AddLink(added)
+	if !errors.Is(err, ErrAlreadyLinked) {
+		t.Fatalf("got %v, want %v", err, ErrAlreadyLinked)
+	}
+	if listed.IsClosing() {
+		t.Fatal("listed link closed")
+	}
+
+	p.RemoveLink(added)
+	if p.GetLink(peer) != Link(listed) || p.GetLinkByLabel(listed.SwitchLabel()) != Link(listed) {
+		t.Fatal("listed link not listed")
+	}
+	if _, routed := i.RoutingTable().LookupNearest(peer); !routed {
+		t.Fatal("peer not routed")
+	}
+	if !i.State().ReplayInfo(peer).Pinned {
+		t.Fatal("peer not pinned")
+	}
+}
+
+// TestAddLinkGivesEachLinkItsLabel checks that links that are added at the
+// same time, to peers whose IPs derive the same switch label, all get listed,
+// each with a label of its own, and that removing them frees the labels: two
+// links with one label would have the switch send the frames for one of them
+// to the other.
+func TestAddLinkGivesEachLinkItsLabel(t *testing.T) {
+	t.Parallel()
+
 	for _, test := range []struct {
-		name       string
-		addedLabel m.SwitchLabel
+		name  string
+		first netip.Addr // the others differ from it in the fifth byte only
 	}{
-		{"other label", 2},
-		{"same label", 1},
+		{"routable", netip.MustParseAddr("fd1f::1234")},
+		{"private", netip.MustParseAddr("fd80::1234")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
-			p := New(i, nil)
-			listed := testLink(t, p, peer, 1, false)
-			added := testLink(t, p, peer, test.addedLabel, true)
-			err := p.AddLink(listed)
-			if err != nil {
-				t.Fatal(err)
+			derived, ok := m.DeriveSwitchLabelFromIP(test.first)
+			if !ok {
+				t.Fatal("no label derived")
 			}
+			p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+			links := make([]*LinkBase, 40)
+			var added sync.WaitGroup
+			for n := range links {
+				ip := test.first.As16()
+				ip[4] = byte(n)
+				links[n] = testLink(t, p, netip.AddrFrom16(ip), false)
+				added.Go(func() {
+					err := p.AddLink(links[n])
+					if err != nil {
+						t.Errorf("link %d: %v", n, err)
+					}
+				})
+			}
+			added.Wait()
 
-			err = p.AddLink(added)
-			if !errors.Is(err, ErrAlreadyLinked) {
-				t.Fatalf("got %v, want %v", err, ErrAlreadyLinked)
+			if p.GetLinkByLabel(derived) == nil {
+				t.Errorf("no link has the derived label %d", derived)
 			}
-			if listed.IsClosing() {
-				t.Fatal("listed link closed")
-			}
-
-			p.RemoveLink(added)
-			if p.GetLink(peer) != Link(listed) || p.GetLinkByLabel(1) != Link(listed) {
-				t.Fatal("listed link not listed")
-			}
-			if test.addedLabel != 1 && p.GetLinkByLabel(test.addedLabel) != nil {
-				t.Fatal("refused link's label listed")
-			}
-			if _, routed := i.RoutingTable().LookupNearest(peer); !routed {
-				t.Fatal("peer not routed")
-			}
-			if !i.State().ReplayInfo(peer).Pinned {
-				t.Fatal("peer not pinned")
+			for n, link := range links {
+				if p.GetLink(link.Peer()) != Link(link) || p.GetLinkByLabel(link.SwitchLabel()) != Link(link) {
+					t.Errorf("link %d not listed by its peer and its label %d", n, link.SwitchLabel())
+				}
+				p.RemoveLink(link)
+				if p.GetLinkByLabel(link.SwitchLabel()) != nil {
+					t.Errorf("label %d of removed link %d still taken", link.SwitchLabel(), n)
+				}
 			}
 		})
 	}
@@ -165,7 +202,7 @@ func TestStartHandshake(t *testing.T) {
 		t.Fatal("released router in progress")
 	}
 
-	err = p.AddLink(testLink(t, p, router, 1, false))
+	err = p.AddLink(testLink(t, p, router, false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +304,7 @@ func TestHandshakeGate(t *testing.T) {
 	}
 
 	first.a.endHandshake()
-	err = pA.AddLink(testLink(t, pA, routerB, 1, false))
+	err = pA.AddLink(testLink(t, pA, routerB, false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,7 +651,7 @@ func TestRemoveLinkTriggersPeering(t *testing.T) {
 		}
 	}
 
-	p.RemoveLink(testLink(t, p, netip.Addr{}, 0, true))
+	p.RemoveLink(testLink(t, p, netip.Addr{}, true))
 	if triggered() {
 		t.Fatal("link whose setup failed triggered peering")
 	}
@@ -626,7 +663,7 @@ func TestRemoveLinkTriggersPeering(t *testing.T) {
 		{minTriggerUptime - time.Second, false},
 		{minTriggerUptime, true},
 	} {
-		link := testLink(t, p, netip.MustParseAddr("fd00::1"), 1, true)
+		link := testLink(t, p, netip.MustParseAddr("fd00::1"), true)
 		link.started = time.Now().Add(-test.uptime)
 		err := p.AddLink(link)
 		if err != nil {
@@ -678,12 +715,12 @@ func TestRemoveLinkHoldsOneFormerPeerPerSource(t *testing.T) {
 		{netip.MustParseAddr("fd00::5"), "[2001:db8:1:2::1]:1001"},
 		{netip.MustParseAddr("fd00::6"), "[2001:db8:2::1]:1001"},
 	}
-	for n, step := range steps {
+	for _, step := range steps {
 		err := i.State().AddRouter(&m.PublicAddress{IP: step.peer, Type: crop.KeyPairTypeEd25519}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		link := testLink(t, p, step.peer, m.SwitchLabel(n+1), true)
+		link := testLink(t, p, step.peer, true)
 		link.conn = remoteAddrConn{Conn: link.conn, addr: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(step.remote))}
 		err = p.AddLink(link)
 		if err != nil {

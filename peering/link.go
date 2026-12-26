@@ -681,11 +681,7 @@ func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 		if cmlErr == nil && cml != nil {
 			link.geoMark = fmt.Sprintf("%s (%s)", cml.Country, cml.Continent)
 		}
-		// Assign switch label.
-		err = link.assignSwitchLabel()
-	}
-	if err == nil {
-		// Add link to peerings.
+		// Add link to peerings, which assigns its switch label.
 		err = link.peering.AddLink(link)
 	}
 	if err != nil {
@@ -728,11 +724,7 @@ func (link *LinkBase) handleSetup(mgr *mgr.Manager) (*LinkBase, error) {
 		if cmlErr == nil && cml != nil {
 			link.geoMark = fmt.Sprintf("%s (%s)", cml.Country, cml.Continent)
 		}
-		// Assign switch label.
-		err = link.assignSwitchLabel()
-	}
-	if err == nil {
-		// Add link to peerings.
+		// Add link to peerings, which assigns its switch label.
 		err = link.peering.AddLink(link)
 	}
 	if err != nil {
@@ -819,37 +811,6 @@ func (link *LinkBase) handleSetupMessages(client bool) (_ *peeringRequestState, 
 		}
 	}
 	return nil, errors.New("too much setup")
-}
-
-func (link *LinkBase) assignSwitchLabel() error {
-	// Derive label from address.
-	label, ok := m.DeriveSwitchLabelFromIP(link.peer)
-	if ok && label != 0 && link.peering.GetLinkByLabel(label) == nil {
-		link.switchLabel = label
-		return nil
-	}
-
-	// Try 100 times to generate a random short label for routable addresses.
-	if m.RoutingAddressPrefix.Contains(link.peer) {
-		for i := 0; i < 100; i++ {
-			label, ok := m.GetRandomSwitchLabel(true)
-			if ok && label != 0 && link.peering.GetLinkByLabel(label) == nil {
-				link.switchLabel = label
-				return nil
-			}
-		}
-	}
-
-	// Then try 1000 time for a longer one.
-	for i := 0; i < 1000; i++ {
-		label, ok := m.GetRandomSwitchLabel(false)
-		if ok && label != 0 && link.peering.GetLinkByLabel(label) == nil {
-			link.switchLabel = label
-			return nil
-		}
-	}
-
-	return errors.New("no suitable switch label found")
 }
 
 func (link *LinkBase) getFallbackLatency() uint16 {
