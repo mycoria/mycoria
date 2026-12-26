@@ -356,25 +356,12 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, _ *PingHea
 		return nil
 	}
 
-	// Select peers to forward to.
-	var forwardTo []peering.Link
-	if f.DstIP() == m.RouterAddress {
-		// If announcement is destined for all routers, forward to all links.
-		forwardTo = h.links()
-	} else {
-		// Otherwise, only forward to best next hop.
-		rte, _ := h.r.table.LookupNearestRoute(f.DstIP())
-		if rte == nil {
-			return errors.New("not routing: table empty")
-		}
-		forwardTo = []peering.Link{h.r.instance.Peering().GetLink(rte.NextHop)}
-	}
-
-	// Forward to all peers, except where it came from.
+	// Forward to all peers, except where it came from: an announcement goes to
+	// all routers, see checkPingFrame.
 	apx := f.AppendixData()
 	signingContext := h.signingContext(f)
 forwardToPeers:
-	for _, sendLink := range forwardTo {
+	for _, sendLink := range h.links() {
 		// Check if the announcement should be forwarded to this link.
 		switch {
 		case sendLink == nil:

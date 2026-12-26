@@ -347,13 +347,16 @@ var (
 	// errPingToAllType is returned for a ping to all routers, hop pings aside,
 	// that is not a disconnect ping.
 	errPingToAllType = errors.New("ping to all routers is not a disconnect ping")
+
+	// errPingNotToAll is returned for a disconnect ping or an announcement to
+	// one router.
+	errPingNotToAll = errors.New("ping goes to all routers only")
 )
 
 // parsePingMsg checks and opens the ping of the frame, adds its router to the
-// table if that is new, and returns the ping's header and body. Before it
-// changes anything, it refuses a signed frame that holds no ping, a hop ping
-// that is not an announcement, and another ping to all routers that is not a
-// disconnect ping.
+// table if that is new, and returns the ping's header and body. It refuses a
+// signed frame that holds no ping, or a ping that checkPingFrame refuses,
+// before it changes anything, and a sealed one once it is open.
 func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err error) {
 	// Check the header of a signed ping before its router gets into the table
 	// and Unseal records the signed time. The messages of the peering handshake
@@ -371,17 +374,9 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse ping header: %w", err)
 		}
-		// Take only announcements as hop pings: routers send no other pings as
-		// such, and a hop ping of another type would get past the replay check,
-		// which lets duplicates of hop pings through, and repeat its effect.
-		if hopPing && hdr.PingType != announcePingType {
-			return nil, nil, fmt.Errorf("%w: %s", errHopPingType, m.SafeString(hdr.PingType))
-		}
-		// Take only disconnect pings as other pings to all routers: routers send
-		// no others as such, and one that is answered, such as a hello, could
-		// have every router that gets it answer.
-		if !hopPing && f.DstIP() == m.RouterAddress && hdr.PingType != disconnectPingType {
-			return nil, nil, fmt.Errorf("%w: %s", errPingToAllType, m.SafeString(hdr.PingType))
+		err = checkPingFrame(f, hopPing, hdr.PingType)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 
@@ -418,9 +413,38 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse ping header: %w", err)
 		}
+		err = checkPingFrame(f, hopPing, hdr.PingType)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return hdr, f.MessageData()[dataOffset:], nil
+}
+
+// checkPingFrame returns an error if routers do not send pings of the type in
+// a frame such as f, by its message type, of which hopPing says whether it is
+// one of hop pings, and its destination.
+func checkPingFrame(f frame.Frame, hopPing bool, pingType string) error {
+	toAll := f.DstIP() == m.RouterAddress
+	switch {
+	case hopPing && pingType != announcePingType:
+		// A hop ping of another type would get past the replay check, which
+		// lets duplicates of hop pings through, and repeat its effect.
+		return fmt.Errorf("%w: %s", errHopPingType, m.SafeString(pingType))
+
+	case !hopPing && toAll && pingType != disconnectPingType:
+		// One that is answered, such as a hello, could have every router that
+		// gets it answer.
+		return fmt.Errorf("%w: %s", errPingToAllType, m.SafeString(pingType))
+
+	case !toAll && (pingType == announcePingType || pingType == disconnectPingType):
+		// Their handlers pass them on to other routers, for which a ping to
+		// this one alone is not meant. A sealed ping to all routers does not
+		// get here; see handleFrame.
+		return fmt.Errorf("%w: %s", errPingNotToAll, m.SafeString(pingType))
+	}
+	return nil
 }
 
 // sessionFromPingHeader adds the router of the signed ping with the header to

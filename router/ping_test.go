@@ -393,6 +393,75 @@ func TestHopPingsAreAnnouncements(t *testing.T) {
 	}
 }
 
+// TestPingsToAllRoutersOnly checks that a router refuses a disconnect ping and
+// an announcement that is sent to it alone: a signed one before its time is
+// recorded, so that a ping that the sender dated before it is still taken, and
+// a sealed one once it is open. Neither removes the routes through the sender,
+// nor is it passed on to other routers, for which it is not meant.
+func TestPingsToAllRoutersOnly(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		pingType string
+		msg      any
+		msgType  frame.MessageType
+	}{
+		{disconnectPingType, &DisconnectPingMsg{GoingDown: true}, frame.RouterPing},
+		{disconnectPingType, &DisconnectPingMsg{GoingDown: true}, frame.RouterCtrl},
+		{announcePingType, &AnnouncePingMsg{}, frame.RouterPing},
+		{announcePingType, &AnnouncePingMsg{}, frame.RouterCtrl},
+		{announcePingType, &AnnouncePingMsg{}, frame.RouterHopPing},
+		{announcePingType, &AnnouncePingMsg{}, frame.RouterHopPingDeprecated},
+	} {
+		t.Run(fmt.Sprintf("%s type %d", test.pingType, test.msgType), func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			introduceTestRouters(t, sender, receiver)
+			senderIP, receiverIP := sender.instance.Identity().IP, receiver.instance.Identity().IP
+			client, server := testKeys(t, senderIP, receiverIP)
+			sender.instance.State().GetSession(receiverIP).SetEncryptionSession(client)
+			receiver.instance.State().GetSession(senderIP).SetEncryptionSession(server)
+			dst := netip.MustParseAddr("fd00::2")
+			addTestRoute(t, receiver, dst, senderIP, senderIP)
+			links := func() []peering.Link {
+				return []peering.Link{testLink{peer: netip.MustParseAddr("fd00::3")}}
+			}
+			send := func(f frame.Frame, _ netip.Addr) error {
+				t.Errorf("forwarded as %s: %q", f.MessageType(), f.MessageData())
+				return nil
+			}
+			receiver.DisconnectPing.links, receiver.DisconnectPing.send = links, send
+			receiver.AnnouncePing.links, receiver.AnnouncePing.send = links, send
+			w := testWorker(t)
+
+			data, err := cbor.Marshal(test.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			f, err := sender.pingFrame(sendPingOpts{dst: receiverIP, msgType: test.msgType, pingType: test.pingType, pingData: data}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.SetRecvLink(testLink{peer: senderIP})
+			err = receiver.handleFrame(w, f)
+			if !errors.Is(err, errPingNotToAll) {
+				t.Errorf("got %v, want %v", err, errPingNotToAll)
+			}
+
+			if rte, _ := receiver.table.LookupNearestRoute(dst); rte == nil || rte.DstIP != dst {
+				t.Error("refused ping removed the route through its sender")
+			}
+			earlier := testSignedPingOfType(t, sender, receiverIP, errorPingType, now.Add(-10*time.Millisecond))
+			err = receiver.handleFrame(w, earlier)
+			if err != nil {
+				t.Errorf("ping dated before the refused one: %v", err)
+			}
+		})
+	}
+}
+
 // TestPeeringFrameAsPingChangesNothing checks that each message of a peering
 // handshake that comes as a ping, as any node that connects to its router can
 // pass it on, is refused before its signed time is recorded: the receiver still
