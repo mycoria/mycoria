@@ -352,7 +352,14 @@ func (rt *RoutingTable) LookupNearestRoute(dst netip.Addr) (rte *RoutingTableEnt
 	return nearestNonStub, false
 }
 
-// LookupPossiblePaths looks the best possible entries for the given destination.
+// LookupPossiblePaths returns up to maxMatches entries for the given
+// destination, the best ones first: the routes to the destination, then those
+// to the routers nearest to it, none further away than maxDistance, if that
+// is not zero. It leaves out entries without a path, such as that of a peer
+// that has not announced itself yet, those whose path goes through a router
+// of avoid, and, if distinctNextHop is set, those with the next hop of a
+// better one. maxMatches must be at least 1. The entries are shared with the
+// table: do not change them. It is safe for concurrent use.
 func (rt *RoutingTable) LookupPossiblePaths(dst netip.Addr, maxMatches int, maxDistance AddrDistance, distinctNextHop bool, avoid []netip.Addr) []*RoutingTableEntry {
 	rt.lock.RLock()
 	defer rt.lock.RUnlock()
@@ -363,9 +370,10 @@ func (rt *RoutingTable) LookupPossiblePaths(dst netip.Addr, maxMatches int, maxD
 		return nil
 	}
 
-	// Iterate over nearest destinations and add possible paths.
+	// Add the best entry, then iterate over the nearest others and add
+	// possible paths.
 	possibleNextHops := make([]*RoutingTableEntry, 0, maxMatches)
-	rt.iterateNearest(dst, index, func(rte *RoutingTableEntry, distance AddrDistance) (done bool) {
+	add := func(rte *RoutingTableEntry, distance AddrDistance) (done bool) {
 		// Check if we have reached max distance.
 		if !maxDistance.IsZero() && maxDistance.Less(distance) {
 			return true
@@ -373,10 +381,17 @@ func (rt *RoutingTable) LookupPossiblePaths(dst netip.Addr, maxMatches int, maxD
 		// Add to possible paths.
 		possibleNextHops, done = addToPossiblePaths(possibleNextHops, rte, maxMatches, distinctNextHop, avoid)
 		return done
-	})
+	}
+	best := rt.entries[index]
+	if !add(best, IPDistance(best.DstIP, dst)) {
+		rt.iterateNearest(dst, index, add)
+	}
 	return possibleNextHops
 }
 
+// iterateNearest calls fn with the entries around the one at startIndex, the
+// nearest to dst first, until fn returns true. It leaves out the entry at
+// startIndex itself.
 func (rt *RoutingTable) iterateNearest(dst netip.Addr, startIndex int, fn func(rte *RoutingTableEntry, distance AddrDistance) (done bool)) {
 	var (
 		nextNextIndex = startIndex + 1

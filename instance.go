@@ -119,7 +119,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		}
 		instance.dns, err = dns.New(instance, packetConn, instance.storage)
 		if err != nil {
-			return nil, fmt.Errorf("create local http API: %w", err)
+			return nil, fmt.Errorf("create DNS server: %w", err)
 		}
 	}
 

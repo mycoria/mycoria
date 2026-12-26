@@ -39,7 +39,16 @@ type Router struct { //nolint:maligned
 	Universe       string `json:"universe,omitempty"       yaml:"universe,omitempty"`
 	UniverseSecret string `json:"universeSecret,omitempty" yaml:"universeSecret,omitempty"`
 
-	// Isolate constrains outgoing traffic to friends.
+	// Isolate constrains outgoing traffic to friends: the connections that
+	// local programs open to other routers, except those on a service's port
+	// that the services' policy lets the other router open. Known limits for
+	// a service of a protocol without ports, such as ICMPv6, that routers
+	// that are not friends may use: once such a router sent a packet of the
+	// protocol, also after a local program's packet to it was refused, local
+	// programs can send it to that router for as long as packets flow in
+	// either direction; and while the router keeps as many
+	// entries of connections that other routers may open as it allows, it
+	// drops its replies to such packets.
 	Isolate bool `json:"isolate,omitempty" yaml:"isolate,omitempty"`
 
 	// Listen holds the peering URLs to listen on.

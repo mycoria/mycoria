@@ -16,6 +16,7 @@ import (
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
+	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
 )
 
@@ -65,6 +66,9 @@ type PingHeader struct {
 // PingHandler handles ping messages of a type.
 type PingHandler interface {
 	Type() string
+	// Handle handles the ping of the frame. It leaves the frame to the
+	// caller, which returns it to the pool, also when it succeeds: it keeps
+	// neither the frame nor any of its data, and sends only copies of it.
 	Handle(w *mgr.WorkerCtx, f frame.Frame, pingHdr *PingHeader, pingData []byte) error
 	Clean(w *mgr.WorkerCtx) error
 }
@@ -116,8 +120,14 @@ func (r *Router) handlePing(w *mgr.WorkerCtx, f frame.Frame) error {
 		return fmt.Errorf("unknown ping type %s", hdr.PingType)
 	}
 
-	// Handle ping.
-	return handler.Handle(w, f, hdr, data)
+	// Handle ping. The frame handler returns the frame to the pool when this
+	// returns an error.
+	err = handler.Handle(w, f, hdr, data)
+	if err != nil {
+		return err
+	}
+	f.ReturnToPool()
+	return nil
 }
 
 type sendPingOpts struct { //nolint:maligned
@@ -162,9 +172,64 @@ func (opts sendPingOpts) validate() error {
 }
 
 func (r *Router) sendPingMsg(opts sendPingOpts) error {
+	f, err := r.pingFrame(opts, time.Now())
+	if err != nil {
+		return err
+	}
+
+	// Send to peer, or route to destination. On an error, the frame is still
+	// this router's.
+	if !opts.dst.IsValid() {
+		err = r.instance.Switch().ForwardByPeer(f, opts.peer)
+		if err != nil {
+			f.ReturnToPool()
+			return fmt.Errorf("send ping frame to peer: %w", err)
+		}
+		return nil
+	}
+	err = r.RouteFrame(f)
+	if err != nil {
+		f.ReturnToPool()
+		return fmt.Errorf("send ping frame: %w", err)
+	}
+	return nil
+}
+
+// sendToEach sends a copy of f to the peer of each of the links that skip,
+// which may be nil, does not skip, through send, and then returns f to the
+// pool, so that no frame is left over, also without links. A copy whose send
+// fails goes back to the pool, and the other links still get theirs; it
+// returns the first such error. The caller must not use f after.
+func sendToEach(f frame.Frame, links []peering.Link, skip func(peering.Link) bool, send func(frame.Frame, netip.Addr) error) error {
+	defer f.ReturnToPool()
+
+	var firstErr error
+	for _, link := range links {
+		if skip != nil && skip(link) {
+			continue
+		}
+		c := f.Clone()
+		err := send(c, link.Peer())
+		if err != nil {
+			c.ReturnToPool()
+			if firstErr == nil {
+				firstErr = fmt.Errorf("send to %s: %w", link.Peer(), err)
+			}
+		}
+	}
+	return firstErr
+}
+
+// pingFrame returns the frame of the ping of opts: sealed with the session of
+// its destination, or, if there is none, signed with this router's key and
+// dated now, rounded to the replay checks' precision and set back by one, so
+// that it is not dated after now. Pings that a cycle sends to several peers
+// pass one now, so that their frames are dated the same.
+func (r *Router) pingFrame(opts sendPingOpts, now time.Time) (frame.Frame, error) {
 	// Validate options.
-	if err := opts.validate(); err != nil {
-		return fmt.Errorf("internal error: invalid ping options: %w", err)
+	err := opts.validate()
+	if err != nil {
+		return nil, fmt.Errorf("internal error: invalid ping options: %w", err)
 	}
 
 	// Get ping ID, if not set.
@@ -175,22 +240,20 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 	// Build complete frame data.
 	frameData, err := r.pingMessage(opts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Make frame.
 	dst := opts.dst
-	sendToPeer := false
 	if !dst.IsValid() {
 		dst = opts.peer
-		sendToPeer = true
 	}
 	f, err := r.instance.FrameBuilder().NewFrameV2(
 		r.instance.Identity().IP, dst, opts.msgType,
 		nil, frameData, nil,
 	)
 	if err != nil {
-		return fmt.Errorf("build frame: %w", err)
+		return nil, fmt.Errorf("build frame: %w", err)
 	}
 
 	// Sign frame.
@@ -198,59 +261,28 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 	switch {
 	case session != nil:
 		// Sign or encrypt with the existing session.
-		if err := f.Seal(session); err != nil {
-			return fmt.Errorf("sign frame: %w", err)
+		err = f.Seal(session)
+		if err != nil {
+			f.ReturnToPool()
+			return nil, fmt.Errorf("sign frame: %w", err)
 		}
 
 	case opts.msgType.IsEncrypted():
 		// If there is no session and the message type is encrypted,
 		// abort with error.
-		return errors.New("encryption is not set up")
+		f.ReturnToPool()
+		return nil, errors.New("encryption is not set up")
 
 	default:
 		// Destination router is not known, sign raw.
-		f.SetSequenceTime(time.Now().Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
-		err := f.Sign(r.instance.Identity().KeyPair)
+		f.SetSequenceTime(now.Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
+		err = f.Sign(r.instance.Identity().KeyPair)
 		if err != nil {
-			return fmt.Errorf("sign frame: %w", err)
+			f.ReturnToPool()
+			return nil, fmt.Errorf("sign frame: %w", err)
 		}
 	}
-
-	// Send frame on all links.
-	if f.DstIP() == m.RouterAddress {
-		links := r.instance.Peering().GetLinks()
-		for i, link := range links {
-			// Clone frame for all but last link.
-			var sendFrame frame.Frame
-			if i < len(links)-1 {
-				sendFrame = f.Clone()
-			} else {
-				sendFrame = f
-			}
-
-			// Forward to link.
-			err := r.instance.Switch().ForwardByPeer(sendFrame, link.Peer())
-			if err != nil {
-				// TODO: Continue sending if one fails.
-				return fmt.Errorf("send ping frame to %s: %w", link.Peer(), err)
-			}
-		}
-		return nil
-	}
-
-	// Send frame.
-	// Send to peer.
-	if sendToPeer {
-		if err := r.instance.Switch().ForwardByPeer(f, opts.peer); err != nil {
-			return fmt.Errorf("send ping frame to peer: %w", err)
-		}
-		return nil
-	}
-	// Route to destination.
-	if err := r.RouteFrame(f); err != nil {
-		return fmt.Errorf("send ping frame: %w", err)
-	}
-	return nil
+	return f, nil
 }
 
 // pingMessage returns the ping message of opts: its header, with this
@@ -308,6 +340,15 @@ func (r *Router) answerPingWithoutKeys(w *mgr.WorkerCtx, f frame.Frame, err erro
 	return nil
 }
 
+var (
+	// errHopPingType is returned for a hop ping that is not an announcement.
+	errHopPingType = errors.New("hop ping is not an announcement")
+
+	// errPingToAllType is returned for a ping to all routers, hop pings aside,
+	// that is not a disconnect ping.
+	errPingToAllType = errors.New("ping to all routers is not a disconnect ping")
+)
+
 func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err error) {
 	// Get (or create) session.
 	session := r.instance.State().GetSession(f.SrcIP())
@@ -326,17 +367,13 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 	}
 
 	// Unseal ping message.
+	hopPing := f.MessageType() == frame.RouterHopPingDeprecated || f.MessageType() == frame.RouterHopPing
 	if err := f.Unseal(session); err != nil {
-		switch {
-		case f.MessageType() == frame.RouterHopPingDeprecated &&
-			errors.Is(err, state.ErrImmediateDuplicateFrame):
-			fallthrough
-		case f.MessageType() == frame.RouterHopPing &&
-			errors.Is(err, state.ErrImmediateDuplicateFrame):
-			// Hop pings may have immediate duplicate frames, as the pings hop and
-			// spread and we might receive variants of the same message from different
-			// peers - eg. router announcements.
-		default:
+		// Hop pings may have immediate duplicate frames, as the pings hop and
+		// spread and we might receive variants of the same message from different
+		// peers. The handler of announcements, the only hop pings, takes the
+		// copy of each path once; see state.Session.TakeHopCopy.
+		if !hopPing || !errors.Is(err, state.ErrImmediateDuplicateFrame) {
 			return nil, nil, fmt.Errorf("unseal: %w", err)
 		}
 	}
@@ -345,6 +382,18 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 	hdr, dataOffset, err := parsePingHeader(f)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse ping header: %w", err)
+	}
+	// Take only announcements as hop pings: routers send no other pings as
+	// such, and a hop ping of another type would get past the replay check,
+	// which lets duplicates of hop pings through, and repeat its effect.
+	if hopPing && hdr.PingType != announcePingType {
+		return nil, nil, fmt.Errorf("%w: %s", errHopPingType, m.SafeString(hdr.PingType))
+	}
+	// Take only disconnect pings as other pings to all routers: routers send no
+	// others as such, and one that is answered, such as a hello, could have
+	// every router that gets it answer.
+	if !hopPing && f.DstIP() == m.RouterAddress && hdr.PingType != disconnectPingType {
+		return nil, nil, fmt.Errorf("%w: %s", errPingToAllType, m.SafeString(hdr.PingType))
 	}
 
 	return hdr, f.MessageData()[dataOffset:], nil

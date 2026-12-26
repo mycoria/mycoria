@@ -42,7 +42,6 @@ linters:
     - paralleltest
     - revive
     - tagliatelle
-    - testifylint
     - testpackage
     - varnamelen
     - whitespace

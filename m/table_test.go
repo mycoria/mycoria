@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/brianvoe/gofakeit"
-	"github.com/stretchr/testify/assert"
 )
 
 var (
@@ -16,6 +15,10 @@ var (
 	myIP     = makeRandomAddress(myPrefix)
 )
 
+// TestTable checks that the routing table stays sorted as peer, gossip and
+// discovered routes are added, that a lookup finds the nearest route and the
+// shortest path to it, and that removing a next hop and cleaning shrink the
+// table to the expected size.
 func TestTable(t *testing.T) { //nolint:maintidx
 	t.Parallel()
 
@@ -57,7 +60,9 @@ func TestTable(t *testing.T) { //nolint:maintidx
 	t.Logf("testing empty lookup...")
 	ip := makeRandomAddress(RoutingAddressPrefix)
 	entry, _ := tbl.LookupNearestRoute(ip)
-	assert.Nil(t, entry, "lookup must not return an entry")
+	if entry != nil {
+		t.Errorf("lookup in the empty table returned %s", entry.DstIP)
+	}
 
 	t.Logf("adding peer entries...")
 	for i := range addRandomPeerEntries {
@@ -70,7 +75,9 @@ func TestTable(t *testing.T) { //nolint:maintidx
 			Stub:    i%5 == 0,
 			Source:  RouteSourcePeer,
 		})
-		assert.NoError(t, err, "adding peer entry should succeed")
+		if err != nil {
+			t.Fatalf("add peer entry %d: %s", i, err)
+		}
 
 		// Add some entry for disconnecting later.
 		if i%2 == 0 {
@@ -82,18 +89,20 @@ func TestTable(t *testing.T) { //nolint:maintidx
 			t.Fatal("table is not sorted after adding peer entry")
 		}
 
-		// Check lookup.
-		entry, isDestination := tbl.LookupNearest(ip)
-		assert.Equalf(t, ip.String(), entry.DstIP.String(), "peer table lookup (%d) must match", i)
-		assert.Truef(t, isDestination, "peer table lookup (%d) must report dst match", i)
-		// Check one-off lookup -1.
-		entry, isDestination = tbl.LookupNearest(ip.Prev())
-		assert.Equalf(t, ip.String(), entry.DstIP.String(), "one-off (-1) peer table lookup (%d) must still match", i)
-		assert.Falsef(t, isDestination, "one-off (-1) peer table lookup (%d) must not report dst match", i)
-		// Check one-off lookup +1.
-		entry, isDestination = tbl.LookupNearest(ip.Next())
-		assert.Equalf(t, ip.String(), entry.DstIP.String(), "one-off (+1) peer table lookup (%d) must still match", i)
-		assert.Falsef(t, isDestination, "one-off (+1) peer table lookup (%d) must not report dst match", i)
+		// Check the lookup of the peer and of the addresses next to it.
+		for _, lookup := range []struct {
+			ip    netip.Addr
+			isDst bool
+		}{{ip, true}, {ip.Prev(), false}, {ip.Next(), false}} {
+			entry, isDestination := tbl.LookupNearest(lookup.ip)
+			switch {
+			case entry == nil:
+				t.Fatalf("peer lookup %d of %s returned no entry", i, lookup.ip)
+			case entry.DstIP != ip || isDestination != lookup.isDst:
+				t.Errorf("peer lookup %d of %s returned %s (destination %t), want %s (destination %t)",
+					i, lookup.ip, entry.DstIP, isDestination, ip, lookup.isDst)
+			}
+		}
 
 		// t.Logf("added peer %s", ip)
 	}
@@ -147,7 +156,9 @@ func TestTable(t *testing.T) { //nolint:maintidx
 					Source:  RouteSourceGossip,
 				}
 				_, err := tbl.AddRoute(rte)
-				assert.NoError(t, err, "adding gossip entry should succeed")
+				if err != nil {
+					t.Fatalf("add gossip entry %d/%d: %s", i, j, err)
+				}
 
 				// Add identical route with different delay.
 				if j == 4 {
@@ -156,7 +167,9 @@ func TestTable(t *testing.T) { //nolint:maintidx
 					}
 					rte.Path.CalculateTotals()
 					_, err := tbl.AddRoute(rte)
-					assert.NoError(t, err, "adding gossip entry should succeed")
+					if err != nil {
+						t.Fatalf("add gossip entry %d/%d with other delays: %s", i, j, err)
+					}
 				}
 			}
 
@@ -173,9 +186,15 @@ func TestTable(t *testing.T) { //nolint:maintidx
 			if i < entriesPerPrefix/2 {
 				// Check lookup.
 				entry, isDestination := tbl.LookupNearestRoute(ip)
-				assert.Equalf(t, ip.String(), entry.DstIP.String(), "gossip table lookup (%d) must match exactly", i)
-				assert.Truef(t, isDestination, "gossip table lookup (%d) must report dst match", i)
-				assert.Equalf(t, uint8(2), entry.Path.TotalHops, "gossip table lookup (%d) must return better route", i)
+				switch {
+				case entry == nil:
+					t.Fatalf("gossip lookup %d of %s returned no entry", i, ip)
+				case entry.DstIP != ip || !isDestination:
+					t.Errorf("gossip lookup %d of %s returned %s (destination %t)", i, ip, entry.DstIP, isDestination)
+				case entry.Path.TotalHops != 2:
+					t.Errorf("gossip lookup %d of %s returned a route with %d hops, want the shortest, with 2",
+						i, ip, entry.Path.TotalHops)
+				}
 			}
 		}
 	}
@@ -191,7 +210,9 @@ func TestTable(t *testing.T) { //nolint:maintidx
 			Source:  RouteSourceDiscovered,
 			Expires: time.Now().Add(1 * time.Hour),
 		})
-		assert.NoError(t, err, "adding discovered entry should succeed")
+		if err != nil {
+			t.Fatalf("add discovered entry %d: %s", i, err)
+		}
 
 		// Add some entry for disconnecting later.
 		if i%2 == 0 {
@@ -203,7 +224,9 @@ func TestTable(t *testing.T) { //nolint:maintidx
 	for range testLookups {
 		ip := makeRandomAddress(RoutingAddressPrefix)
 		entry, _ := tbl.LookupNearestRoute(ip)
-		assert.NotNil(t, entry, "lookup must return an entry")
+		if entry == nil {
+			t.Fatalf("lookup of %s returned no entry", ip)
+		}
 	}
 
 	// DEBUG:
@@ -212,11 +235,10 @@ func TestTable(t *testing.T) { //nolint:maintidx
 	// Remove next hop and check size afterwards.
 	tbl.RemoveNextHop(peers[0])
 	t.Logf("table size after removing one next hop: %d", len(tbl.entries))
-	switch {
-	case len(tbl.entries) > expectedSizeAfterRemovingNextHop:
-		assert.Equal(t, expectedSizeAfterRemovingNextHop, len(tbl.entries), "unexpected table size after removing hop")
-	case len(tbl.entries) < expectedSizeAfterRemovingNextHop*9/10:
-		assert.Equal(t, expectedSizeAfterRemovingNextHop, len(tbl.entries), "unexpected table size after removing hop")
+	if size := len(tbl.entries); size > expectedSizeAfterRemovingNextHop ||
+		size < expectedSizeAfterRemovingNextHop*9/10 {
+		t.Errorf("table size after removing a next hop is %d, want %d to %d",
+			size, expectedSizeAfterRemovingNextHop*9/10, expectedSizeAfterRemovingNextHop)
 	}
 
 	// Clean and check size afterwards.
@@ -226,11 +248,9 @@ func TestTable(t *testing.T) { //nolint:maintidx
 	// DEBUG:
 	// fmt.Println(tbl.Format())
 
-	switch {
-	case len(tbl.entries) > expectedSizeAfterClean:
-		assert.Equal(t, expectedSizeAfterClean, len(tbl.entries), "unexpected table size after cleaning")
-	case len(tbl.entries) < expectedSizeAfterClean*8/10:
-		assert.Equal(t, expectedSizeAfterClean, len(tbl.entries), "unexpected table size after cleaning")
+	if size := len(tbl.entries); size > expectedSizeAfterClean || size < expectedSizeAfterClean*8/10 {
+		t.Errorf("table size after cleaning is %d, want %d to %d",
+			size, expectedSizeAfterClean*8/10, expectedSizeAfterClean)
 	}
 
 	// Randomly remove routes.
@@ -317,6 +337,83 @@ func makeRandomSwitchPath(peer netip.Addr, minHops, maxHops int) SwitchPath {
 	sp.CalculateTotals()
 
 	return sp
+}
+
+// TestLookupPossiblePaths checks that the possible paths to a destination
+// start with its best route, also when it is the only one, and that the
+// filters and limits apply to that route as to the others, so that a caller
+// that looks for alternatives neither misses the best route nor gets one that
+// it asked to avoid.
+func TestLookupPossiblePaths(t *testing.T) {
+	t.Parallel()
+
+	self := netip.MustParseAddr("fd1f::1")
+	dst := netip.MustParseAddr("fd1f::10")
+	near, far := netip.MustParseAddr("fd1f::11"), netip.MustParseAddr("fd2f::1")
+	a, b, c := netip.MustParseAddr("fd1f::a"), netip.MustParseAddr("fd1f::b"), netip.MustParseAddr("fd1f::c")
+	paths := [][]netip.Addr{
+		{a, dst},
+		{a, c, dst},
+		{b, c, c, dst},
+		{b, near},
+		{b, far},
+	}
+
+	for _, test := range []struct {
+		name        string
+		paths       [][]netip.Addr // in the table, each from the next hop to the destination
+		maxMatches  int
+		maxDistance AddrDistance
+		distinct    bool
+		avoid       []netip.Addr
+		want        [][]netip.Addr
+	}{
+		{name: "empty table", maxMatches: 10},
+		{name: "only route", paths: paths[:1], maxMatches: 10, want: paths[:1]},
+		{name: "best first", paths: paths, maxMatches: 10, want: paths},
+		{name: "best only", paths: paths, maxMatches: 1, want: paths[:1]},
+		{name: "distinct next hops", paths: paths, maxMatches: 10, distinct: true, want: [][]netip.Addr{paths[0], paths[2]}},
+		{name: "avoid the best", paths: paths, maxMatches: 10, avoid: []netip.Addr{a}, want: paths[2:]},
+		{name: "within a distance", paths: paths, maxMatches: 10, maxDistance: IPDistance(dst, near), want: paths[:4]},
+		{name: "none within a distance", paths: paths[4:], maxMatches: 10, maxDistance: IPDistance(dst, near)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			tbl := NewRoutingTable(RoutingTableConfig{
+				RoutablePrefixes: GetRoutablePrefixesFor(self, netip.PrefixFrom(self, RegionPrefixBits)),
+				RouterIP:         self,
+			})
+			for _, path := range test.paths {
+				hops := []SwitchHop{{Router: self}}
+				for _, router := range path {
+					hops = append(hops, SwitchHop{Router: router})
+				}
+				added, err := tbl.AddRoute(RoutingTableEntry{
+					DstIP:   path[len(path)-1],
+					NextHop: path[0],
+					Path:    SwitchPath{Hops: hops},
+					Source:  RouteSourceGossip,
+					Expires: time.Now().Add(time.Hour),
+				})
+				if err != nil || !added {
+					t.Fatalf("add %v: %v, %v", path, added, err)
+				}
+			}
+
+			var got [][]netip.Addr
+			for _, rte := range tbl.LookupPossiblePaths(dst, test.maxMatches, test.maxDistance, test.distinct, test.avoid) {
+				var path []netip.Addr
+				for _, hop := range rte.Path.Hops[1:] {
+					path = append(path, hop.Router)
+				}
+				got = append(got, path)
+			}
+			if !slices.EqualFunc(got, test.want, slices.Equal) {
+				t.Errorf("got %v, want %v", got, test.want)
+			}
+		})
+	}
 }
 
 func BenchmarkTableLookup(b *testing.B) {

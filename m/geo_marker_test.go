@@ -5,8 +5,6 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
 )
 
 var prefixTestData = map[string]netip.Prefix{
@@ -14,6 +12,10 @@ var prefixTestData = map[string]netip.Prefix{
 	"NZ": MustPrefix([]byte{0xfd, 0x66}, 16),
 }
 
+// TestGeoMarkerCreation checks that a country's prefix is the one pinned for
+// it, that the lookup table holds it where a search for the prefix and for a
+// random address in it finds it, and that the address looks up as that
+// country.
 func TestGeoMarkerCreation(t *testing.T) {
 	t.Parallel()
 
@@ -21,10 +23,12 @@ func TestGeoMarkerCreation(t *testing.T) {
 		// Test 1: prefix generation
 		prefix, err := GetCountryPrefix(cc)
 		if err != nil {
-			assert.NoError(t, err, "must not fail")
+			t.Errorf("%s: %v", cc, err)
 			continue
 		}
-		assert.Equal(t, testPrefix, prefix, "prefixes must match")
+		if prefix != testPrefix {
+			t.Errorf("%s: prefix %s, want %s", cc, prefix, testPrefix)
+		}
 
 		// Test 2: random address generation
 		randIP := makeRandomAddress(prefix)
@@ -44,7 +48,9 @@ func TestGeoMarkerCreation(t *testing.T) {
 				return a.Prefix.Addr().Compare(b.Addr())
 			},
 		)
-		assert.Equal(t, prefixIndex, index, "prefix should be at index")
+		if index != prefixIndex {
+			t.Errorf("%s: prefix at index %d, want %d", cc, index, prefixIndex)
+		}
 
 		// Test 4: check the random IP index in lookup table
 		index, _ = slices.BinarySearchFunc[countryMarkerLookupTable, CountryMarkerLookup, netip.Addr](
@@ -55,15 +61,19 @@ func TestGeoMarkerCreation(t *testing.T) {
 			},
 		)
 		index-- // Reduce index by one, as the random IP would be inserted after the prefix.
-		assert.Equal(t, prefixIndex, index, "prefix should be at index")
+		if index != prefixIndex {
+			t.Errorf("%s: random IP %s after index %d, want %d", cc, randIP, index, prefixIndex)
+		}
 
 		// Test 5: lookup country
 		cml, err := LookupCountryMarker(randIP)
 		if err != nil {
-			assert.NoError(t, err, "country marker lookup must succeed")
+			t.Errorf("%s: look up %s: %v", cc, randIP, err)
 			continue
 		}
-		assert.Equal(t, cc, cml.Country, "country code must match test case")
+		if cml.Country != cc {
+			t.Errorf("%s: country of %s is %s", cc, randIP, cml.Country)
+		}
 	}
 }
 

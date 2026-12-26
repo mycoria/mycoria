@@ -34,8 +34,18 @@ type Router struct {
 	pingHandlers     map[string]PingHandler
 	pingHandlersLock sync.RWMutex
 
-	connStates     map[connStateKey]*connStateEntry
-	connStatesLock sync.RWMutex
+	connStates map[connStateKey]*connStateEntry
+	// connStatesByRemote holds the entries of connStates by remote router,
+	// so that the checks that every outbound packet and every error ping
+	// run look only at that router's entries.
+	connStatesByRemote map[netip.Addr]map[connStateKey]*connStateEntry
+	// openableConnStates is how many entries of connStates are openable; see
+	// maxOpenableConnStates. connStatesLock guards the three.
+	openableConnStates int
+	connStatesLock     sync.RWMutex
+	// deniedConns holds the recent inbound connections that the policy
+	// denied, which get no entry in connStates.
+	deniedConns deniedConns
 
 	HelloPing      *HelloPingHandler
 	PingPong       *PingPongHandler
@@ -90,13 +100,14 @@ func New(instance instance, routerConfig Config) (*Router, error) {
 
 	// Create router.
 	r := &Router{
-		mgr:          mgr.New("router"),
-		routerConfig: routerConfig,
-		input:        make(chan frame.Frame),
-		table:        tbl,
-		pingHandlers: make(map[string]PingHandler),
-		connStates:   make(map[connStateKey]*connStateEntry),
-		instance:     instance,
+		mgr:                mgr.New("router"),
+		routerConfig:       routerConfig,
+		input:              make(chan frame.Frame),
+		table:              tbl,
+		pingHandlers:       make(map[string]PingHandler),
+		connStates:         make(map[connStateKey]*connStateEntry),
+		connStatesByRemote: make(map[netip.Addr]map[connStateKey]*connStateEntry),
+		instance:           instance,
 	}
 	if r.instance.Config().System.DisableTun {
 		r.handleTraffic.Store(false)
@@ -231,6 +242,10 @@ func (r *Router) handleFrame(w *mgr.WorkerCtx, f frame.Frame) error {
 		// If the frame is a hop ping, handle as incoming frame.
 		return r.handleIncomingFrame(w, f)
 
+	case f.MessageType() == frame.RouterPing && f.DstIP() == m.RouterAddress:
+		// If the frame is a ping to all routers, handle as incoming frame.
+		return r.handleIncomingFrame(w, f)
+
 	default:
 		// Otherwise, handle as unsolicited frame.
 		return r.handleUnsolicitedFrame(f)
@@ -263,9 +278,12 @@ func (r *Router) handleUnsolicitedFrame(f frame.Frame) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrWouldLoop):
-		if err := r.ErrorPing.SendUnreachable(f.SrcIP(), f.DstIP()); err != nil {
+		err = r.ErrorPing.SendUnreachable(f.SrcIP(), f.DstIP())
+		if err != nil {
 			return fmt.Errorf("send unreachable ping: %w", err)
 		}
+		// A handler that returns nil is done with the frame.
+		f.ReturnToPool()
 		return nil
 	default:
 		return err

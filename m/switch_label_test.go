@@ -1,6 +1,7 @@
 package m
 
 import (
+	"bytes"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -9,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/brianvoe/gofakeit"
-	"github.com/stretchr/testify/assert"
 )
 
 type hopTestData struct {
@@ -18,6 +18,10 @@ type hopTestData struct {
 	BlockSize int
 }
 
+// TestSwitchLabels checks that switch paths with labels at the edges of the
+// label sizes, and ones that failed before, take the block size pinned for
+// them, and that their forward block, rotated hop by hop, ends as their return
+// block and leads back the same way.
 func TestSwitchLabels(t *testing.T) { //nolint:tparallel // Faster without.
 	t.Parallel()
 
@@ -81,6 +85,9 @@ func TestSwitchLabels(t *testing.T) { //nolint:tparallel // Faster without.
 	}
 }
 
+// TestRandomSwitchLabels checks that random switch paths of 3 to 10 hops build
+// blocks whose forward block, rotated hop by hop, ends as their return block
+// and leads back the same way.
 func TestRandomSwitchLabels(t *testing.T) { //nolint:tparallel // Faster without.
 	t.Parallel()
 
@@ -155,8 +162,8 @@ func testSwitchPath(t *testing.T, hops []SwitchHop, expectedBlockSize int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !assert.Equal(t, expectedBlockSize, blockSize, "block size calculation incorrect") {
-			t.FailNow()
+		if blockSize != expectedBlockSize {
+			t.Fatalf("block size calculation incorrect: got %d, want %d", blockSize, expectedBlockSize)
 		}
 	}
 	err := switchPath.BuildBlocks()
@@ -191,8 +198,8 @@ func testSwitchPath(t *testing.T, hops []SwitchHop, expectedBlockSize int) {
 	}
 	TransformToReturnBlock(block)
 	t.Logf("ret block: %+v\n", block)
-	if !assert.Equalf(t, switchPath.ReturnBlock, block, "block rotation failed, return block mismatches") {
-		t.FailNow()
+	if !bytes.Equal(block, switchPath.ReturnBlock) {
+		t.Fatalf("block rotation failed, return block mismatches: got %v, want %v", block, switchPath.ReturnBlock)
 	}
 
 	// Simulate return path traversal with continuous block changes.
@@ -219,8 +226,8 @@ func testSwitchPath(t *testing.T, hops []SwitchHop, expectedBlockSize int) {
 	}
 	TransformToReturnBlock(block)
 	t.Logf("fin block: %+v\n", block)
-	if !assert.Equalf(t, switchPath.ForwardBlock, block, "block rotation failed, forward block mismatches") {
-		t.FailNow()
+	if !bytes.Equal(block, switchPath.ForwardBlock) {
+		t.Fatalf("block rotation failed, forward block mismatches: got %v, want %v", block, switchPath.ForwardBlock)
 	}
 	if wastedBytes > 0 {
 		t.Fatalf("block size too big, wasted %d bytes", wastedBytes)
@@ -243,6 +250,10 @@ func formatSwitchPath(switchPath *SwitchPath) string {
 	)
 }
 
+// TestDeriveSwitchLabelFromIP checks that a router's switch label for a peer
+// derives from the peer's address as pinned, for routable and private
+// addresses, and that addresses whose label bits are zero derive none, so that
+// a random label is assigned instead.
 func TestDeriveSwitchLabelFromIP(t *testing.T) {
 	t.Parallel()
 
@@ -277,7 +288,7 @@ func testDeriveLabel(t *testing.T, ip string, expectedLabel SwitchLabel) {
 		t.Errorf("expected that label cannot derived from address %s", addr)
 	case !ok:
 		t.Errorf("expected label can be derived from address %s", addr)
-	default:
-		assert.Equalf(t, expectedLabel, label, "derived label does not match expected label for %s", addr)
+	case label != expectedLabel:
+		t.Errorf("derived label %d for %s, want %d", label, addr, expectedLabel)
 	}
 }

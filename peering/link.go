@@ -45,10 +45,12 @@ type Link interface {
 	// Lite returns whether the connected router is in lite mode.
 	Lite() bool
 
-	// SendPriority sends a priority frame to the peer.
+	// SendPriority queues a priority frame to the peer. It takes the frame,
+	// also when it drops it on a full queue, and returns it to the pool when
+	// done with it.
 	SendPriority(f frame.Frame) error
 
-	// Send sends a frame to the peer.
+	// Send queues a frame to the peer; see SendPriority.
 	Send(f frame.Frame) error
 
 	// LocalAddr returns the underlying local net.Addr of the connection.
@@ -221,20 +223,23 @@ func (link *LinkBase) Uptime() time.Duration {
 	return time.Since(link.started)
 }
 
-// SendPriority sends a priority frame to the peer.
+// SendPriority queues a priority frame to the peer. It takes the frame: on a
+// full queue, it drops it and returns it to the pool.
 func (link *LinkBase) SendPriority(f frame.Frame) error {
 	select {
 	case link.sendQueuePrio <- f:
 	default:
+		f.ReturnToPool()
 	}
 	return nil
 }
 
-// Send sends a frame to the peer.
+// Send queues a frame to the peer; see SendPriority.
 func (link *LinkBase) Send(f frame.Frame) error {
 	select {
 	case link.sendQueueRegl <- f:
 	default:
+		f.ReturnToPool()
 	}
 	return nil
 }
@@ -421,22 +426,12 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 
 	var (
 		f                 frame.Frame
+		prio              bool
 		consecutiveErrors int
 	)
 	for {
 		// Get next frame to write.
-		select {
-		case f = <-link.sendQueuePrio:
-		default:
-			select {
-			case f = <-link.sendQueuePrio:
-			case f = <-link.sendQueueRegl:
-			case <-link.closed:
-				return nil
-			case <-w.Done():
-				return nil
-			}
-		}
+		f, prio = link.nextFrame(w.Done(), prio)
 		if f == nil {
 			return nil
 		}
@@ -495,6 +490,39 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 			"address", link.RemoteAddr(),
 			"err", err,
 		)
+	}
+}
+
+// nextFrame returns the next frame to write, and whether it is a priority
+// frame: a priority frame first, but after one, afterPrio, a waiting regular
+// frame, so that priority frames take at most every other frame while regular
+// frames wait. Hops take a frame's queue from its message type, which they
+// cannot authenticate, so that frames of a priority type that a node routes
+// over the link would otherwise keep its regular frames, such as network
+// traffic, from going out. It waits for a frame, and returns nil once the
+// link closes or done is closed.
+func (link *LinkBase) nextFrame(done <-chan struct{}, afterPrio bool) (f frame.Frame, prio bool) {
+	if afterPrio {
+		select {
+		case f = <-link.sendQueueRegl:
+			return f, false
+		default:
+		}
+	}
+	select {
+	case f = <-link.sendQueuePrio:
+		return f, true
+	default:
+	}
+	select {
+	case f = <-link.sendQueuePrio:
+		return f, true
+	case f = <-link.sendQueueRegl:
+		return f, false
+	case <-link.closed:
+		return nil, false
+	case <-done:
+		return nil, false
 	}
 }
 
@@ -658,11 +686,7 @@ func (link *LinkBase) setupWorker(w *mgr.WorkerCtx) error {
 		if cmlErr == nil && cml != nil {
 			link.geoMark = fmt.Sprintf("%s (%s)", cml.Country, cml.Continent)
 		}
-		// Assign switch label.
-		err = link.assignSwitchLabel()
-	}
-	if err == nil {
-		// Add link to peerings.
+		// Add link to peerings, which assigns its switch label.
 		err = link.peering.AddLink(link)
 	}
 	if err != nil {
@@ -705,11 +729,7 @@ func (link *LinkBase) handleSetup(mgr *mgr.Manager) (*LinkBase, error) {
 		if cmlErr == nil && cml != nil {
 			link.geoMark = fmt.Sprintf("%s (%s)", cml.Country, cml.Continent)
 		}
-		// Assign switch label.
-		err = link.assignSwitchLabel()
-	}
-	if err == nil {
-		// Add link to peerings.
+		// Add link to peerings, which assigns its switch label.
 		err = link.peering.AddLink(link)
 	}
 	if err != nil {
@@ -784,49 +804,16 @@ func (link *LinkBase) handleSetupMessages(client bool) (_ *peeringRequestState, 
 			return nil, fmt.Errorf("handle peering msg %d: %w", i, err)
 		}
 
-		// If there is no respose, we are done with the setup.
+		// Answer it, unless this router has nothing to send at this step.
 		if f == nil {
-			return state, nil
+			continue
 		}
-
-		// Return response.
 		err = link.writeFrame(f)
 		if err != nil {
 			return nil, fmt.Errorf("write peering msg response %d: %w", i+1, err)
 		}
 	}
-	return nil, errors.New("too much setup")
-}
-
-func (link *LinkBase) assignSwitchLabel() error {
-	// Derive label from address.
-	label, ok := m.DeriveSwitchLabelFromIP(link.peer)
-	if ok && label != 0 && link.peering.GetLinkByLabel(label) == nil {
-		link.switchLabel = label
-		return nil
-	}
-
-	// Try 100 times to generate a random short label for routable addresses.
-	if m.RoutingAddressPrefix.Contains(link.peer) {
-		for i := 0; i < 100; i++ {
-			label, ok := m.GetRandomSwitchLabel(true)
-			if ok && label != 0 && link.peering.GetLinkByLabel(label) == nil {
-				link.switchLabel = label
-				return nil
-			}
-		}
-	}
-
-	// Then try 1000 time for a longer one.
-	for i := 0; i < 1000; i++ {
-		label, ok := m.GetRandomSwitchLabel(false)
-		if ok && label != 0 && link.peering.GetLinkByLabel(label) == nil {
-			link.switchLabel = label
-			return nil
-		}
-	}
-
-	return errors.New("no suitable switch label found")
+	return state, nil
 }
 
 func (link *LinkBase) getFallbackLatency() uint16 {

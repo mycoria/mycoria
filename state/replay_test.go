@@ -193,32 +193,41 @@ func TestReplayCheckOrder(t *testing.T) {
 	}
 }
 
-// TestFirstHopDelivery checks that a router's hop frame is taken once per
-// peer that delivers it, and only while it is dated as the router's latest
-// accepted frame, and not after the router was evicted, so that a peer cannot
-// replay the router's latest announcement, while the copies that other peers
-// deliver are still taken. The steps run in order on one session.
-func TestFirstHopDelivery(t *testing.T) {
+// TestTakeHopCopy checks that a router takes the copy of each path of a
+// router's hop frame once from each peer, at most maxPerPeer of them, and
+// only while it is dated as the router's latest accepted frame, and not after
+// the router was evicted, so that a peer cannot replay the router's latest
+// announcement, nor make the router verify more than a few copies of its own
+// making, while the copies that reach the router on other paths, through any
+// peer, are taken. The steps run in order on one session.
+func TestTakeHopCopy(t *testing.T) {
 	t.Parallel()
 
+	const maxPerPeer = 2
 	now := time.Now()
 	later := now.Add(time.Millisecond)
 	a, b, c := testIP(1), testIP(2), testIP(3)
+	path1 := []netip.Addr{testIP(10)}
+	path2 := []netip.Addr{testIP(10), testIP(11)}
+	path3 := []netip.Addr{testIP(12)}
 	s := testSession(time.Time{})
 	steps := []struct {
 		name   string
 		accept time.Time // a time that the replay check accepts first
 		time   time.Time
 		peer   netip.Addr
+		path   []netip.Addr
 		want   bool
 	}{
-		{name: "first copy", accept: now, time: now, peer: a, want: true},
-		{name: "replay", time: now, peer: a, want: false},
-		{name: "copy from another peer", time: now, peer: b, want: true},
-		{name: "earlier than the latest", time: now.Add(-time.Millisecond), peer: c, want: false},
-		{name: "copy after a later frame", accept: later, time: now, peer: c, want: false},
-		{name: "later frame from the first peer", time: later, peer: a, want: true},
-		{name: "replay of the later frame", time: later, peer: a, want: false},
+		{name: "first copy", accept: now, time: now, peer: a, path: path1, want: true},
+		{name: "replay", time: now, peer: a, path: path1, want: false},
+		{name: "copy of another path from the peer", time: now, peer: a, path: path2, want: true},
+		{name: "copy over the peer's limit", time: now, peer: a, path: path3, want: false},
+		{name: "copy from another peer", time: now, peer: b, path: path1, want: true},
+		{name: "earlier than the latest", time: now.Add(-time.Millisecond), peer: c, path: path1, want: false},
+		{name: "copy after a later frame", accept: later, time: now, peer: c, path: path1, want: false},
+		{name: "later frame from the first peer", time: later, peer: a, path: path1, want: true},
+		{name: "replay of the later frame", time: later, peer: a, path: path1, want: false},
 	}
 	for _, step := range steps {
 		if !step.accept.IsZero() {
@@ -227,14 +236,66 @@ func TestFirstHopDelivery(t *testing.T) {
 				t.Fatalf("%s: %v", step.name, err)
 			}
 		}
-		if got := s.FirstHopDelivery(step.time, step.peer); got != step.want {
+		if got := s.TakeHopCopy(step.time, step.peer, step.path, maxPerPeer, 10); got != step.want {
 			t.Fatalf("%s: got %v, want %v", step.name, got, step.want)
 		}
 	}
 
 	s.evicted = true
-	if s.FirstHopDelivery(later, b) {
+	if s.TakeHopCopy(later, b, path1, maxPerPeer, 10) {
 		t.Fatal("took a copy for an evicted router")
+	}
+}
+
+// TestHopCopiesBounded checks that a router takes at most maxFurther copies of
+// a router's hop frame after the first one of each peer, whichever peers
+// deliver them, but the first one of every peer, so that a node with many
+// links can neither fill this router's memory, which holds the copies for
+// every router in its table, nor keep out the path of another peer; and that
+// the next hop frame drops the copies with their memory. The steps run in
+// order on one session.
+func TestHopCopiesBounded(t *testing.T) {
+	t.Parallel()
+
+	const (
+		peers      = 50
+		maxPerPeer = 4
+		maxFurther = 10
+	)
+	now := time.Now()
+	s := testSession(time.Time{})
+	err := s.checkSignedTime(now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken := 0
+	for peer := range peers {
+		for n := range maxPerPeer {
+			took := s.TakeHopCopy(now, testIP(peer), []netip.Addr{testIP(peer), testIP(100 + n)}, maxPerPeer, maxFurther)
+			if n == 0 && !took {
+				t.Errorf("refused the first copy of peer %d", peer)
+			}
+			if took {
+				taken++
+			}
+		}
+	}
+	if taken != peers+maxFurther || len(s.hopCopies) != taken {
+		t.Errorf("took %d copies and remembers %d, want %d", taken, len(s.hopCopies), peers+maxFurther)
+	}
+
+	later := now.Add(time.Millisecond)
+	err = s.checkSignedTime(later, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range 2 {
+		if !s.TakeHopCopy(later, testIP(1), []netip.Addr{testIP(100 + n)}, maxPerPeer, maxFurther) {
+			t.Errorf("refused copy %d of the next hop frame", n+1)
+		}
+	}
+	if c := cap(s.hopCopies); c >= peers {
+		t.Errorf("keeps memory for %d copies after the next hop frame, which has 2", c)
 	}
 }
 
@@ -275,7 +336,118 @@ func TestSignedFrameHoldsRouter(t *testing.T) {
 // testSession returns a session of a state that started at started, or that
 // sets no floor if it is zero.
 func testSession(started time.Time) *Session {
-	st := &State{started: started}
+	st := &State{started: started, clockSkew: newClockSkew()}
 	st.sinceStart = func(now time.Time) time.Duration { return now.Sub(started) }
 	return &Session{id: testIP(0), state: st}
+}
+
+// TestPeekSignedTime checks that PeekSignedTime refuses what checkSignedTime
+// refuses, but records no time that it accepts, so that a peering request that
+// anyone may relay cannot make this router refuse the router's frames dated
+// before it; and that it observes how far a refused frame is dated, so that a
+// clock that is off is found also from peering requests, but not an accepted
+// one, which a replay could repeat. The steps run in order on one session.
+func TestPeekSignedTime(t *testing.T) {
+	t.Parallel()
+
+	s := testSession(time.Time{})
+	now := time.Now()
+	for _, step := range []struct {
+		name string
+		peek bool
+		time time.Time
+		want error
+	}{
+		{"accept", false, now.Add(-3 * time.Second), nil},
+		{"peek a newer time", true, now.Add(-time.Second), nil},
+		{"accept a time before the peeked one", false, now.Add(-2 * time.Second), nil},
+		{"peek the latest time", true, now.Add(-2 * time.Second), ErrImmediateDuplicateFrame},
+		{"peek an older time", true, now.Add(-3 * time.Second), ErrDelayedFrame},
+		{"peek a time too new", true, now.Add(maxTimeSkew + time.Minute), ErrTooNewFrame},
+	} {
+		var err error
+		if step.peek {
+			err = s.PeekSignedTime(step.time)
+		} else {
+			err = s.checkSignedTime(step.time, time.Now())
+		}
+		if !errors.Is(err, step.want) {
+			t.Fatalf("%s: got %v, want %v", step.name, err, step.want)
+		}
+	}
+	if sample := s.state.clockSkew.routers[s.id]; sample == nil || sample.offset > -maxTimeSkew {
+		t.Fatalf("got sample %+v, want the offset of the frame dated too new", sample)
+	}
+	err := s.PeekSignedTime(now.Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample := s.state.clockSkew.routers[s.id]; sample.offset > -maxTimeSkew {
+		t.Fatalf("got sample %+v from an accepted peek, want the refused frame's", sample)
+	}
+}
+
+// TestForwardHop checks that a router's hop frame is forwarded only if it is
+// the one forwarded last, as a copy that another peer delivers, or if it is
+// dated at least the given interval after that one: so that a router that
+// dates a new announcement every millisecond does not make every router
+// verify, sign and forward each of them, and a peer that holds one back until
+// just before the next cannot keep that from being forwarded. The steps run in
+// order on one session.
+func TestForwardHop(t *testing.T) {
+	t.Parallel()
+
+	const interval = 30 * time.Second
+	now := time.Now()
+	s := testSession(time.Time{})
+	steps := []struct {
+		name string
+		time time.Time
+		want bool
+	}{
+		{"first frame", now, true},
+		{"copy of the first", now, true},
+		{"frame dated within the interval", now.Add(interval - time.Millisecond), false},
+		{"its copy", now.Add(interval - time.Millisecond), false},
+		{"frame dated after the interval", now.Add(interval), true},
+		{"its copy", now.Add(interval), true},
+		{"frame dated within the interval after it", now.Add(2*interval - time.Millisecond), false},
+	}
+	for _, step := range steps {
+		if got := s.ForwardHop(step.time, interval); got != step.want {
+			t.Fatalf("%s: got %v, want %v", step.name, got, step.want)
+		}
+	}
+}
+
+// TestForwardDisconnect checks that a router forwards a router's disconnect
+// pings at most once per interval, so that a router that sends one again and
+// again cannot make every router forward each, and that those that say that
+// the router goes offline have an interval of their own, so that one that
+// follows a lost link is forwarded. The steps run in order on one session.
+func TestForwardDisconnect(t *testing.T) {
+	t.Parallel()
+
+	const interval = 10 * time.Second
+	now := time.Now()
+	s := testSession(time.Time{})
+	steps := []struct {
+		name    string
+		offline bool
+		at      time.Time
+		want    bool
+	}{
+		{"first ping", false, now, true},
+		{"next ping within the interval", false, now.Add(interval - time.Millisecond), false},
+		{"offline ping within the interval", true, now.Add(interval - time.Millisecond), true},
+		{"next ping after the interval", false, now.Add(interval), true},
+		{"next offline ping within its interval", true, now.Add(interval), false},
+		{"next ping within the new interval", false, now.Add(interval + time.Second), false},
+		{"next offline ping after its interval", true, now.Add(2 * interval), true},
+	}
+	for _, step := range steps {
+		if got := s.forwardDisconnect(step.offline, interval, step.at); got != step.want {
+			t.Fatalf("%s: got %v, want %v", step.name, got, step.want)
+		}
+	}
 }

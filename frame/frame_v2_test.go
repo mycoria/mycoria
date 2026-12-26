@@ -696,6 +696,47 @@ func TestUnsealDropsKeysWhenAckLags(t *testing.T) {
 	}
 }
 
+// TestUnsealRecordsQuality checks that the acknowledgement and the receive
+// rate of a frame that opens become the quality of the router's session, so
+// that a router sees how many of its frames get lost on the way.
+func TestUnsealRecordsQuality(t *testing.T) {
+	t.Parallel()
+
+	_, sAB, _, sBA := newTestSessions(t)
+	a, b := sBA.Address().IP, sAB.Address().IP
+	builder := newTestBuilder()
+	seal := func(src, dst netip.Addr, session *state.Session) *FrameV2 {
+		f, err := builder.NewFrameV2(src, dst, NetworkTraffic, nil, testData, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Seal(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	// Every second one of 65 frames gets there: 32 of the 64 before the last.
+	for i := range 65 {
+		f := seal(a, b, sAB)
+		if i%2 != 0 {
+			continue
+		}
+		err := f.Unseal(sBA)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := seal(b, a, sBA).Unseal(sAB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quality, ok := sAB.Encryption().Quality()
+	if !ok || quality.Loss != 50 {
+		t.Errorf("quality %+v, %v; want a loss of 50 %%", quality, ok)
+	}
+}
+
 // TestSealDropsKeysThatNeedRenewal checks that a seal that fails because the
 // session cipher needs a new key drops the session's keys, so that the next
 // frame to the router sets up new ones instead of failing for good; and that

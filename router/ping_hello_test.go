@@ -24,6 +24,7 @@ import (
 	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/switchr"
+	"github.com/mycoria/mycoria/testutil"
 	"github.com/mycoria/mycoria/tun"
 )
 
@@ -217,20 +218,20 @@ func TestHelloResponseFailureCancels(t *testing.T) {
 // newTestRouter returns a router with a new identity, made by New, without
 // links, switch or TUN device. Ping handlers that send need their send
 // replaced, as the router has no route to send on.
-func newTestRouter(t *testing.T) *Router {
-	t.Helper()
+func newTestRouter(tb testing.TB) *Router {
+	tb.Helper()
 
-	return newTestRouterWithConfig(t, &config.Config{})
+	return newTestRouterWithConfig(tb, &config.Config{})
 }
 
 // newTestRouterWithConfig returns a router with the given config, which has
 // a new identity and no tun device, peering or switch.
-func newTestRouterWithConfig(t *testing.T, cfg *config.Config) *Router {
-	t.Helper()
+func newTestRouterWithConfig(tb testing.TB, cfg *config.Config) *Router {
+	tb.Helper()
 
 	id, _, err := m.GeneratePrivacyAddress(context.Background())
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	inst := &testInstance{
 		config:       cfg,
@@ -240,7 +241,7 @@ func newTestRouterWithConfig(t *testing.T, cfg *config.Config) *Router {
 	inst.state = state.New(inst, nil)
 	r, err := New(inst, Config{})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	// Test routers have no peering, and so no handshakes.
 	r.HelloPing.handshakeInProgress = func(netip.Addr) bool { return false }
@@ -286,8 +287,8 @@ func testFrameOfSize(t *testing.T, src, dst netip.Addr, size int) frame.Frame {
 }
 
 // testWorker returns a worker context for calling handlers.
-func testWorker(t *testing.T) *mgr.WorkerCtx {
-	t.Helper()
+func testWorker(tb testing.TB) *mgr.WorkerCtx {
+	tb.Helper()
 
 	var w *mgr.WorkerCtx
 	err := mgr.New("test").Do("test", func(wc *mgr.WorkerCtx) error {
@@ -295,7 +296,7 @@ func testWorker(t *testing.T) *mgr.WorkerCtx {
 		return nil
 	})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return w
 }
@@ -318,6 +319,7 @@ type testInstance struct {
 	frameBuilder *frame.Builder
 	state        *state.State
 	tunDevice    *tun.Device
+	peering      *peering.Peering
 }
 
 var _ instance = &testInstance{}
@@ -331,7 +333,7 @@ func (i *testInstance) NetStack() *netstack.NetStack { return nil }
 func (i *testInstance) API() *httpapi.API            { return nil }
 func (i *testInstance) TunDevice() *tun.Device       { return i.tunDevice }
 func (i *testInstance) Switch() *switchr.Switch      { return nil }
-func (i *testInstance) Peering() *peering.Peering    { return nil }
+func (i *testInstance) Peering() *peering.Peering    { return i.peering }
 
 // TestHelloFastResponse checks that a hello whose response arrives before
 // Send returns completes, as Send saves the hello's state before it sends the
@@ -412,20 +414,23 @@ func TestHelloFastResponse(t *testing.T) {
 // that it has no keys for with "no encryption keys" while its hello to their
 // sender waits for the response or handles it: the sender already set up the
 // keys of the hello and would drop them. Without a hello, or after the
-// response, it does answer.
+// response, it does answer, but not during a peering handshake, which sets up
+// keys too. Either way it returns the frame, which it drops, to the pool.
 func TestTrafficWhileHelloPending(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
-		name     string
-		pending  bool
-		handling bool
-		answered bool
+		name      string
+		pending   bool
+		handling  bool
+		answered  bool
+		handshake bool
 	}{
-		{"hello pending", true, false, false},
-		{"response being handled", true, true, false},
-		{"no hello", false, false, false},
-		{"hello answered, keys dropped since", false, false, true},
+		{name: "hello pending", pending: true},
+		{name: "response being handled", pending: true, handling: true},
+		{name: "no hello"},
+		{name: "hello answered, keys dropped since", answered: true},
+		{name: "peering handshake", handshake: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -475,6 +480,11 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 				client.HelloPing.removeActive(serverIP, client.HelloPing.getActive(serverIP))
 			}
 
+			client.HelloPing.handshakeInProgress = func(router netip.Addr) bool {
+				return test.handshake && router == serverIP
+			}
+			wantSilent := test.pending || test.handshake
+
 			// The server sends traffic with its new keys.
 			f, err := server.instance.FrameBuilder().NewFrameV2(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 64), nil)
 			if err != nil {
@@ -486,12 +496,15 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 			}
 
 			err = client.handleIncomingTraffic(w, f)
-			if test.pending && err != nil {
+			if wantSilent && err != nil {
 				t.Fatal(err)
 			}
+			if err == nil && !testutil.ReturnedToPool(f) {
+				t.Error("dropped frame not returned to the pool")
+			}
 			sentNoKeys := sentErrors(serverIP, pingCodeErrorNoEncryptionKeys) > 0
-			if sentNoKeys == test.pending {
-				t.Errorf("answered with \"no encryption keys\": %v, want %v", sentNoKeys, !test.pending)
+			if sentNoKeys == wantSilent {
+				t.Errorf("answered with \"no encryption keys\": %v, want %v", sentNoKeys, !wantSilent)
 			}
 		})
 	}

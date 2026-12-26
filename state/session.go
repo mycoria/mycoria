@@ -55,10 +55,21 @@ type Session struct {
 	// latest is the latest sequence time accepted from the router; see
 	// checkSignedTime.
 	latest time.Time
-	// hopTime is the sequence time of the router's hop frame that the peers
-	// in hopPeers delivered; see FirstHopDelivery.
-	hopTime  time.Time
-	hopPeers []netip.Addr
+	// hopTime is the sequence time of the router's hop frame whose copies
+	// this router took, which hopCopies holds, at most maxPerPeer for each
+	// peer that delivered one, and furtherHopCopies is how many of them came
+	// after the first one of their peer; see TakeHopCopy.
+	hopTime          time.Time
+	hopCopies        []hopCopy
+	furtherHopCopies int
+	// forwardedHop is the sequence time of the router's hop frame that this
+	// router forwarded last; see ForwardHop.
+	forwardedHop time.Time
+	// disconnectForwardedAt is when this router forwarded the router's last
+	// disconnect ping that names lost links, and offlineForwardedAt the last
+	// one that says that the router goes offline; see ForwardDisconnect.
+	disconnectForwardedAt time.Time
+	offlineForwardedAt    time.Time
 	// evicted is whether the session was evicted from the router table; see
 	// evict.
 	evicted bool
@@ -103,9 +114,11 @@ func (s *Session) Signing() *SigningSession {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Create a new signing session, if it does not exist yet. The key of a
-	// router that the state restored from storage may not load, as storage
-	// keeps routers whose keys crop refuses; the session then verifies nothing.
+	// Create a new signing session, if it does not exist yet. The key loads:
+	// every router's address is verified, which loads its key, before the
+	// router enters the table, also when the state restores it from storage
+	// (see State.load). Should it fail all the same, the session verifies
+	// nothing.
 	if s.signing == nil {
 		remoteKey, err := s.address.Key()
 		if err != nil {
@@ -182,6 +195,16 @@ func (s *Session) DropEncryptionSession(encSession *EncryptionSession) bool {
 	return dropped
 }
 
+// currentEncryption returns the encryption session, or nil if there is none. It
+// makes none, as Encryption does, so that going through all routers does not
+// make one for each of them.
+func (s *Session) currentEncryption() *EncryptionSession {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	return s.encryption
+}
+
 // Encryption returns the encryption session.
 func (s *Session) Encryption() *EncryptionSession {
 	s.lock.Lock()
@@ -207,6 +230,23 @@ func (s *Session) CheckSignedTime(seqTime time.Time) error {
 	now := time.Now()
 	err := s.checkSignedTime(seqTime, now)
 	s.state.observeClock(s.id, seqTime, now, err)
+	return err
+}
+
+// PeekSignedTime checks the sequence time of a signed frame from the router
+// whose signature verified, as CheckSignedTime does, but records no time: for
+// a frame that anyone may have relayed from elsewhere, such as a peering
+// request, so that it cannot make this router refuse the router's frames
+// dated before it. It observes how far a refused frame is dated from this
+// router's clock, as CheckNewRouterTime does, but not an accepted one, which
+// a replay could repeat with an ever older time; see State.observeClock. It
+// is safe for concurrent use.
+func (s *Session) PeekSignedTime(seqTime time.Time) error {
+	now := time.Now()
+	err := s.checkSignedTimeAndRecord(seqTime, now, false)
+	if err != nil {
+		s.state.observeClock(s.id, seqTime, now, err)
+	}
 	return err
 }
 

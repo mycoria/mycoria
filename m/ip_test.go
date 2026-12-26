@@ -4,10 +4,11 @@ import (
 	"net/netip"
 	"reflect"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
 )
 
+// TestGetDistance checks that IPDistance is the XOR of the two addresses, as
+// 128 bits in its high and low halves, which the routing table compares to
+// find the nearest route.
 func TestGetDistance(t *testing.T) {
 	t.Parallel()
 
@@ -21,8 +22,12 @@ func TestGetDistance(t *testing.T) {
 	}
 
 	d := IPDistance(x, y)
-	assert.Equalf(t, uint64(0x0001020304050607), d.hi, "unexpected high value: %x", d.hi)
-	assert.Equalf(t, uint64(0x08090a0b0c0d0e0f), d.lo, "unexpected low value: %x", d.lo)
+	if d.hi != 0x0001020304050607 {
+		t.Errorf("unexpected high value: %x", d.hi)
+	}
+	if d.lo != 0x08090a0b0c0d0e0f {
+		t.Errorf("unexpected low value: %x", d.lo)
+	}
 }
 
 func BenchmarkGetDistance(b *testing.B) {

@@ -11,7 +11,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-min="${COVERAGE_MIN:-26}"
+min="${COVERAGE_MIN:-58}"
 go test -race -coverprofile=coverage.out ./...
 
 total=$(go tool cover -func=coverage.out | awk '/^total:/ { sub("%", "", $NF); print $NF }')

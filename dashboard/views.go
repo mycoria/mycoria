@@ -13,6 +13,7 @@ import (
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/router"
+	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/storage"
 )
 
@@ -36,6 +37,18 @@ func (d *Dashboard) registerViews() {
 	api.HandleFunc("POST /open/{domain}/{router}/", d.mappingOpenSet)
 }
 
+// overviewData is the data of the overview page.
+type overviewData struct {
+	*RequestToken
+
+	NumCPU       int
+	NumGoroutine int
+	MemStats     *runtime.MemStats
+	Peerings     []peering.Link
+	Routers      []state.RouterQuality
+	Connections  []router.ExportedConnection
+}
+
 func (d *Dashboard) overviewPage(w http.ResponseWriter, r *http.Request) {
 	// Create request token.
 	rToken, err := d.CreateRequestToken(
@@ -50,19 +63,13 @@ func (d *Dashboard) overviewPage(w http.ResponseWriter, r *http.Request) {
 	memStats := new(runtime.MemStats)
 	runtime.ReadMemStats(memStats)
 
-	d.render(w, r, "overview", struct {
-		*RequestToken
-		NumCPU       int
-		NumGoroutine int
-		MemStats     *runtime.MemStats
-		Peerings     []peering.Link
-		Connections  []router.ExportedConnection
-	}{
+	d.render(w, r, "overview", overviewData{
 		RequestToken: rToken,
 		NumCPU:       runtime.NumCPU(),
 		NumGoroutine: runtime.NumGoroutine(),
 		MemStats:     memStats,
 		Peerings:     d.instance.Peering().GetLinks(),
+		Routers:      d.instance.State().RouterQualities(),
 		Connections:  d.instance.Router().ExportConnections(3 * time.Minute),
 	})
 }

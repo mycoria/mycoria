@@ -202,9 +202,9 @@ func (f *FrameV2) initFrame(
 
 	// Header.
 	f.data[0] = V2
-	f.data[1] = 32 // TTL
-	f.data[2] = 0  // Flow Control Flags
-	f.data[3] = 0  // Recv Rate
+	f.data[1] = DefaultTTL
+	f.data[2] = 0 // Flow Control Flags
+	f.data[3] = 0 // Recv Rate
 	f.data[4] = uint8(msgType)
 	f.data[5] = uint8(len(switchBlock)) //nolint:gosec // Checked above.
 	// Message Length, and Ack or Sequence Time: set below, or by Seal and

@@ -7,8 +7,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -19,18 +22,18 @@ import (
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 )
 
 // testLink returns a link to peer over one end of a pipe, so that Close can
 // close it.
-func testLink(t *testing.T, p *Peering, peer netip.Addr, label m.SwitchLabel, outgoing bool) *LinkBase {
+func testLink(t *testing.T, p *Peering, peer netip.Addr, outgoing bool) *LinkBase {
 	t.Helper()
 
 	conn, other := net.Pipe()
 	t.Cleanup(func() { _ = other.Close() })
 	link := newLinkBase(conn, nil, outgoing, p)
 	link.peer = peer
-	link.switchLabel = label
 	return link
 }
 
@@ -89,51 +92,121 @@ func waitFor(t *testing.T, what string, done func() bool) {
 // TestAddLinkKeepsListedLink checks that AddLink refuses a second link to a
 // listed peer and leaves the listed link open, and that removing the refused
 // link leaves the peer listed, routed and pinned, and the listed link's label
-// listed, also when both links have the same label, as links to one peer
-// derive it from the peer's IP.
+// listed.
 func TestAddLinkKeepsListedLink(t *testing.T) {
 	t.Parallel()
 
+	i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(i, nil)
 	peer := netip.MustParseAddr("fd00::1")
+	listed, added := testLink(t, p, peer, false), testLink(t, p, peer, true)
+	err := p.AddLink(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = p.AddLink(added)
+	if !errors.Is(err, ErrAlreadyLinked) {
+		t.Fatalf("got %v, want %v", err, ErrAlreadyLinked)
+	}
+	if listed.IsClosing() {
+		t.Fatal("listed link closed")
+	}
+
+	p.RemoveLink(added)
+	if p.GetLink(peer) != Link(listed) || p.GetLinkByLabel(listed.SwitchLabel()) != Link(listed) {
+		t.Fatal("listed link not listed")
+	}
+	if _, routed := i.RoutingTable().LookupNearest(peer); !routed {
+		t.Fatal("peer not routed")
+	}
+	if !i.State().ReplayInfo(peer).Pinned {
+		t.Fatal("peer not pinned")
+	}
+}
+
+// TestPeeringEvents checks that a link that is listed and one that is removed
+// are reported with their peer, in order, and that a link that AddLink refused
+// is not, neither then nor when it is removed, as its peer is still linked:
+// other routers would otherwise be told that the link to the peer is lost.
+func TestPeeringEvents(t *testing.T) {
+	t.Parallel()
+
+	p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	sub := p.PeeringEvents.Subscribe("test", 10)
+	defer sub.Cancel()
+	peer := netip.MustParseAddr("fd00::1")
+	listed, refused := testLink(t, p, peer, false), testLink(t, p, peer, true)
+	err := p.AddLink(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.AddLink(refused)
+	if !errors.Is(err, ErrAlreadyLinked) {
+		t.Fatalf("got %v, want %v", err, ErrAlreadyLinked)
+	}
+	p.RemoveLink(refused)
+	p.RemoveLink(listed)
+
+	var got []EventPeering
+	for len(sub.Events()) > 0 {
+		got = append(got, *<-sub.Events())
+	}
+	want := []EventPeering{{Peer: peer, State: EventStateUp}, {Peer: peer, State: EventStateDown}}
+	if !slices.Equal(got, want) {
+		t.Errorf("got the events %v, want %v", got, want)
+	}
+}
+
+// TestAddLinkGivesEachLinkItsLabel checks that links that are added at the
+// same time, to peers whose IPs derive the same switch label, all get listed,
+// each with a label of its own, and that removing them frees the labels: two
+// links with one label would have the switch send the frames for one of them
+// to the other.
+func TestAddLinkGivesEachLinkItsLabel(t *testing.T) {
+	t.Parallel()
+
 	for _, test := range []struct {
-		name       string
-		addedLabel m.SwitchLabel
+		name  string
+		first netip.Addr // the others differ from it in the fifth byte only
 	}{
-		{"other label", 2},
-		{"same label", 1},
+		{"routable", netip.MustParseAddr("fd1f::1234")},
+		{"private", netip.MustParseAddr("fd80::1234")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			i := getTestInstance(t, config.MakeTestConfig(config.Store{}))
-			p := New(i, nil)
-			listed := testLink(t, p, peer, 1, false)
-			added := testLink(t, p, peer, test.addedLabel, true)
-			err := p.AddLink(listed)
-			if err != nil {
-				t.Fatal(err)
+			derived, ok := m.DeriveSwitchLabelFromIP(test.first)
+			if !ok {
+				t.Fatal("no label derived")
 			}
+			p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+			links := make([]*LinkBase, 40)
+			var added sync.WaitGroup
+			for n := range links {
+				ip := test.first.As16()
+				ip[4] = byte(n)
+				links[n] = testLink(t, p, netip.AddrFrom16(ip), false)
+				added.Go(func() {
+					err := p.AddLink(links[n])
+					if err != nil {
+						t.Errorf("link %d: %v", n, err)
+					}
+				})
+			}
+			added.Wait()
 
-			err = p.AddLink(added)
-			if !errors.Is(err, ErrAlreadyLinked) {
-				t.Fatalf("got %v, want %v", err, ErrAlreadyLinked)
+			if p.GetLinkByLabel(derived) == nil {
+				t.Errorf("no link has the derived label %d", derived)
 			}
-			if listed.IsClosing() {
-				t.Fatal("listed link closed")
-			}
-
-			p.RemoveLink(added)
-			if p.GetLink(peer) != Link(listed) || p.GetLinkByLabel(1) != Link(listed) {
-				t.Fatal("listed link not listed")
-			}
-			if test.addedLabel != 1 && p.GetLinkByLabel(test.addedLabel) != nil {
-				t.Fatal("refused link's label listed")
-			}
-			if _, routed := i.RoutingTable().LookupNearest(peer); !routed {
-				t.Fatal("peer not routed")
-			}
-			if !i.State().ReplayInfo(peer).Pinned {
-				t.Fatal("peer not pinned")
+			for n, link := range links {
+				if p.GetLink(link.Peer()) != Link(link) || p.GetLinkByLabel(link.SwitchLabel()) != Link(link) {
+					t.Errorf("link %d not listed by its peer and its label %d", n, link.SwitchLabel())
+				}
+				p.RemoveLink(link)
+				if p.GetLinkByLabel(link.SwitchLabel()) != nil {
+					t.Errorf("label %d of removed link %d still taken", link.SwitchLabel(), n)
+				}
 			}
 		})
 	}
@@ -165,7 +238,7 @@ func TestStartHandshake(t *testing.T) {
 		t.Fatal("released router in progress")
 	}
 
-	err = p.AddLink(testLink(t, p, router, 1, false))
+	err = p.AddLink(testLink(t, p, router, false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,8 +256,9 @@ func TestStartHandshake(t *testing.T) {
 // at step 2 proved that it takes part in the handshake, so that a relayed
 // peering request reserves nothing; that frames of a second handshake with a
 // reserved router are refused, at step 1 and step 2, before their signature is
-// checked, so that they leave the router's replay time alone, which the next
-// frames of the handshake in progress are checked against; and that a
+// checked, which costs much for post-quantum identities, and leave the
+// router's replay time alone, which the next frames of the handshake in
+// progress are checked against; and that a
 // response from a linked router is refused only after its signature is
 // checked, so that the refusal names an authenticated router, and before the
 // server's key exchange, so that it leaves the session keys alone.
@@ -267,7 +341,7 @@ func TestHandshakeGate(t *testing.T) {
 	}
 
 	first.a.endHandshake()
-	err = pA.AddLink(testLink(t, pA, routerB, 1, false))
+	err = pA.AddLink(testLink(t, pA, routerB, false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,7 +580,7 @@ func TestCheckConnectRecordsLinkedRouter(t *testing.T) {
 
 	connected := make(map[string]netip.Addr)
 	err = p1.mgr.Do("check connect", func(w *mgr.WorkerCtx) error {
-		p1.checkConnect(w, connected)
+		p1.checkConnect(w, connected, new(autoConnectPosition))
 		return nil
 	})
 	if err != nil {
@@ -594,12 +668,14 @@ func TestSplicedServersReserveNothing(t *testing.T) {
 	}
 }
 
-// TestRemoveLinkTriggersPeering checks that losing the last listed link
-// triggers peering only if the link was up for minTriggerUptime, and that
-// removing a link whose setup failed, which was never listed, triggers
-// nothing, so that a router that fails each handshake, or completes it and
-// closes the link, is not dialled again at once. The steps run in order on
-// one Peering.
+// TestRemoveLinkTriggersPeering checks that losing a listed link that this
+// router dialled, or the last one, triggers peering, but only if the link was
+// up for minTriggerUptime, and that removing a link whose setup failed, which
+// was never listed, triggers nothing, so that a router that fails each
+// handshake, or completes it and closes the link, is not dialled again at
+// once; and that losing another link that a peer dialled triggers nothing, so
+// that peers that come and go do not make this router dial. The steps run in
+// order on one Peering.
 func TestRemoveLinkTriggersPeering(t *testing.T) {
 	t.Parallel()
 
@@ -614,28 +690,769 @@ func TestRemoveLinkTriggersPeering(t *testing.T) {
 		}
 	}
 
-	p.RemoveLink(testLink(t, p, netip.Addr{}, 0, true))
+	p.RemoveLink(testLink(t, p, netip.Addr{}, true))
 	if triggered() {
 		t.Fatal("link whose setup failed triggered peering")
 	}
 
 	for _, test := range []struct {
-		uptime  time.Duration
-		trigger bool
+		uptime   time.Duration
+		outgoing bool
+		last     bool
+		trigger  bool
 	}{
-		{minTriggerUptime - time.Second, false},
-		{minTriggerUptime, true},
+		{minTriggerUptime - time.Second, true, true, false},
+		{minTriggerUptime, true, true, true},
+		{minTriggerUptime, false, true, true},
+		{minTriggerUptime - time.Second, true, false, false},
+		{minTriggerUptime, true, false, true},
+		{minTriggerUptime, false, false, false},
 	} {
-		link := testLink(t, p, netip.MustParseAddr("fd00::1"), 1, true)
+		link := testLink(t, p, netip.MustParseAddr("fd00::1"), test.outgoing)
 		link.started = time.Now().Add(-test.uptime)
 		err := p.AddLink(link)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !test.last && p.LinkCnt() == 1 {
+			err = p.AddLink(testLink(t, p, netip.MustParseAddr("fd00::2"), false))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		p.RemoveLink(link)
 		if triggered() != test.trigger {
-			t.Fatalf("link up for %v: triggered peering %v, want %v", test.uptime, !test.trigger, test.trigger)
+			t.Fatalf("%+v: triggered peering %v", test, !test.trigger)
 		}
+	}
+}
+
+// TestCloseLinkDialsNotAgain checks that a link that the user closes is not
+// dialled again at once, as a lost one is, also if it was lost and came back
+// shortly before: otherwise, it would be back before the user sees that it is
+// closed.
+func TestCloseLinkDialsNotAgain(t *testing.T) {
+	t.Parallel()
+
+	p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	add := func(ip string) *LinkBase {
+		link := testLink(t, p, netip.MustParseAddr(ip), true)
+		link.started = time.Now().Add(-minTriggerUptime)
+		err := p.AddLink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	add("fd00::2")
+	p.RemoveLink(add("fd00::1"))
+	if len(p.triggerPeering) != 1 || len(p.lost) != 1 {
+		t.Fatal("router does not dial the lost link again")
+	}
+	<-p.triggerPeering
+
+	add("fd00::1")
+	p.CloseLink(netip.MustParseAddr("fd00::1"))
+	if p.LinkCnt() != 1 {
+		t.Fatalf("%d links after one of two was closed", p.LinkCnt())
+	}
+	if len(p.triggerPeering) != 0 || len(p.lost) != 0 {
+		t.Error("router dials the link that was closed again")
+	}
+}
+
+// TestRedialLostLink checks that a router dials a router again at once after it
+// lost the link that it dialled, and every 4 seconds until the link is back,
+// but not for longer than a minute, and then every minute, while it has another
+// link: so that a short interruption is over before the other routers are told
+// that the link is lost. Without another link, it dials every second until
+// they are told. It does so for a configured router and for a near one that it
+// connected to automatically. The loss of another link does not have it dial a
+// router more often that was gone for longer.
+func TestRedialLostLink(t *testing.T) {
+	t.Parallel()
+
+	for name, router := range map[string]config.Router{
+		"configured":     {Connect: []string{"tcp://192.0.2.1:47369"}},
+		"auto-connected": {AutoConnect: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			testRedialLostLink(t, config.MakeTestConfig(config.Store{Router: router}))
+		})
+	}
+}
+
+// testRedialLostLink runs TestRedialLostLink for a router with the config,
+// which has it dial the one router that it knows.
+func testRedialLostLink(t *testing.T, c *config.Config) {
+	t.Helper()
+
+	synctest.Test(t, func(t *testing.T) {
+		inst := getTestInstance(t, c)
+		near := addNearRouter(t, inst, 1, "192.0.2.1")
+		p := New(inst, nil)
+		other := testLink(t, p, netip.MustParseAddr("fd00::2"), false)
+		err := p.AddLink(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		var (
+			lock    sync.Mutex // Guards the rest, start included.
+			dialled []time.Duration
+			downFor time.Duration // since start
+			link    *LinkBase
+		)
+		p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+			if u.Domain != "192.0.2.1" {
+				return nil, errors.New("connection refused")
+			}
+			lock.Lock()
+			dialled = append(dialled, time.Since(start))
+			down := time.Since(start) < downFor
+			lock.Unlock()
+			if down {
+				// A refusal takes a round trip.
+				time.Sleep(50 * time.Millisecond)
+				return nil, errors.New("connection refused")
+			}
+			lock.Lock()
+			defer lock.Unlock()
+			link = testLink(t, p, near, true)
+			link.peeringURL = u
+			return link, p.AddLink(link)
+		}, nil))
+		p.mgr.Go("connect", p.connectMgr)
+		defer p.mgr.Cancel()
+
+		// lose has the router lose the link to a router that takes no other for
+		// the time down, and checks when it dials the one that it knows, from
+		// then on, in the time after.
+		lose := func(name string, down, after time.Duration, want ...time.Duration) {
+			t.Helper()
+			lock.Lock()
+			dialled, start, downFor = nil, time.Now(), down
+			lost := link
+			lock.Unlock()
+			p.RemoveLink(lost)
+			time.Sleep(after)
+			synctest.Wait()
+			lock.Lock()
+			defer lock.Unlock()
+			if !slices.Equal(dialled, want) {
+				t.Errorf("%s: dialled after %v, want %v", name, dialled, want)
+			}
+		}
+		// Not on a second, at which the router checks whether to dial.
+		time.Sleep(2*time.Minute + 500*time.Millisecond)
+		synctest.Wait()
+		if len(dialled) != 1 {
+			t.Fatalf("dialled after %v with the link up, want once", dialled)
+		}
+		lose("back at once", 0, 2*time.Minute, 0)
+		lose("back after 7 seconds", 7*time.Second, 2*time.Minute, 0, 4500*time.Millisecond, 8500*time.Millisecond)
+		want := []time.Duration{0}
+		for s := 4; s < 60; s += 4 {
+			want = append(want, time.Duration(s)*time.Second+500*time.Millisecond)
+		}
+		lose("gone", time.Hour, 2*time.Minute, append(want, 120*time.Second-500*time.Millisecond)...)
+
+		// The router is still gone when another link that this one dialled
+		// goes down.
+		link = testLink(t, p, netip.MustParseAddr("fd00::4"), true)
+		link.peeringURL = tcpURL("192.0.2.4")
+		link.started = time.Now().Add(-minTriggerUptime)
+		err = p.AddLink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lose("another link lost", time.Hour, 90*time.Second, 59500*time.Millisecond)
+
+		// The router is back, and then goes down with the only link.
+		lock.Lock()
+		downFor = 0
+		lock.Unlock()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		p.RemoveLink(other)
+		want = []time.Duration{0}
+		for s := 1; s < 15; s++ {
+			want = append(want, time.Duration(s)*time.Second+500*time.Millisecond)
+		}
+		lose("only link lost", 14*time.Second, 2*time.Minute, want...)
+	})
+}
+
+// addNearRouter adds a router to the state of inst that is at the distance from
+// it in the address space and announces the hosts, and returns its address.
+func addNearRouter(t *testing.T, inst instance, distance byte, hosts ...string) netip.Addr {
+	t.Helper()
+
+	ip := inst.Identity().IP.As16()
+	ip[15] ^= distance
+	router := netip.AddrFrom16(ip)
+	err := errors.Join(
+		inst.State().AddRouter(&m.PublicAddress{IP: router, Type: crop.KeyPairTypeEd25519}, false),
+		inst.State().AddPublicRouterInfo(router, &m.RouterInfo{IANA: hosts, Listeners: []string{"tcp:47369"}}),
+	)
+	if err != nil {
+		t.Error(err)
+	}
+	return router
+}
+
+// TestRedialLostLinkFirst checks that a router dials a lost link again before
+// it dials anything else, whether the other end is a configured, a near or a
+// bootstrap router, and also if it said that it goes offline, as it does before
+// it restarts: many other routers that do not answer delay each try only by the
+// dial that is in progress, so that they cannot turn a short interruption into a
+// loss.
+func TestRedialLostLinkFirst(t *testing.T) {
+	t.Parallel()
+
+	const answers = "192.0.2.1"
+	url := "tcp://" + answers + ":47369"
+	dead := make([]string, 0, 20)
+	for i := range 20 {
+		dead = append(dead, fmt.Sprintf("tcp://dead%d:47369", i))
+	}
+
+	for name, router := range map[string]config.Router{
+		"near among near ones":              {AutoConnect: true},
+		"configured among near ones":        {AutoConnect: true, Connect: []string{url}},
+		"configured among configured ones":  {Connect: slices.Concat(dead, []string{url})},
+		"configured, no link but bootstrap": {Connect: []string{url}, Bootstrap: dead},
+		"bootstrap among near ones":         {AutoConnect: true, Bootstrap: []string{url}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				inst := getTestInstance(t, config.MakeTestConfig(config.Store{Router: router}))
+				var hosts []string
+				if len(router.Connect)+len(router.Bootstrap) == 0 {
+					hosts = []string{answers}
+				}
+				near := addNearRouter(t, inst, 1, hosts...)
+				for i := range 20 {
+					addNearRouter(t, inst, byte(2+i), fmt.Sprintf("dead%d", i))
+				}
+				p := New(inst, nil)
+				var (
+					link *LinkBase
+					up   time.Time
+				)
+				p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+					switch {
+					case u.Domain == answers && time.Now().Before(up):
+						return nil, errors.New("connection refused")
+					case u.Domain != answers:
+						return noAnswer(p)
+					}
+					link = testLink(t, p, near, true)
+					link.peeringURL = u
+					return link, p.AddLink(link)
+				}, nil))
+				p.mgr.Go("connect", p.connectMgr)
+				defer p.mgr.Cancel()
+
+				// Until the router is linked, and then while a dial to one that
+				// does not answer is in progress, mostly.
+				time.Sleep(15 * time.Minute)
+				if len(router.Bootstrap) < 2 {
+					err := p.AddLink(testLink(t, p, netip.MustParseAddr("fd00::2"), false))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				for range 20 {
+					time.Sleep(47 * time.Second)
+					synctest.Wait()
+					if p.GetLink(near) == nil {
+						t.Fatal("not linked before the loss")
+					}
+					err := inst.State().MarkRouterOffline(near)
+					if err != nil {
+						t.Fatal(err)
+					}
+					up = time.Now().Add(5 * time.Second)
+					p.RemoveLink(link)
+					time.Sleep(36 * time.Second)
+					synctest.Wait()
+					if p.GetLink(near) == nil {
+						t.Fatal("not linked 31 seconds after the router was up again")
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestRedialLostLinkLeavesOthers checks that a lost link that does not come
+// back does not keep this router from dialling others: a router without links
+// is linked again after one dial to the lost one, through another router or
+// another address of the same one.
+func TestRedialLostLinkLeavesOthers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		lost  = "192.0.2.1"
+		other = "192.0.2.2"
+	)
+	lostURL, otherURL := "tcp://"+lost+":47369", "tcp://"+other+":47369"
+
+	for name, test := range map[string]struct {
+		router  config.Router
+		near    [][]string    // The addresses of each near router.
+		refuses bool          // Whether the lost router refuses at once.
+		within  time.Duration // How long the router is without a link.
+	}{
+		"configured router, bootstrap": {
+			router: config.Router{Connect: []string{lostURL}, Bootstrap: []string{otherURL}},
+			within: 30 * time.Second,
+		},
+		"two bootstrap routers": {
+			router: config.Router{Bootstrap: []string{lostURL, otherURL}},
+			within: 30 * time.Second,
+		},
+		"two near routers": {
+			router: config.Router{MinAutoConnect: 1},
+			near:   [][]string{{lost}, {other}},
+			within: 30 * time.Second,
+		},
+		"near router with two addresses": {
+			router: config.Router{AutoConnect: true},
+			near:   [][]string{{lost, other}},
+			within: 30 * time.Second,
+		},
+		"near router with two addresses, one refuses": {
+			router:  config.Router{AutoConnect: true},
+			near:    [][]string{{lost, other}},
+			refuses: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				inst := getTestInstance(t, config.MakeTestConfig(config.Store{Router: test.router}))
+				routers := map[string]netip.Addr{
+					lost:  netip.MustParseAddr("fd00::1"),
+					other: netip.MustParseAddr("fd00::2"),
+				}
+				for i, hosts := range test.near {
+					near := addNearRouter(t, inst, byte(1+i), hosts...)
+					for _, host := range hosts {
+						routers[host] = near
+					}
+				}
+				p := New(inst, nil)
+				var (
+					link    *LinkBase
+					dialled []string // After the first link.
+				)
+				p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+					if link != nil {
+						dialled = append(dialled, u.Domain)
+						if u.Domain == lost && test.refuses {
+							return nil, errors.New("connection refused")
+						}
+						if u.Domain == lost {
+							return noAnswer(p)
+						}
+					}
+					link = testLink(t, p, routers[u.Domain], true)
+					link.peeringURL = u
+					return link, p.AddLink(link)
+				}, nil))
+				p.mgr.Go("connect", p.connectMgr)
+				defer p.mgr.Cancel()
+
+				time.Sleep(90 * time.Second)
+				synctest.Wait()
+				p.RemoveLink(link)
+				time.Sleep(test.within)
+				synctest.Wait()
+				if want := []string{lost, other}; p.LinkCnt() != 1 || !slices.Equal(dialled, want) {
+					t.Errorf("%d links after %v, dialled %q, want %q", p.LinkCnt(), test.within, dialled, want)
+				}
+			})
+		})
+	}
+}
+
+// TestRedialEndsSearch checks that a router whose only link comes back while it
+// dials another router, as its own was not up yet, dials neither the router's
+// other address nor another bootstrap router after that: otherwise, each short
+// interruption would leave it with one more link.
+func TestRedialEndsSearch(t *testing.T) {
+	t.Parallel()
+
+	const (
+		lost   = "192.0.2.1"
+		other  = "192.0.2.2"
+		silent = "192.0.2.3"
+	)
+
+	for name, test := range map[string]struct {
+		router config.Router
+		near   [][]string // The addresses of each near router.
+	}{
+		"near router with two addresses": {
+			router: config.Router{MinAutoConnect: 1},
+			near:   [][]string{{silent}, {lost, other}},
+		},
+		"two bootstrap routers": {
+			router: config.Router{
+				Connect:   []string{"tcp://" + silent + ":47369"},
+				Bootstrap: []string{"tcp://" + lost + ":47369", "tcp://" + other + ":47369"},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				inst := getTestInstance(t, config.MakeTestConfig(config.Store{Router: test.router}))
+				router := netip.MustParseAddr("fd00::1")
+				for i, hosts := range test.near {
+					router = addNearRouter(t, inst, byte(1+i), hosts...)
+				}
+				p := New(inst, nil)
+				var (
+					link    *LinkBase
+					up      time.Time
+					dialled []string
+				)
+				p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+					dialled = append(dialled, u.Domain)
+					switch {
+					case u.Domain == silent:
+						return noAnswer(p)
+					case time.Now().Before(up):
+						return nil, errors.New("connection refused")
+					}
+					link = testLink(t, p, router, true)
+					link.peeringURL = u
+					return link, p.AddLink(link)
+				}, nil))
+				p.mgr.Go("connect", p.connectMgr)
+				defer p.mgr.Cancel()
+
+				// Lose the link between two checks, which run every minute and
+				// take 30 seconds.
+				time.Sleep(45 * time.Second)
+				synctest.Wait()
+				dialled, up = nil, time.Now().Add(5*time.Second)
+				p.RemoveLink(link)
+				time.Sleep(40 * time.Second)
+				synctest.Wait()
+				if want := []string{lost, silent, lost}; !slices.Equal(dialled, want) {
+					t.Errorf("dialled %q, want %q", dialled, want)
+				}
+			})
+		})
+	}
+}
+
+// TestRedialNewIdentity checks that this router stops to dial a lost link once
+// its address is linked, also if another router answers there, as after a
+// router changed its identity: otherwise, it would go on for a minute, and
+// undo it if the user closes the new link.
+func TestRedialNewIdentity(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+		u := tcpURL("192.0.2.1")
+		oldRouter, newRouter := netip.MustParseAddr("fd00::1"), netip.MustParseAddr("fd00::2")
+		other := testLink(t, p, netip.MustParseAddr("fd00::3"), false)
+		link := testLink(t, p, oldRouter, true)
+		link.peeringURL = u
+		for _, link := range []*LinkBase{other, link} {
+			err := p.AddLink(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		var dials int
+		p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+			dials++
+			link := testLink(t, p, newRouter, true)
+			link.peeringURL = u
+			return link, p.AddLink(link)
+		}, nil))
+		p.mgr.Go("connect", p.connectMgr)
+		defer p.mgr.Cancel()
+
+		time.Sleep(20 * time.Second)
+		p.RemoveLink(link)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if dials != 1 || p.GetLink(newRouter) == nil {
+			t.Fatalf("dialled %d times, want once and a link to the new router", dials)
+		}
+		p.CloseLink(newRouter)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if dials != 1 {
+			t.Error("router dials the link that was closed again")
+		}
+	})
+}
+
+// TestRedialTwoLostLinks checks that of two links that are lost at once, the
+// one whose router does not answer does not keep the other one from coming
+// back.
+func TestRedialTwoLostLinks(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+		err := p.AddLink(testLink(t, p, netip.MustParseAddr("fd00::3"), false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		routers := map[string]netip.Addr{
+			"silent":  netip.MustParseAddr("fd00::1"),
+			"answers": netip.MustParseAddr("fd00::2"),
+		}
+		add := func(u *m.PeeringURL) (Link, error) {
+			link := testLink(t, p, routers[u.Domain], true)
+			link.peeringURL = u
+			return link, p.AddLink(link)
+		}
+		p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+			if u.Domain == "silent" {
+				return noAnswer(p)
+			}
+			return add(u)
+		}, nil))
+		p.mgr.Go("connect", p.connectMgr)
+		defer p.mgr.Cancel()
+
+		// The order in which the two are dialled is random, so try often.
+		for range 20 {
+			for host, router := range routers {
+				if p.GetLink(router) == nil {
+					_, err = add(tcpURL(host))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			for _, router := range routers {
+				p.RemoveLink(p.GetLink(router))
+			}
+			time.Sleep(31 * time.Second)
+			synctest.Wait()
+			if p.GetLink(routers["answers"]) == nil {
+				t.Fatal("link not back after the first dial to the router that does not answer")
+			}
+		}
+	})
+}
+
+// tcpURL returns the peering URL of the host.
+func tcpURL(host string) *m.PeeringURL {
+	return &m.PeeringURL{Protocol: "tcp", Domain: host, Port: 47369}
+}
+
+// noAnswer dials an address that does not answer, which takes 30 seconds unless
+// the peering manager stops.
+func noAnswer(p *Peering) (Link, error) {
+	select {
+	case <-time.After(30 * time.Second):
+		return nil, errors.New("no answer")
+	case <-p.mgr.Ctx().Done():
+		return nil, p.mgr.Ctx().Err()
+	}
+}
+
+// TestRedialHandsOver checks that a router whose link is lost for longer than
+// redialTime is dialled as usual from then on, also in a check that began
+// before: skipping it as one that redialLost dials would leave it out until the
+// next check.
+func TestRedialHandsOver(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		const silent, lost = "192.0.2.1", "192.0.2.2"
+		p := New(getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{
+			Connect: []string{"tcp://" + silent + ":47369", "tcp://" + lost + ":47369"},
+		}})), nil)
+		err := p.AddLink(testLink(t, p, netip.MustParseAddr("fd00::2"), false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var (
+			link *LinkBase
+			up   time.Time
+		)
+		p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+			switch {
+			case u.Domain == silent:
+				return noAnswer(p)
+			case time.Now().Before(up):
+				return nil, errors.New("connection refused")
+			}
+			link = testLink(t, p, netip.MustParseAddr("fd00::1"), true)
+			link.peeringURL = u
+			return link, p.AddLink(link)
+		}, nil))
+		p.mgr.Go("connect", p.connectMgr)
+		defer p.mgr.Cancel()
+
+		// The checks run every minute and dial the silent router for 30 seconds
+		// first. Lose the link so that redialTime ends in the middle of that.
+		time.Sleep(75 * time.Second)
+		synctest.Wait()
+		up = time.Now().Add(redialTime)
+		p.RemoveLink(link)
+		time.Sleep(redialTime + 16*time.Second)
+		synctest.Wait()
+		if p.GetLink(link.Peer()) == nil {
+			t.Error("router not dialled in the check in which redialTime ended")
+		}
+	})
+}
+
+// numbered returns the name with the numbers 1 to n.
+func numbered(name string, n int) []string {
+	list := make([]string, n)
+	for i := range list {
+		list[i] = fmt.Sprintf("%s-%d", name, i+1)
+	}
+	return list
+}
+
+// TestAutoConnectPerRouter checks that a near router that announces 1000 dead
+// addresses, on any number of listeners, has this router dial only a few of
+// them, and holds up neither the bootstrap routers for long nor the near routers
+// after it for good, even if another such router appears that is nearer:
+// otherwise, one announcement could keep a router offline. After the last near
+// router, this router begins with the nearest one again.
+func TestAutoConnectPerRouter(t *testing.T) {
+	t.Parallel()
+
+	const (
+		answers   = "answers"
+		bootstrap = "bootstrap"
+	)
+	for name, test := range map[string]struct {
+		listeners int
+		answer    bool // Whether the dead addresses refuse at once.
+		want      []string
+	}{
+		"no answer": {1, false, []string{
+			"dead-1", "dead-2", bootstrap, "dead-3", "dead-4", bootstrap, "dead-5", "dead-6", bootstrap,
+			"dead-7", "dead-8", bootstrap, "dead-9", "dead-10", bootstrap, answers,
+			"nearer-1", "nearer-2", "nearer-3", "nearer-4",
+		}},
+		"refused": {1, true, slices.Concat(
+			numbered("dead", 10), []string{answers}, numbered("dead", 10),
+		)},
+		"refused on many listeners": {1000, true, slices.Concat(
+			numbered("dead", 10), []string{answers}, numbered("dead", 10),
+		)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				inst := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{
+					AutoConnect: true,
+					Bootstrap:   []string{"tcp://" + bootstrap + ":47369"},
+				}}))
+				dead := addNearRouter(t, inst, 2, "dead")
+				err := inst.State().AddPublicRouterInfo(dead, &m.RouterInfo{
+					IANA:      numbered("dead", 1000),
+					Listeners: slices.Repeat([]string{"tcp:47369"}, test.listeners),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				near := addNearRouter(t, inst, 3, answers)
+
+				p := New(inst, nil)
+				var dialled []string
+				p.AddProtocol("tcp", NewProtocol("tcp", func(_ *Peering, u *m.PeeringURL, _ netip.Addr) (Link, error) {
+					dialled = append(dialled, u.Domain)
+					switch {
+					case u.Domain == answers:
+						link := testLink(t, p, near, true)
+						return link, p.AddLink(link)
+					case u.Domain == bootstrap && len(dialled) == 3:
+						addNearRouter(t, inst, 1, numbered("nearer", 1000)...)
+					case u.Domain != bootstrap && !test.answer:
+						return noAnswer(p)
+					}
+					return nil, errors.New("connection refused")
+				}, nil))
+				p.mgr.Go("connect", p.connectMgr)
+				defer p.mgr.Cancel()
+
+				time.Sleep(9 * time.Minute)
+				synctest.Wait()
+				if len(dialled) < len(test.want) || !slices.Equal(dialled[:len(test.want)], test.want) {
+					t.Errorf("dialled %q, want first %q", dialled, test.want)
+				}
+			})
+		})
+	}
+}
+
+// TestAutoConnectPerMinute checks how many addresses of near routers a router
+// that has a link dials in each minute: if they refuse at once, a limited
+// number, so that many routers that announce the addresses of someone else do
+// not make it flood them; and if they do not answer, as many as fit, so that it
+// gets to the routers that do answer as soon as it can.
+func TestAutoConnectPerMinute(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		answer bool // Whether the addresses refuse at once.
+		want   []int
+	}{
+		"refused":   {true, []int{20, 20, 10, 20, 20, 10}},
+		"no answer": {false, []int{2, 2, 2, 2, 2, 2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				inst := getTestInstance(t, config.MakeTestConfig(config.Store{Router: config.Router{AutoConnect: true}}))
+				for i := range 5 {
+					addNearRouter(t, inst, byte(1+i), numbered(fmt.Sprintf("router%d", i), 10)...)
+				}
+				p := New(inst, nil)
+				err := p.AddLink(testLink(t, p, netip.MustParseAddr("fd00::2"), false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				dials := make([]int, len(test.want))
+				p.AddProtocol("tcp", NewProtocol("tcp", func(*Peering, *m.PeeringURL, netip.Addr) (Link, error) {
+					dials[int(time.Since(start).Minutes())]++
+					if test.answer {
+						return nil, errors.New("connection refused")
+					}
+					return noAnswer(p)
+				}, nil))
+				p.mgr.Go("connect", p.connectMgr)
+				defer p.mgr.Cancel()
+
+				time.Sleep(time.Duration(len(test.want))*time.Minute - time.Second)
+				synctest.Wait()
+				if !slices.Equal(dials, test.want) {
+					t.Errorf("dialled %v addresses in each minute, want %v", dials, test.want)
+				}
+			})
+		})
 	}
 }
 
@@ -678,12 +1495,12 @@ func TestRemoveLinkHoldsOneFormerPeerPerSource(t *testing.T) {
 		{netip.MustParseAddr("fd00::5"), "[2001:db8:1:2::1]:1001"},
 		{netip.MustParseAddr("fd00::6"), "[2001:db8:2::1]:1001"},
 	}
-	for n, step := range steps {
+	for _, step := range steps {
 		err := i.State().AddRouter(&m.PublicAddress{IP: step.peer, Type: crop.KeyPairTypeEd25519}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		link := testLink(t, p, step.peer, m.SwitchLabel(n+1), true)
+		link := testLink(t, p, step.peer, true)
 		link.conn = remoteAddrConn{Conn: link.conn, addr: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(step.remote))}
 		err = p.AddLink(link)
 		if err != nil {
@@ -1113,6 +1930,37 @@ func TestLinkSetupWithIdentityTypes(t *testing.T) {
 						t.Fatalf("peer not in the table with key pair type %s", kpType)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestSendReturnsDroppedFrame checks that a link whose send queue is full
+// returns the frame that it drops to the pool, for priority and regular
+// frames, so that frames dropped under load do not each cost a new slice.
+func TestSendReturnsDroppedFrame(t *testing.T) {
+	t.Parallel()
+
+	for _, prio := range []bool{true, false} {
+		t.Run(fmt.Sprintf("priority %v", prio), func(t *testing.T) {
+			t.Parallel()
+
+			// Unbuffered queues that no one reads are full.
+			link := &LinkBase{sendQueuePrio: make(chan frame.Frame), sendQueueRegl: make(chan frame.Frame)}
+			f, err := frame.NewFrameBuilder().NewFrameV2(netip.MustParseAddr("fd00::1"), netip.MustParseAddr("fd00::2"), frame.RouterPing, nil, []byte("ping"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := link.Send
+			if prio {
+				send = link.SendPriority
+			}
+			err = send(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !testutil.ReturnedToPool(f) {
+				t.Error("dropped frame not returned to the pool")
 			}
 		})
 	}

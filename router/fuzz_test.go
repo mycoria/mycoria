@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -78,10 +79,13 @@ func FuzzPingMessages(f *testing.F) {
 
 // FuzzAnnounceAttachment feeds the parser of hop attachments the appendix of
 // an announcement from any node, and the address check that an attachment
-// of an unknown router runs before its signature is checked. Whatever the
-// appendix is, they fail or succeed, but never panic, so that no
-// announcement can stop a router's handlers; and a parsed attachment and its
-// signature are the appendix, split where its CBOR ends.
+// of an unknown router runs before its signature is checked, and the check of
+// the chain of the attachments nested in it. Whatever the appendix is, they
+// fail or succeed, but never panic, so that no announcement can stop a
+// router's handlers; a parsed attachment and its signature are the appendix,
+// split where its CBOR ends; and the chain check fails only as a broken
+// chain, and takes a chain whose attachments name no router.
+// TestAnnounceChain pins which chains it takes.
 func FuzzAnnounceAttachment(f *testing.F) {
 	addr, _, err := m.GeneratePrivacyAddress(f.Context())
 	if err != nil {
@@ -94,6 +98,20 @@ func FuzzAnnounceAttachment(f *testing.F) {
 	f.Add(data)
 	f.Add(slices.Concat(data, make([]byte, 64)))
 	f.Add(slices.Concat(data, make([]byte, 3373)))
+	// Attachments that name a router: this router, or another one, around
+	// one that names the router of the outer one.
+	inner, err := cbor.Marshal(&AnnouncePingAttachment{Router: addr.PublicAddress, To: fuzzSelf})
+	if err != nil {
+		f.Fatal(err)
+	}
+	inner = slices.Concat(inner, make([]byte, 64))
+	for _, to := range []netip.Addr{fuzzSelf, netip.MustParseAddr("fd00::2")} {
+		outer, err := cbor.Marshal(&AnnouncePingAttachment{Router: m.PublicAddress{IP: fuzzSelf}, To: to, NextAttachment: inner})
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(slices.Concat(outer, make([]byte, 64)))
+	}
 
 	f.Fuzz(func(t *testing.T, apx []byte) {
 		attached, signed, sig, err := parseAnnounceAttachment(apx)
@@ -104,5 +122,27 @@ func FuzzAnnounceAttachment(f *testing.F) {
 			t.Fatalf("split into %d and %d bytes of %d", len(signed), len(sig), len(apx))
 		}
 		_ = attached.Router.VerifyAddress()
+
+		// The attachments nested in this one, as far as they parse.
+		chain := []signedAttachment{{attached, signed, sig}}
+		for next := attached.NextAttachment; len(next) > 0 && len(chain) < maxAnnounceHops; {
+			a, s, g, err := parseAnnounceAttachment(next)
+			if err != nil {
+				break
+			}
+			chain = append(chain, signedAttachment{a, s, g})
+			next = a.NextAttachment
+		}
+		err = checkAnnounceChain(fuzzSelf, netip.Addr{}, chain)
+		if err != nil && !errors.Is(err, errAnnounceChainBroken) {
+			t.Fatalf("chain check: %v", err)
+		}
+		named := slices.ContainsFunc(chain, func(a signedAttachment) bool { return a.attached.To.IsValid() })
+		if err != nil && !named {
+			t.Fatalf("chain check refused attachments that name no router: %v", err)
+		}
 	})
 }
+
+// fuzzSelf is the address of the router that checks the fuzzed chains.
+var fuzzSelf = netip.MustParseAddr("fd00::1")

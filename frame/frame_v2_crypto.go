@@ -292,7 +292,7 @@ func (f *FrameV2) open(enc *state.EncryptionSession, prio bool) (ackBehind bool,
 	done := f.putFieldsIntoCryptoState()
 	// Open into the sealed message, and never past it, so that the
 	// appendix stays as it is.
-	plaintext, ackBehind, err := enc.OpenAcked(prio, f.data[h+frameV2SeqSize:h+frameV2SeqSize:f.dataEnd], f.data[h:f.dataEnd], f.data[:h], f.Ack())
+	plaintext, ackBehind, err := enc.OpenAcked(prio, f.data[h+frameV2SeqSize:h+frameV2SeqSize:f.dataEnd], f.data[h:f.dataEnd], f.data[:h], f.Ack(), f.RecvRate())
 	done()
 	if err != nil {
 		return false, err

@@ -51,7 +51,7 @@ const (
 // ErrorPingHandler handles error pings. It takes the errors that it receives
 // without a limit per router, as they come signed and taking one again only
 // repeats its effect; it ignores only "no encryption keys" errors during a
-// hello, see Handle. It sends errors within a limit per router and code and
+// hello or a peering handshake, see Handle. It sends errors within a limit per router and code and
 // out of two budgets; see errorsToKnownPerSecond and
 // errorsPerRouterPerSecond.
 type ErrorPingHandler struct {
@@ -274,6 +274,15 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 		if err != nil {
 			return fmt.Errorf("unmarshal: %w", err)
 		}
+		// Only the routers on the route to the destination see this
+		// router's frames to it, and so may say that it is unreachable: any
+		// other router could otherwise cut this router off from it by
+		// sending the error again and again. A router that forwards the
+		// frames by a route of its own is not on this router's route, so
+		// its errors are not taken; see onRouteTo.
+		if !h.r.onRouteTo(msg.Unreachable, f.SrcIP()) {
+			return fmt.Errorf("unreachable error about %s from a router not on the route to it", msg.Unreachable)
+		}
 		h.r.markRouterUnreachable(msg.Unreachable)
 		w.Debug(
 			"received unreachable error",
@@ -288,6 +297,18 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 		if h.r.HelloPing.getActive(f.SrcIP()) != nil {
 			w.Debug(
 				"ignoring no encryption keys error during hello",
+				"router", f.SrcIP(),
+			)
+			return nil
+		}
+		// A peering handshake with the router sets up new keys in the session
+		// itself, which dropping it would burn, so that the handshake fails:
+		// anyone can make the router send the error at that time, with a frame
+		// in this router's name that does not open. As in handleTun, the
+		// handshake is in progress only from its step 2.
+		if h.r.HelloPing.handshakeInProgress(f.SrcIP()) {
+			w.Debug(
+				"ignoring no encryption keys error during a peering handshake",
 				"router", f.SrcIP(),
 			)
 			return nil

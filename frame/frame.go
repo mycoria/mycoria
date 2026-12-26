@@ -13,6 +13,9 @@ const (
 	// V2 is frame version 2.
 	V2 = 2
 
+	// DefaultTTL is the TTL of a new frame: how many links it may take.
+	DefaultTTL = 32
+
 	// MaxFrameSize is the most bytes that a frame takes, from its header to
 	// the end of its appendix: room for an announcement with 16 hop
 	// attachments of routers with post-quantum identities, of up to about

@@ -31,7 +31,9 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 			if err != nil {
 				return err
 			}
-			return nil // TODO: Do we need to return the frame to pool here?
+			// A handler that returns nil is done with the frame.
+			f.ReturnToPool()
+			return nil
 		}
 		return fmt.Errorf("unseal: %w", err)
 	}
@@ -75,6 +77,7 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		if err != nil {
 			return fmt.Errorf("send rejected ping: %w", err)
 		}
+		f.ReturnToPool()
 		return nil
 	}
 	// Check policy.
@@ -125,8 +128,16 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 // as the response can set them up after Unseal and end the hello before the
 // check. If the response is lost, this router drops the frames until the
 // hello times out, as it cannot send to the router before then either.
+// Nor does this router answer during a peering handshake with the router, which
+// sets up new keys at both: a router of v0.6.0 would drop them for the error.
+//
+// A known limit: the keys of a peering handshake that failed at its last
+// message do not count, as the router may not have them; see
+// state.EncryptionSession.InitKeyServerDeferred. If it does, a forged frame in
+// its name that arrives before its own first one makes it drop them, and the
+// next frame between the routers sets up new ones.
 func (r *Router) answerMissingKeys(w *mgr.WorkerCtx, src netip.Addr, session *state.Session) error {
-	if r.HelloPing.pending(src) || session.Encryption().IsSetUp() {
+	if r.HelloPing.pending(src) || r.HelloPing.handshakeInProgress(src) || session.Encryption().IsSetUp() {
 		w.Debug(
 			"dropping frame that came before its keys",
 			"router", src,
@@ -177,11 +188,11 @@ func (r *Router) cleanConnStates() {
 		switch {
 		case entry.shortLived:
 			if entry.lastSeen.Load() < shortRemoveThreshold {
-				delete(r.connStates, key)
+				r.removeConnState(key, entry)
 			}
 		default:
 			if entry.lastSeen.Load() < removeThreshold {
-				delete(r.connStates, key)
+				r.removeConnState(key, entry)
 			}
 		}
 	}

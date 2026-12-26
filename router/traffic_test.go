@@ -2,15 +2,18 @@ package router
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 	"github.com/mycoria/mycoria/tun"
 )
 
@@ -156,23 +159,86 @@ func TestMarkedConnTakesInbound(t *testing.T) {
 	}
 }
 
+// testServiceConfigs returns a public service on TCP port 1001, so that the
+// inbound connections to it are allowed, as denied ones keep no entry, and
+// public ICMPv6, as `mycoria config generate` writes it.
+func testServiceConfigs() []config.ServiceConfig {
+	return []config.ServiceConfig{
+		{Name: "test", URL: "tcp://:1001", Public: true},
+		{Name: "icmp", URL: "icmp6:", Public: true},
+	}
+}
+
+// testConnKey returns the key of a TCP connection of r with the router remote.
+func testConnKey(r *Router, remote string, localPort, remotePort uint16) connStateKey {
+	return connStateKey{
+		localIP:    r.instance.Identity().IP,
+		remoteIP:   netip.MustParseAddr(remote),
+		protocol:   6,
+		localPort:  localPort,
+		remotePort: remotePort,
+	}
+}
+
+// fillOpenableConnStates gives r maxOpenableConnStates entries of inbound
+// connections to port 1001, maxConnStatesToOpen from each of the routers
+// fd00::1:0 up, from remote ports 0 up, last seen now, so that r keeps no entry
+// for a new connection that another router may open.
+func fillOpenableConnStates(r *Router) {
+	for i := range maxOpenableConnStates {
+		entry := &connStateEntry{inbound: true, openable: true}
+		entry.lastSeen.Store(time.Now().Unix())
+		remote := fmt.Sprintf("fd00::1:%x", i/maxConnStatesToOpen)
+		r.setConnState(testConnKey(r, remote, 1001, uint16(i%maxConnStatesToOpen)), entry)
+	}
+}
+
+// TestConnStatesOfOneRouterBounded checks that a router that opens connections
+// from ever new ports gets at most maxConnStatesToOpen entries, and still has
+// its packets allowed beyond that, while another router gets entries for its
+// own: every packet to a router goes through its entries, so that one with all
+// that this router keeps could make each packet costly for this router; and
+// that a connection that only local programs open to it gets an entry all the
+// same. The steps run in order on one router.
+func TestConnStatesOfOneRouterBounded(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+		ServiceConfigs: testServiceConfigs(),
+	}))
+	w := testWorker(t)
+	for port := range maxConnStatesToOpen + 100 {
+		status, _, _ := r.checkPolicy(w, true, testConnKey(r, "fd00::1", 1001, uint16(port)), 10) //nolint:gosec // The test's ports fit.
+		if status != connStatusAllowed {
+			t.Fatalf("connection %d is %s, want allowed", port, status.Name())
+		}
+	}
+	remote := netip.MustParseAddr("fd00::1")
+	if n := len(r.connStatesByRemote[remote]); n != maxConnStatesToOpen {
+		t.Errorf("router has %d entries, want %d", n, maxConnStatesToOpen)
+	}
+
+	for name, key := range map[string]connStateKey{
+		"another router's connection":    testConnKey(r, "fd00::2", 1001, 1),
+		"local connection to the router": testConnKey(r, "fd00::1", 1000, 443),
+	} {
+		r.checkPolicy(w, key.localPort == 1001, key, 10)
+		if _, ok := r.getConnState(key); !ok {
+			t.Errorf("%s got no entry", name)
+		}
+	}
+}
+
 // TestCheckPolicyReportsOpener checks that checkPolicy reports whether this
 // router opened a connection, also for the packets that come back on it, as
 // that decides how long the traffic holds the other router.
 func TestCheckPolicyReportsOpener(t *testing.T) {
 	t.Parallel()
 
-	r := newTestRouter(t)
+	r := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+		ServiceConfigs: testServiceConfigs(),
+	}))
 	w := testWorker(t)
-	key := func(port uint16) connStateKey {
-		return connStateKey{
-			localIP:    r.instance.Identity().IP,
-			remoteIP:   netip.MustParseAddr("fd00::1"),
-			protocol:   17,
-			localPort:  port,
-			remotePort: 53,
-		}
-	}
 
 	for _, test := range []struct {
 		name      string
@@ -189,8 +255,8 @@ func TestCheckPolicyReportsOpener(t *testing.T) {
 			if test.inbound {
 				port++
 			}
-			_, _, first := r.checkPolicy(w, test.inbound, key(port), 10)
-			_, _, reply := r.checkPolicy(w, !test.inbound, key(port), 10)
+			_, _, first := r.checkPolicy(w, test.inbound, testConnKey(r, "fd00::1", port, 53), 10)
+			_, _, reply := r.checkPolicy(w, !test.inbound, testConnKey(r, "fd00::1", port, 53), 10)
 			if first != test.wantFirst || reply != test.wantFirst {
 				t.Errorf("%s: opened here %v, then %v on the reply, want %v", test.name, first, reply, test.wantFirst)
 			}
@@ -218,6 +284,171 @@ func testKeys(t *testing.T, clientIP, serverIP netip.Addr) (client, server *stat
 		t.Fatal(err)
 	}
 	return client, server
+}
+
+// TestConnStatesBounded checks that checkPolicy keeps no entry for a new
+// connection that the inbound policy lets another router open while
+// maxOpenableConnStates such connections have one, whichever router sent its
+// first packet, and still allows its packets in both directions and counts it
+// as opened by the other router: so that a router that opens connections with ever new
+// ports, which the local system answers, cannot make this router keep an entry
+// for each, nor hold it as if this router had opened them; that a connection
+// that only this router can open gets an entry all the same, so that its
+// replies count as its own and the inbound policy does not deny them; and that
+// an entry that expires frees its place. The steps run in order on one router.
+func TestConnStatesBounded(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+		ServiceConfigs: testServiceConfigs(),
+	}))
+	w := testWorker(t)
+	key := func(remote string, localPort, remotePort uint16) connStateKey {
+		return testConnKey(r, remote, localPort, remotePort)
+	}
+	fillOpenableConnStates(r)
+
+	opened := key("fd00::2", 1001, 1000)
+	for _, step := range []struct {
+		name    string
+		inbound bool
+	}{
+		{"packet of a new connection to the service", true},
+		{"reply from the service", false},
+	} {
+		status, _, openedHere := r.checkPolicy(w, step.inbound, opened, 10)
+		if status != connStatusAllowed || openedHere {
+			t.Errorf("%s over the limit is %s, opened here %v; want allowed, opened there",
+				step.name, status.Name(), openedHere)
+		}
+		if _, ok := r.getConnState(opened); ok {
+			t.Errorf("%s over the limit got an entry", step.name)
+		}
+	}
+
+	outbound := key("fd00::2", 1000, 443)
+	status, _, _ := r.checkPolicy(w, false, outbound, 10)
+	if status != connStatusAllowed {
+		t.Errorf("new outbound connection is %s, want allowed", status.Name())
+	}
+	status, _, openedHere := r.checkPolicy(w, true, outbound, 10)
+	if status != connStatusAllowed || !openedHere {
+		t.Errorf("reply on an outbound connection is %s, opened here %v; want allowed, opened here",
+			status.Name(), openedHere)
+	}
+
+	expired, _ := r.getConnState(key("fd00::1:0", 1001, 0))
+	expired.lastSeen.Store(0)
+	r.cleanConnStates()
+	status, _, _ = r.checkPolicy(w, true, opened, 10)
+	if _, ok := r.getConnState(opened); status != connStatusAllowed || !ok {
+		t.Errorf("connection to the service after an entry expired is %s, entry kept %v; want allowed, kept",
+			status.Name(), ok)
+	}
+}
+
+// TestIsolationAllowsOpenable checks that under isolation a connection that
+// the inbound policy lets the other router open on a service's port is allowed
+// in both directions, whichever router sent its first packet and whether or
+// not it gets an entry, so that a router that fills the entries cannot make
+// this router drop its services' replies; that a connection that only local
+// programs can open to a router that is not a friend is still prohibited, and
+// keeps its entry while the entries of openable connections are full; and that
+// ICMPv6, which the policy lets every router send but any local program can
+// send too, is allowed to such a router only while an entry of that router's
+// own ICMPv6 lasts, and, as a known limit, not while the entries are full;
+// and that such a router's ICMPv6 lifts the prohibition that a local
+// program's ICMPv6 to it got, so that a local ping does not make this router
+// refuse that router's pings. The steps run in order on one router.
+func TestIsolationAllowsOpenable(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+		Router:         config.Router{Isolate: true},
+		ServiceConfigs: testServiceConfigs(),
+	}))
+	w := testWorker(t)
+	key := func(remote string, localPort, remotePort uint16) connStateKey {
+		return testConnKey(r, remote, localPort, remotePort)
+	}
+	check := func(name string, inbound bool, key connStateKey, want connStatus, wantEntry bool) {
+		t.Helper()
+
+		status, _, _ := r.checkPolicy(w, inbound, key, 10)
+		_, entry := r.getConnState(key)
+		if status != want || entry != wantEntry {
+			t.Errorf("%s is %s, entry kept %v; want %s, kept %v", name, status.Name(), entry, want.Name(), wantEntry)
+		}
+	}
+
+	icmp := func(remote string) connStateKey {
+		return connStateKey{localIP: r.instance.Identity().IP, remoteIP: netip.MustParseAddr(remote), protocol: 58}
+	}
+
+	check("first packet of the service", false, key("fd00::2", 1001, 1000), connStatusAllowed, true)
+	check("connection to a router that is not a friend", false, key("fd00::2", 1000, 443), connStatusProhibited, true)
+	check("ICMPv6 to a router that is not a friend", false, icmp("fd00::2"), connStatusProhibited, true)
+	check("ICMPv6 from the router that ICMPv6 was refused to", true, icmp("fd00::2"), connStatusAllowed, true)
+	check("ICMPv6 to that router after", false, icmp("fd00::2"), connStatusAllowed, true)
+	check("ICMPv6 from a router that is not a friend", true, icmp("fd00::4"), connStatusAllowed, true)
+	check("ICMPv6 reply to a router that is not a friend", false, icmp("fd00::4"), connStatusAllowed, true)
+
+	fillOpenableConnStates(r)
+	check("connection to the service over the limit", true, key("fd00::3", 1001, 1000), connStatusAllowed, false)
+	check("reply of the service over the limit", false, key("fd00::3", 1001, 1000), connStatusAllowed, false)
+	check("connection to a router that is not a friend over the limit", false, key("fd00::3", 1000, 443),
+		connStatusProhibited, true)
+	check("ICMPv6 from a router that is not a friend over the limit", true, icmp("fd00::5"), connStatusAllowed, false)
+	check("ICMPv6 reply to a router that is not a friend over the limit", false, icmp("fd00::5"),
+		connStatusProhibited, false)
+}
+
+// TestOpenableNeverOpenedHere checks that a connection that the inbound
+// policy lets the other router open does not count as opened here, even when
+// this router's packet is the first that gets an entry, so that a router whose
+// first packet got none cannot get this router to hold it as if it had opened
+// the connection. This holds for a protocol without ports too, such as the
+// ICMPv6 that `mycoria config generate` lets every router send, as a known
+// limit.
+func TestOpenableNeverOpenedHere(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+		ServiceConfigs: testServiceConfigs(),
+	}))
+	w := testWorker(t)
+	for _, key := range []connStateKey{
+		{protocol: 6, localPort: 1001, remotePort: 1000},
+		{protocol: 58},
+	} {
+		key.localIP = r.instance.Identity().IP
+		key.remoteIP = netip.MustParseAddr("fd00::1")
+		_, _, first := r.checkPolicy(w, false, key, 10)
+		_, _, next := r.checkPolicy(w, true, key, 10)
+		if first || next {
+			t.Errorf("protocol %d: service connection opened here %v, then %v; want opened there",
+				key.protocol, first, next)
+		}
+	}
+}
+
+// TestDeniedInboundAddsNoConnState checks that an inbound packet that the
+// policy denies adds no entry, so that a router cannot fill the table with
+// packets to ports without a service, and that every such packet is denied.
+func TestDeniedInboundAddsNoConnState(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRouter(t)
+	key := connStateKey{localIP: r.instance.Identity().IP, remoteIP: netip.MustParseAddr("fd00::1"), protocol: 6, localPort: 22, remotePort: 1000}
+	for range 2 {
+		status, _, _ := r.checkPolicy(testWorker(t), true, key, 10)
+		if status != connStatusDenied {
+			t.Errorf("inbound packet without a service is %s, want denied", status.Name())
+		}
+	}
+	if _, ok := r.getConnState(key); ok {
+		t.Error("kept an entry for a denied inbound packet")
+	}
 }
 
 // TestUnknownSenderGetsNoKeysError checks that a sealed frame from a router
@@ -409,7 +640,8 @@ func TestBadPacketReturnsFrameOnce(t *testing.T) {
 // TestRejectsOnlyValidPackets checks that a router that does not handle
 // traffic rejects a packet only once it passed the integrity check, with an
 // error that names this router as the destination, as receivers require, and
-// that an invalid packet gets no error.
+// returns the frame of the rejected packet to the pool; and that an invalid
+// packet gets no error.
 func TestRejectsOnlyValidPackets(t *testing.T) {
 	t.Parallel()
 
@@ -463,6 +695,9 @@ func TestRejectsOnlyValidPackets(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !testutil.ReturnedToPool(f) {
+				t.Error("rejected packet's frame not returned to the pool")
 			}
 			if len(sent) != 1 || sent[0].dst != senderIP || errCode(sent[0].pingCode) != pingCodeErrorRejected {
 				t.Fatalf("sent %+v, want one \"rejected\" error to the sender", sent)
