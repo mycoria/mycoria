@@ -12,10 +12,12 @@ import (
 	"go/types"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +25,10 @@ import (
 	"testing"
 	"testing/fstest"
 )
+
+// cryptoInventoryFile is the guide whose inventory lists every use of an
+// external cryptography package in Mycoria's code.
+const cryptoInventoryFile = "REVIEW_CRYPTO.md"
 
 // cropPath is crop's module path.
 const cropPath = "github.com/mycoria/crop"
@@ -246,6 +252,51 @@ func TestRefusedImport(t *testing.T) {
 	}
 }
 
+// cryptoUse is a use of a function, method or package variable of an external
+// cryptography package in Mycoria's code: in the file, given relative to the
+// module root, and the site, a function, a method as Type.Method, or a
+// package variable, which is where the inventory lists it.
+type cryptoUse struct {
+	file, site, callee string
+}
+
+// TestCryptoInventory checks that the inventory in REVIEW_CRYPTO.md lists
+// every use of an external cryptography package in Mycoria's non-test code,
+// and nothing else, so that a new call into crop or the standard library's
+// cryptography cannot go in without a reviewed entry, and the inventory
+// stays true as code moves. It type-checks the code, so that it finds method
+// calls on crop's types also where crop is not imported. It checks the files
+// of every system in supportedOS.
+func TestCryptoInventory(t *testing.T) {
+	t.Parallel()
+
+	found := findCryptoUses(t)
+	listed := readCryptoInventory(t)
+
+	missing := make(map[[2]string][]string)
+	for use, pos := range found {
+		if _, ok := listed[use]; !ok {
+			t.Errorf("%s:%d: %s uses %s, which %s does not list", use.file, pos.Line, use.site, use.callee, cryptoInventoryFile)
+			key := [2]string{use.file, use.site}
+			missing[key] = append(missing[key], use.callee)
+		}
+	}
+	for use, line := range listed {
+		if _, ok := found[use]; !ok {
+			t.Errorf("%s:%d: %s %s does not use %s: remove it from the inventory", cryptoInventoryFile, line, use.file, use.site, use.callee)
+		}
+	}
+	if len(missing) > 0 {
+		var rows strings.Builder
+		for _, key := range slices.SortedFunc(maps.Keys(missing), func(a, b [2]string) int { return slices.Compare(a[:], b[:]) }) {
+			callees := missing[key]
+			slices.Sort(callees)
+			fmt.Fprintf(&rows, "| `%s` `%s` | `%s` | | | |\n", key[0], key[1], strings.Join(callees, "`, `"))
+		}
+		t.Errorf("add these rows to the inventory in %s, with the purpose, the input and what is checked:\n%s", cryptoInventoryFile, rows.String())
+	}
+}
+
 // listedPackage is what `go list -json` reports of a package.
 type listedPackage struct {
 	ImportPath string
@@ -430,8 +481,9 @@ func exportImporter(fset *token.FileSet, exports map[string]string) types.Import
 // their imports.
 func checkFiles(imp types.Importer, fset *token.FileSet, path string, files []*ast.File) (checkedPackage, error) {
 	info := &types.Info{
-		Types: make(map[ast.Expr]types.TypeAndValue),
-		Uses:  make(map[*ast.Ident]types.Object),
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
 	}
 	conf := types.Config{Importer: imp}
 	_, err := conf.Check(path, fset, files, info)
@@ -439,6 +491,240 @@ func checkFiles(imp types.Importer, fset *token.FileSet, path string, files []*a
 		return checkedPackage{}, fmt.Errorf("type-check %s: %w", path, err)
 	}
 	return checkedPackage{files: files, info: info}, nil
+}
+
+// findCryptoUses returns every use of an external cryptography package in
+// the non-test code of the main module, with the position of one of them.
+func findCryptoUses(t *testing.T) map[cryptoUse]token.Position {
+	t.Helper()
+
+	mod := typeCheckModule(t)
+	found := make(map[cryptoUse]token.Position)
+	for _, p := range mod.pkgs {
+		selections := make(map[*ast.Ident]*types.Selection, len(p.info.Selections))
+		for expr, sel := range p.info.Selections {
+			selections[expr.Sel] = sel
+		}
+		for _, f := range p.files {
+			file := mod.fset.Position(f.Package).Filename
+			for _, decl := range f.Decls {
+				for _, site := range declSites(decl) {
+					ast.Inspect(site.node, func(n ast.Node) bool {
+						id, ok := n.(*ast.Ident)
+						if !ok {
+							return true
+						}
+						callee, ok := cryptoCallee(p.info.Uses[id], selections[id])
+						if !ok {
+							return true
+						}
+						use := cryptoUse{file: file, site: site.name, callee: callee}
+						if _, seen := found[use]; !seen {
+							found[use] = mod.fset.Position(id.Pos())
+						}
+						return true
+					})
+				}
+			}
+		}
+	}
+	return found
+}
+
+// declSite is a site of a declaration and its syntax: a function, a method
+// as Type.Method, or a package variable or constant by its first name.
+type declSite struct {
+	name string
+	node ast.Node
+}
+
+// declSites returns the sites of a declaration: the function or method, or
+// every spec of a var or const declaration, also those of the same name,
+// such as two blank ones.
+func declSites(decl ast.Decl) []declSite {
+	switch decl := decl.(type) {
+	case *ast.FuncDecl:
+		name := decl.Name.Name
+		if decl.Recv != nil && len(decl.Recv.List) > 0 {
+			name = receiverName(decl.Recv.List[0].Type) + "." + name
+		}
+		return []declSite{{name, decl}}
+	case *ast.GenDecl:
+		var sites []declSite
+		for _, spec := range decl.Specs {
+			if spec, ok := spec.(*ast.ValueSpec); ok && len(spec.Names) > 0 {
+				sites = append(sites, declSite{spec.Names[0].Name, spec})
+			}
+		}
+		return sites
+	}
+	return nil
+}
+
+// receiverName returns the name of a method's receiver type, without a
+// pointer or type parameters.
+func receiverName(expr ast.Expr) string {
+	for {
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name
+		default:
+			return fmt.Sprintf("%T", expr)
+		}
+	}
+}
+
+// TestDeclSites checks that declSites returns a function, a method as
+// Type.Method, and every spec of a var group, also two blank ones, each with
+// the syntax that holds its body or values, so that no use of crop in a
+// declaration escapes the inventory. Each site's string literals show what
+// its syntax covers.
+func TestDeclSites(t *testing.T) {
+	t.Parallel()
+
+	const src = `package p
+
+type T struct{}
+
+func use(string) int { return 0 }
+
+func f() { use("f") }
+
+func (*T) m() { use("m") }
+
+var (
+	_    = use("a")
+	_    = use("b")
+	x, y = use("x"), use("y")
+)
+`
+	f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, decl := range f.Decls {
+		for _, site := range declSites(decl) {
+			var lits []string
+			ast.Inspect(site.node, func(n ast.Node) bool {
+				if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					lits = append(lits, lit.Value)
+				}
+				return true
+			})
+			got = append(got, site.name+":"+strings.Join(lits, ","))
+		}
+	}
+	want := []string{`use:`, `f:"f"`, `T.m:"m"`, `_:"a"`, `_:"b"`, `x:"x","y"`}
+	if !slices.Equal(got, want) {
+		t.Errorf("sites %q, want %q", got, want)
+	}
+}
+
+// cryptoCallee returns the name that the inventory gives a use of obj, and
+// whether it is a function, method or package variable of an external
+// cryptography package. A method takes its name from the type of the value
+// that it is called on, if that type is of such a package, as for Write on a
+// hash.Hash, which it inherits from io.Writer, else from the type that
+// declares it.
+func cryptoCallee(obj types.Object, sel *types.Selection) (string, bool) {
+	switch obj := obj.(type) {
+	case *types.Func:
+		fn := obj.Origin()
+		if sel != nil {
+			if tn := typeName(sel.Recv()); tn != nil && tn.Pkg() != nil && isCryptoPackage(tn.Pkg().Path()) {
+				return qualify(tn.Pkg(), tn.Name()+"."+fn.Name()), true
+			}
+		}
+		if fn.Pkg() == nil || !isCryptoPackage(fn.Pkg().Path()) {
+			return "", false
+		}
+		name := fn.Name()
+		if recv := fn.Signature().Recv(); recv != nil {
+			if tn := typeName(recv.Type()); tn != nil {
+				name = tn.Name() + "." + name
+			}
+		}
+		return qualify(fn.Pkg(), name), true
+	case *types.Var:
+		if obj.Pkg() == nil || obj.Parent() != obj.Pkg().Scope() || !isCryptoPackage(obj.Pkg().Path()) {
+			return "", false
+		}
+		return qualify(obj.Pkg(), obj.Name()), true
+	}
+	return "", false
+}
+
+// typeName returns the name of the named type t or *t, or nil.
+func typeName(t types.Type) *types.TypeName {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	if n, ok := t.(*types.Named); ok {
+		return n.Obj()
+	}
+	return nil
+}
+
+// qualify returns name qualified with the package's path, or with "crop" for
+// crop.
+func qualify(pkg *types.Package, name string) string {
+	path := pkg.Path()
+	if path == cropPath {
+		path = "crop"
+	}
+	return path + "." + name
+}
+
+// inventoryRow matches a row of the inventory: the file and the site, then
+// the callees, each in backticks.
+var (
+	inventoryRow = regexp.MustCompile("^\\| *`([^`]+\\.go)` `([^`]+)` *\\|([^|]*)\\|")
+	backticked   = regexp.MustCompile("`([^`]+)`")
+)
+
+// readCryptoInventory returns the uses that the inventory in
+// cryptoInventoryFile lists, with the line of each.
+func readCryptoInventory(t *testing.T) map[cryptoUse]int {
+	t.Helper()
+
+	data, err := os.ReadFile(cryptoInventoryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := make(map[cryptoUse]int)
+	for i, text := range strings.Split(string(data), "\n") {
+		line := i + 1
+		match := inventoryRow.FindStringSubmatch(text)
+		if match == nil {
+			continue
+		}
+		callees := backticked.FindAllStringSubmatch(match[3], -1)
+		if len(callees) == 0 {
+			t.Errorf("%s:%d: inventory row without a callee", cryptoInventoryFile, line)
+		}
+		for _, callee := range callees {
+			use := cryptoUse{file: match[1], site: match[2], callee: callee[1]}
+			if first, ok := listed[use]; ok {
+				t.Errorf("%s:%d: %s %s lists %s again, as line %d does", cryptoInventoryFile, line, use.file, use.site, use.callee, first)
+				continue
+			}
+			listed[use] = line
+		}
+	}
+	if len(listed) == 0 {
+		t.Fatalf("%s has no inventory rows", cryptoInventoryFile)
+	}
+	return listed
 }
 
 // secretTypes are the types whose values can show a private key when they are

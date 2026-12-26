@@ -2,7 +2,9 @@
 
 How to review a pull request to this repository, for maintainers and for AI reviewers such as
 Copilot code review and Claude. The rules a change must follow are in
-[`AGENTS.md`](AGENTS.md); this file says what to check and how to report it.
+[`AGENTS.md`](AGENTS.md); this file says what to check and how to report it. For a change
+that touches cryptography, [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md) adds a checklist, how
+Mycoria uses crop, and the inventory of its calls into cryptography packages.
 
 CI already runs gofmt and the other formatters, golangci-lint on the code changed since
 `new-from-rev` in `.golangci.yml`, go vet, the tests with the race detector, a coverage
