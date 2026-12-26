@@ -22,7 +22,8 @@ type RequestToken struct {
 
 // CreateRequestToken creates a new request token with the given actions as context.
 func (d *Dashboard) CreateRequestToken(actions ...string) (*RequestToken, error) {
-	// Generate nonce.
+	// Generate nonce: crypto/rand.Read never returns an error. The nonce
+	// makes each token differ; the secret makes it unforgeable.
 	nonceData := make([]byte, tokenNonceSize)
 	_, err := rand.Read(nonceData)
 	if err != nil {
@@ -40,6 +41,9 @@ func (d *Dashboard) CreateRequestToken(actions ...string) (*RequestToken, error)
 // CheckRequestToken checks the given token and action context.
 // The given actions must be same as when the token was created.
 func (d *Dashboard) CheckRequestToken(nonce, token string, actions ...string) (ok bool) {
+	// subtle.ConstantTimeCompare returns 1 only for equal slices, in a time
+	// that depends on their length alone, and 0 at once for slices of
+	// different lengths: the time reveals nothing of the expected token.
 	return subtle.ConstantTimeCompare(
 		[]byte(d.calculateToken(nonce, actions...)),
 		[]byte(token),
@@ -47,6 +51,10 @@ func (d *Dashboard) CheckRequestToken(nonce, token string, actions ...string) (o
 }
 
 func (d *Dashboard) calculateToken(nonce string, actions ...string) string {
+	// crop.Hash.New returns nil for a hash that crop does not know;
+	// BLAKE2b_256 is a constant that it knows. Hashing the secret first makes
+	// a keyed hash, which BLAKE2b allows, as it has no length extension. The
+	// hash.Hash's Write never fails.
 	hasher := crop.BLAKE2b_256.New()
 
 	// Write secret, nonce and lengths.

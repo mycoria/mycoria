@@ -61,6 +61,7 @@ var ErrIdentityNotAccepted = errors.New("identity of a suite that is not accepte
 // that carries it, and would go into logs and into the refusal that the node
 // gets.
 func IdentityNotAccepted(t crop.KeyPairType) error {
+	// crop.KeyPairType.IsValid reports whether crop knows the type name.
 	if !t.IsValid() {
 		return fmt.Errorf("%w: unknown key pair type", ErrIdentityNotAccepted)
 	}

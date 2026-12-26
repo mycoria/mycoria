@@ -226,6 +226,10 @@ func (state *peeringRequestState) verify(in frame.Frame) error {
 }
 
 func (p *Peering) createPeeringRequest(client bool) (*peeringRequestState, frame.Frame, error) {
+	// crypto/rand.Read fills the challenge and never returns an error; it
+	// crashes the program instead. The challenge is unpredictable, so that
+	// the remote's signed response, which must carry it, was made for this
+	// request.
 	challenge := make([]byte, challengeSize)
 	_, err := rand.Read(challenge)
 	if err != nil {
@@ -530,7 +534,10 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 		return nil, fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, cleanReason(r.Err))
 	}
 
-	// Check challenge value.
+	// Check challenge value. subtle.ConstantTimeCompare returns 1 only for
+	// equal slices, and 0 at once for slices of different lengths. The
+	// challenge went out in the request, so it is no secret: constant time
+	// is not needed, only harmless.
 	if subtle.ConstantTimeCompare(state.challenge, r.Challenge) == 0 {
 		return nil, errors.New("challenge mismatch")
 	}
@@ -547,6 +554,8 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 			state.peering.instance.Identity().IP,
 			state.remoteIP,
 		)
+		// Compare in constant time, as the expected auth derives from the
+		// universe secret.
 		if subtle.ConstantTimeCompare(r.UniverseAuth, universeCheckAuth) == 0 {
 			return nil, errors.New("universe auth failed")
 		}
@@ -671,6 +680,10 @@ func (state *peeringRequestState) setHash(kxType string, kxKey []byte) {
 // each handshake, tie it to this one, as the client signs both in one response.
 // The hash is not secret.
 func handshakeHash(client, server netip.Addr, clientChallenge, serverChallenge []byte, offers []state.KeyShare, kxType string, kxKey []byte) []byte {
+	// crop.NewValueHasher writes every field with its position, type and
+	// length, so that no field can shift into the next; its methods panic for a
+	// nil hash, which crop.Hash.New returns for an unknown name only, not for the
+	// constant BLAKE3. Sum, called once, appends the digest to nil: a new slice.
 	vh := crop.NewValueHasher(crop.BLAKE3.New())
 	vh.AddString(handshakeHashContext)
 	vh.Add(client.AsSlice())
@@ -767,6 +780,9 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) (frame.Frame,
 	if state.client {
 		state.setHash(r.KeyExchangeType, r.KeyExchange)
 	}
+	// subtle.ConstantTimeCompare returns 1 only for equal slices, and 0 at once
+	// for slices of different lengths. The hash is not secret: constant time is
+	// not needed, only harmless.
 	if len(r.Handshake) > 0 && subtle.ConstantTimeCompare(r.Handshake, state.hash) == 0 {
 		return nil, errors.New("ack of another handshake")
 	}
@@ -865,6 +881,9 @@ func makeUniverseAuth(universe, secret string, challenge []byte, remoteIP, idIP 
 	authData = append(authData, remoteIP.AsSlice()...)
 	authData = append(authData, idIP.AsSlice()...)
 
-	// Hash and return.
+	// Hash and return. crop.Hash.Digest(data) panics for a hash that crop
+	// does not know; BLAKE3 is a constant that it knows. The digest goes out
+	// before the link is encrypted, and to anyone who names the universe:
+	// whoever has one can test guesses of a weak universe secret offline.
 	return crop.BLAKE3.Digest(authData)
 }

@@ -22,7 +22,7 @@ const (
 // config selects them by: the name of the crop variable. Routers send it to
 // each other as the suite's key exchange type. A suite's algorithms never
 // change, as a new set of algorithms is a new suite, so its name stands for
-// them.
+// them. crop's suites are package variables, which nothing may assign to.
 var suites = map[string]crop.Suite{
 	LegacySuite: crop.ClassicV1,
 	"LiteV1":    crop.LiteV1,
@@ -32,6 +32,11 @@ var suites = map[string]crop.Suite{
 func init() {
 	// Allow every suite's algorithms: crop's allow list starts with those of
 	// its post-quantum suites only, and LegacySuite's are crop's too.
+	// crop.AddAllowedSuites adds to the process-wide list, and fails only
+	// for a suite that crop does not know. With ClassicV1 allowed, crop
+	// loads its keys and runs its key exchanges anywhere in the process:
+	// the config's identity and encryption suites decide what a router
+	// accepts, not crop.
 	err := crop.AddAllowedSuites(slices.Collect(maps.Values(suites))...)
 	if err != nil {
 		panic(fmt.Sprintf("allow the suites in crop: %v", err))
@@ -61,6 +66,8 @@ func DefaultEncryptionSuites() []string {
 // and whether routers support one. Each suite has a key pair type of its own,
 // so an identity's key pair type tells its suite.
 func SuiteOfKeyPairType(t crop.KeyPairType) (name string, ok bool) {
+	// crop.Suite.KeyPairType is the suite's identity key pair type, compared
+	// exactly, as crop matches type names without regard to case.
 	for name, suite := range suites {
 		if suite.KeyPairType() == t {
 			return name, true

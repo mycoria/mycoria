@@ -32,6 +32,9 @@ const (
 // leaves out by default, as Ed25519 is not post-quantum: allow it, so that
 // every existing address keeps working.
 func init() {
+	// crop.AddAllowedAlgorithms adds to crop's allow list, which is
+	// process-wide, and fails only for an algorithm that crop does not know:
+	// for this constant, a failure is a programming error.
 	err := crop.AddAllowedAlgorithms(AddressKeyToolID)
 	if err != nil {
 		panic(fmt.Sprintf("allow address key type: %s", err))
@@ -57,6 +60,10 @@ type Address struct {
 // signature context, which separates the uses of the key: a signature made
 // for one context does not verify for another.
 func (addr *Address) SignWithContext(data, context []byte) (sig []byte, err error) {
+	// crop.WithSignatureOptions fails for a key pair that has options
+	// already, which addr.KeyPair never has, and for a context over 255
+	// bytes; crop.KeyPair.Sign then signs data as it is, bound to the
+	// context.
 	kp, err := crop.WithSignatureOptions(addr.KeyPair, crop.SignatureOptions{Context: context})
 	if err != nil {
 		return nil, fmt.Errorf("signature options: %w", err)
@@ -97,6 +104,11 @@ func loadPublicKey(t crop.KeyPairType, key []byte) (crop.KeyPair, error) {
 	if _, ok := SuiteOfKeyPairType(t); !ok {
 		return nil, errUnsupportedKeyType
 	}
+	// crop.NewStoredKey copies the key and checks nothing. crop.LoadKeyPair
+	// loads any type that the allow list allows, hence the exact check above,
+	// and checks the key's size, that it is canonically encoded, and that it
+	// is none of the keys that crop knows anyone can forge signatures for, such
+	// as a point of small order. Neither knows whose key it is.
 	kp, err := crop.LoadKeyPair(crop.NewStoredKey(string(t), false, key))
 	if err != nil {
 		return nil, fmt.Errorf("load public key: %w", err)
@@ -118,6 +130,17 @@ func (addr *PublicAddress) VerifySigWithContext(data, sig, context []byte) error
 // VerifyWithContext verifies the signature of the data with the public key
 // and the signature context. The key must have no signature options.
 func VerifyWithContext(key crop.KeyPair, data, sig, context []byte) error {
+	// crop.WithSignatureOptions fails for a key that has options already;
+	// callers pass keys loaded without. crop.KeyPair.Verify checks the
+	// signature, but neither the key's type nor whose it is; that the key is
+	// valid, crop.LoadKeyPair checked as loadPublicKey loaded it, and Verify
+	// checks again only for an Ed25519 key made without loading. Unlike
+	// frames, it accepts the high-s twin of an ECDSA signature, which its
+	// uses allow: the private key check verifies a signature that it just
+	// made, and nothing uses a hop attachment's signature as an identifier.
+	// Only the next hop, before it signs over the attachment, or for the
+	// outermost the peer that delivers it, could swap in the twin, and either
+	// could as well not deliver the announcement.
 	kp, err := crop.WithSignatureOptions(key, crop.SignatureOptions{Context: context})
 	if err != nil {
 		return fmt.Errorf("signature options: %w", err)
@@ -283,7 +306,9 @@ func generateAddressMultiCore(ctx context.Context, t crop.KeyPairType, acceptabl
 }
 
 func tryToGenerateAddress(t crop.KeyPairType, acceptablePrefixes, ignorePrefixes []netip.Prefix, maxEasing uint64) (*Address, uint64, error) {
-	// Generate new key pair.
+	// Generate new key pair. crop.NewKeyPair(t) (KeyPair, error) draws the
+	// key from crypto/rand, and fails with ErrNotAllowed for a type that the
+	// allow list does not allow.
 	keyPair, err := crop.NewKeyPair(t)
 	if err != nil {
 		return nil, 0, fmt.Errorf("generate key pair: %w", err)
@@ -293,7 +318,10 @@ func tryToGenerateAddress(t crop.KeyPairType, acceptablePrefixes, ignorePrefixes
 		return nil, 0, err
 	}
 
-	// Prepare for hashing.
+	// Prepare for hashing. crop.Hash.New returns nil for a hash that crop
+	// does not know; AddressDigestAlg is a constant that it knows. The
+	// hash.Hash's Write never fails, Reset starts over, and Sum appends the
+	// digest.
 	h := AddressDigestAlg.New()
 	baseBuf, err := makeAddressDigestData(t, pubKey)
 	if err != nil {
@@ -358,7 +386,8 @@ func tryToGenerateAddress(t crop.KeyPairType, acceptablePrefixes, ignorePrefixes
 // the key pair type must be the identity key pair type of a suite that
 // routers support. Once the IP matches, it loads the key through crop, which
 // checks it (see PublicAddress.Key), so that an address of a key that cannot
-// verify signatures, or for which anyone can make them, does not verify.
+// verify signatures, or that crop knows anyone can make them for, does not
+// verify.
 func VerifyAddressKey(ip netip.Addr, digestAlg crop.Hash, keyType crop.KeyPairType, pubKeyData []byte, easing uint64) error {
 	_, err := verifyAddressKey(ip, digestAlg, keyType, pubKeyData, easing)
 	return err
@@ -389,6 +418,8 @@ func verifyAddressKey(ip netip.Addr, digestAlg crop.Hash, keyType crop.KeyPairTy
 	if len(digest) < 16 {
 		return nil, fmt.Errorf("digest has only %d/16 of required bytes", len(digest))
 	}
+	// subtle.ConstantTimeCompare returns 1 only for equal slices. The digest
+	// and the IP are public: constant time is not needed, only harmless.
 	if subtle.ConstantTimeCompare(digest[:16], ip.AsSlice()) != 1 {
 		return nil, errors.New("address verification failed, key does not match address")
 	}
@@ -435,7 +466,7 @@ func makeAddressDigest(digestAlg crop.Hash, keyToolID crop.KeyPairType, pubKeyDa
 		_, _ = h.Write(easingBuf) // hash.Hash never returns an error on Write().
 	}
 
-	// Return result.
+	// Return result. Sum appends the digest to nil: a new slice.
 	return h.Sum(nil), nil
 }
 
@@ -484,6 +515,10 @@ func (addr *Address) Store() (AddressStorage, error) {
 	if addr.KeyPair == nil {
 		return AddressStorage{}, errors.New("address has no key pair")
 	}
+	// crop.KeyPair.Export returns a stored key with a copy of the private
+	// key, or of the public key if the pair holds no other, and fails with
+	// ErrBurned after Burn. StoredKey.Key returns another copy, and Burn
+	// clears the stored key's own: neither touches the key pair.
 	stored, err := addr.KeyPair.Export()
 	if err != nil {
 		return AddressStorage{}, fmt.Errorf("export private key: %w", err)
@@ -535,6 +570,8 @@ func AddressFromStorage(s AddressStorage) (*Address, error) {
 		},
 		KeyPair: keyPair,
 	}
+	// crop.Hash.IsValid reports whether crop knows the stored hash name, also
+	// one from before crop v0.4.0, so that hashing with it cannot panic.
 	if !addr.Hash.IsValid() {
 		return nil, errors.New("invalid address hash algorithm")
 	}
@@ -554,7 +591,8 @@ func PublicAddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Has
 		return nil, err
 	}
 
-	// Create and check address.
+	// Create and check address. crop.KeyPair.Type is the key pair's type,
+	// and crop.Hash.IsValid whether crop knows the hash name.
 	addr := &PublicAddress{
 		IP:        ip,
 		Hash:      hash,
@@ -579,6 +617,11 @@ func AddressFromKeyPair(keyPair crop.KeyPair, ip netip.Addr, hash crop.Hash, eas
 	if err != nil {
 		return nil, err
 	}
+	// crop.KeyPair.Export returns a stored key with a copy of the key,
+	// without the pair's signature options, StoredKey.Key another copy, and
+	// Burn clears the stored key's own. crop.KeyPair.Type is the key pair's
+	// type, and crop.Hash.IsValid below reports whether crop knows the hash
+	// name.
 	stored, err := keyPair.Export()
 	if err != nil {
 		return nil, fmt.Errorf("export private key: %w", err)
@@ -645,6 +688,8 @@ var (
 // type and belongs to its public key, and that a signature of it verifies
 // with the public key.
 func (addr *Address) verifyPrivateKey() error {
+	// crop.KeyPair.Type is the key pair's type, compared exactly, as the
+	// address derives from the type's name.
 	if addr.KeyPair == nil || addr.KeyPair.Type() != addr.Type {
 		return errors.New("private key is not of the address's key pair type")
 	}
@@ -672,6 +717,12 @@ func loadPrivateKey(t crop.KeyPairType, key []byte) (crop.KeyPair, error) {
 	if _, ok := SuiteOfKeyPairType(t); !ok {
 		return nil, errUnsupportedKeyType
 	}
+	// crop.NewStoredKey copies the key, and Burn clears that copy; the caller
+	// clears its own. crop.LoadKeyPair copies the key too, and checks its
+	// size, that it is not all zeros, and for Ed25519 that the public key
+	// that it holds belongs to its seed. A composite private key holds no
+	// public key: crop derives it. That the key belongs to the address,
+	// verifyPrivateKey checks.
 	stored := crop.NewStoredKey(string(t), true, key)
 	defer stored.Burn()
 	kp, err := crop.LoadKeyPair(stored)
@@ -687,6 +738,9 @@ func publicKeyData(kp crop.KeyPair) ([]byte, error) {
 	if kp == nil {
 		return nil, errors.New("no key pair")
 	}
+	// crop.KeyPair.ToPublic returns a key pair without the private key, and
+	// Export a stored key with a copy of the public key. StoredKey.Key
+	// returns another copy, which the caller owns.
 	stored, err := kp.ToPublic().Export()
 	if err != nil {
 		return nil, fmt.Errorf("export public key: %w", err)

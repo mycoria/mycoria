@@ -42,7 +42,11 @@ func (f *FrameV2) Seal(s *state.Session) error {
 		err := f.seal(enc, class == MessageClassPriorityEncrypted)
 		if err != nil {
 			// A cipher that needs a new key seals nothing more: drop the keys,
-			// so that the next frame to the router sets up new ones.
+			// so that the next frame to the router sets up new ones. Every Seal
+			// error after which a crop session cipher seals nothing more
+			// matches crop.ErrNewKeyNeeded, except crop.ErrBurned: a session
+			// burns its keys as it drops them. Its other errors concern the
+			// one frame.
 			if errors.Is(err, crop.ErrNewKeyNeeded) {
 				s.DropEncryptionSession(enc)
 			}
@@ -138,6 +142,11 @@ func (f *FrameV2) Sign(key crop.KeyPair) error {
 		return err
 	}
 
+	// crop.KeyPair.Sign(data) (sig, error) signs the bytes as they are, with
+	// the frames' signature context of kp, and fails with ErrNoPrivateKey
+	// for a public key. Signatures of post-quantum key pairs are randomized,
+	// and those of ML-DSA-87+ECDSA-P521 vary in length, so the length is
+	// checked, not assumed.
 	done := f.putFieldsIntoCryptoState()
 	sig, err := kp.Sign(f.data[:f.dataEnd])
 	done()
@@ -185,6 +194,13 @@ func (f *FrameV2) Verify(key crop.KeyPair) error {
 		return err
 	}
 
+	// crop.KeyPair.Verify(data, sig) error checks the signature, and fails
+	// with ErrSignatureInvalid. That the public key is valid, and none that
+	// crop knows anyone can forge signatures for, crop.LoadKeyPair checked as
+	// m.loadPublicKey loaded it; Verify checks it again only for an Ed25519
+	// key made without loading. Verify checks neither the key's type nor
+	// whose key it is: the caller passes a verified address's key. Parsing
+	// checked that the signature that the length marks lies within the frame.
 	sigIndex := f.dataEnd + frameV2SigLengthSize
 	done := f.putFieldsIntoCryptoState()
 	err = kp.Verify(f.data[:f.dataEnd], f.data[sigIndex:f.appendixIndex])
@@ -199,6 +215,12 @@ func (f *FrameV2) Verify(key crop.KeyPair) error {
 // frames' signature context, and requires signatures in low-s form, as crop
 // signs them, so that a frame has no second valid signature of that kind.
 func frameKeyPair(key crop.KeyPair) (crop.KeyPair, error) {
+	// crop.WithSignatureOptions(kp, opts) (KeyPair, error) returns a key pair
+	// that shares the keys of kp and copies the context. It fails with
+	// ErrUnsupported for a key pair that has options already, which is why
+	// routers keep theirs without (see m.Address.KeyPair), and with ErrBurned
+	// after Burn. Under GODEBUG=fips140=only, Ed25519 refuses a context, so
+	// ClassicV1 identities cannot sign frames there.
 	signer, err := crop.WithSignatureOptions(key, crop.SignatureOptions{
 		Context:     []byte(signatureContext),
 		RequireLowS: true,

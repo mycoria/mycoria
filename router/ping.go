@@ -535,6 +535,10 @@ func parsePingHeader(f frame.Frame) (hdr *PingHeader, dataOffset int, err error)
 }
 
 func newPingID() uint64 {
+	// Reads from crypto/rand.Reader never fail: the fallback only replaces a
+	// drawn ID of 0, which stands for an ID that is not set. The ID is random so
+	// that IDs do not clash. It is no secret: a ping that is not sealed shows it
+	// to every router on its path.
 	var pingID uint64
 	err := binary.Read(rand.Reader, binary.BigEndian, &pingID)
 	if err != nil || pingID == 0 {

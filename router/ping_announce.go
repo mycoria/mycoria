@@ -452,6 +452,11 @@ func (h *AnnouncePingHandler) signingContext(f frame.Frame) []byte {
 // announceHopContext, as signing contexts take at most 255 bytes, which the
 // frame signatures of post-quantum identities exceed.
 func announceSigningContext(src netip.Addr, signedAt time.Time, frameSig []byte) []byte {
+	// crop.NewValueHasher(h) writes every field with its position, type and
+	// length, so that no field can shift into the next; its methods panic
+	// for a nil hash, which crop.Hash.New returns for an unknown name only,
+	// not for the constant BLAKE3. Sum, called once, appends the digest to
+	// nil: a new slice.
 	vh := crop.NewValueHasher(crop.BLAKE3.New())
 	vh.AddString(announceHopContext)
 	vh.Add(src.AsSlice())

@@ -115,12 +115,24 @@ type Sealer interface {
 // Overhead returns how many bytes a sealed message is longer than its
 // plaintext.
 func (c *sessionClass) Overhead() int {
+	// crop.SessionCipher.Overhead: 20 bytes for ChaCha20-Poly1305, 32 for
+	// AES-256-GCM.
 	return c.cipher.Overhead()
 }
 
 // Seal seals with the session cipher, and records the sequence number and,
 // for AckDue and Silent, that the keys sealed a frame.
 func (c *sessionClass) Seal(dst, plaintext, additionalData []byte) ([]byte, uint64, error) {
+	// crop.SessionCipher.Seal gives every message a new sequence number, from
+	// which the nonce derives, so nonces never repeat under a key; in Go's
+	// FIPS 140 mode, AES-GCM takes random nonces instead, whose chance to
+	// collide crop's key periods bound to about 2⁻⁵⁷. It seals in place where
+	// dst leaves the room its doc describes; otherwise its output must not
+	// overlap the plaintext. additionalData must never overlap the output.
+	// Once the keys are used up, it fails with an error that matches
+	// ErrNewKeyNeeded, and so does every later Seal of a message within its
+	// size limit until the cipher is burned, after which Seal fails with
+	// ErrBurned.
 	sealed, seq, err := c.cipher.Seal(dst, plaintext, additionalData)
 	if err != nil {
 		return nil, 0, err
@@ -274,6 +286,8 @@ func NewEncryptionSessionWithKeys(local, remote netip.Addr, suite, purpose strin
 	s := NewEncryptionSession(local, remote)
 	s.kxKeyMaker = keyMaker
 	err := s.initFinalize(suite, purpose)
+	// crop.KeyMaker.Burn clears the key material; the ciphers keep the keys
+	// that they derived.
 	keyMaker.Burn()
 	s.kxKeyMaker = nil
 	if err != nil {
@@ -307,6 +321,8 @@ func (s *EncryptionSession) KeysID(offers []KeyShare) ([]byte, error) {
 	defer s.lock.Unlock()
 
 	if s.prio == nil {
+		// crypto/rand.Read never returns an error; it crashes the program
+		// instead. So an ID without keys is always random.
 		id := make([]byte, keysIDSize)
 		_, err := rand.Read(id)
 		if err != nil {
@@ -327,6 +343,13 @@ func (s *EncryptionSession) KeysID(offers []KeyShare) ([]byte, error) {
 // context and party. The party is a hash of all offers with their suites, in
 // their order, which no other offers have.
 func (k *keyState) id(offers []KeyShare) ([]byte, error) {
+	// crop.NewValueHasher writes every field with its position, type and
+	// length, so that no two lists of offers hash alike; its methods panic for
+	// a nil hash, which crop.Hash.New returns for an unknown name only, not for
+	// the constant BLAKE3. crop.KeyMaker.DeriveKey(context, party, length)
+	// returns the same key for the same arguments, as both routers need, and
+	// fails with ErrBurned once the keys are burned. It takes a length of 16
+	// bytes or more.
 	vh := crop.NewValueHasher(crop.BLAKE3.New())
 	vh.AddUint(uint64(len(offers)))
 	for _, offer := range offers {
@@ -349,6 +372,8 @@ func (k *keyState) hasID(id []byte, offers []KeyShare) bool {
 	if err != nil {
 		return false
 	}
+	// subtle.ConstantTimeCompare returns 0 at once for an ID of another size,
+	// and 1 only for equal ones, in a time that depends on their size alone.
 	return subtle.ConstantTimeCompare(id, want) == 1
 }
 
@@ -390,6 +415,7 @@ func (s *EncryptionSession) InitKeyClientStart(suites []string) ([]KeyShare, err
 	for _, suite := range suites {
 		kxKey, err := startKeyExchange(kxs, suite)
 		if err != nil {
+			// Burn drops the private keys of the exchanges started so far.
 			for _, kx := range kxs {
 				kx.Burn()
 			}
@@ -413,6 +439,11 @@ func startKeyExchange(kxs map[string]crop.KeyExchange, suite string) ([]byte, er
 	if kxs[suite] != nil {
 		return nil, fmt.Errorf("suite %s offered twice", suite)
 	}
+	// crop.NewKeyExchange(type) (KeyExchange, error) makes the initiator of
+	// the suite's key exchange, and fails with ErrNotAllowed for a type that
+	// the allow list does not allow; its ExchangeMsg is a fresh public key.
+	// The exchange makes keys once (see InitKeyClientComplete), and Burn
+	// drops its private key, which crypto/ecdh and crypto/hpke cannot clear.
 	kx, err := crop.NewKeyExchange(cropSuite.KeyExchangeType())
 	if err != nil {
 		return nil, fmt.Errorf("start key exchange: %w", err)
@@ -438,6 +469,8 @@ func (s *EncryptionSession) InitKeyClientCancel() {
 
 // dropClientKeyExchange drops the key exchanges that the client started.
 func (s *EncryptionSession) dropClientKeyExchange() {
+	// crop.KeyExchange.Burn drops the private key, and a later MakeKeys
+	// fails with ErrBurned.
 	for _, kx := range s.kx {
 		kx.Burn()
 	}
@@ -538,7 +571,17 @@ func (s *EncryptionSession) initKeyServer(offers []KeyShare, preference []string
 		return nil, "", fmt.Errorf("kx type %q not supported", suite)
 	}
 
-	// Respond to the client's key exchange.
+	// Respond to the client's key exchange. crop.NewKeyExchangeResponder
+	// makes the responder, with ErrNotAllowed as NewKeyExchange. MakeKeys
+	// checks the client's exchange key, which comes from the peer, and fails
+	// with ErrInvalidFormat for one that is malformed or unsafe, such as a
+	// low-order point, and with ErrZeroKey for a hybrid one whose ML-KEM part
+	// is all zeros; it succeeds once. ExchangeMsg is then the reply: a
+	// public key, or for a KEM its ciphertext. A key exchange authenticates
+	// no one: the signed frames that carry the offers and the reply, which
+	// name both routers, do; the peering handshake and hellos take no others.
+	// The responder is burned on return; the key maker here if ExchangeMsg
+	// fails, else by setKeyMaker, InitCleanup or Burn.
 	kx, err := crop.NewKeyExchangeResponder(cropSuite.KeyExchangeType())
 	if err != nil {
 		return nil, "", fmt.Errorf("start key exchange: %w", err)
@@ -622,6 +665,11 @@ func (s *EncryptionSession) InitKeyClientComplete(kxKey []byte, kxType string) e
 
 	// Complete the key exchange. The key exchanges are single-use: burn all
 	// either way, so that a later reply cannot change the keys.
+	// crop.KeyExchange.MakeKeys(reply, kmType) (KeyMaker, error) fails with
+	// ErrInvalidFormat for a reply of the wrong size or with an unsafe curve
+	// point, such as one of low order. A KEM does not detect a changed
+	// ciphertext, but makes other keys from it: the signature of the frame that
+	// carries the reply shows the change.
 	keyMaker, err := kx.MakeKeys(kxKey, cropSuite.KeyMakerType())
 	s.dropClientKeyExchange()
 	if err != nil {
@@ -640,6 +688,8 @@ func (s *EncryptionSession) InitKeyClientComplete(kxKey []byte, kxType string) e
 // setKeyMaker sets the key maker of a completed key exchange, or none, and
 // burns the one before, also a deferred one, whose ciphers stay.
 func (s *EncryptionSession) setKeyMaker(keyMaker crop.KeyMaker) {
+	// crop.KeyMaker.Burn clears the key material, and later derivations
+	// fail with ErrBurned.
 	if s.kxKeyMaker != nil {
 		s.kxKeyMaker.Burn()
 	}
@@ -675,16 +725,24 @@ func (s *EncryptionSession) makeKeys(suite, purpose string) (*sessionKeys, error
 		return nil, fmt.Errorf("suite %q not supported", suite)
 	}
 
+	// crop.KeyMaker.DeriveKey derives keys for each context and party that are
+	// independent of each other, and those of the ciphers have other contexts.
+	// crop does not refuse to derive a key again that only DeriveKey made:
+	// crop.NewSessionCipher, for the first cipher below, refuses a purpose that
+	// has ciphers already.
 	idSecret, err := s.kxKeyMaker.DeriveKey("mycoria "+suite+" session - "+purpose+" - "+keysIDClass, "", keysIDSecret)
 	if err != nil {
 		return nil, fmt.Errorf("make secret of keys ID: %w", err)
 	}
-	// The key maker keeps the secret itself, and clears it when it is burned.
+	// crop.NewKeyMaker keeps the secret itself, without a copy, and Burn clears
+	// it. It takes 16 bytes or more for BLAKE3, and 32 for HKDF-SHA512.
 	idKeys, err := crop.NewKeyMaker(cropSuite.KeyMakerType(), idSecret)
 	if err != nil {
 		clear(idSecret)
 		return nil, fmt.Errorf("make key maker of keys ID: %w", err)
 	}
+	// A cipher made before an error is burned, so that no keys of a failed
+	// setup stay.
 	keys := &keyState{idKeys: idKeys}
 	prio, err := s.newSessionClass(cropSuite.CipherType(), suite, purpose, prioClass, keys)
 	if err != nil {
@@ -749,6 +807,17 @@ func (s *EncryptionSession) dropUnconfirmed(keys *sessionKeys) {
 // messages up to 64 sequence numbers out of order, as frames take different
 // paths through the network.
 func (s *EncryptionSession) newSessionClass(ct crop.CipherType, suite, purpose, class string, keys *keyState) (*sessionClass, error) {
+	// crop.NewSessionCipher(ct, km, keyContext, local, remote, strict)
+	// derives the cipher's keys from the key maker: it seals with those of
+	// local and opens with those of remote, which the other router passes
+	// swapped. The parties are the routers' addresses, which commit to their
+	// keys, and must differ. The key context joins fixed names only, of
+	// suites that m.GetSuite knows and of constant purposes and classes, so
+	// the concatenation is unambiguous. It takes only crop's key makers, and
+	// refuses a second cipher on the same keys with ErrCannotReuse, so each
+	// purpose and class needs a context of its own. That error quotes the
+	// context and a party, which hold no secret. Not strict: it opens frames
+	// up to 64 out of order, as they take different paths.
 	keyContext := "mycoria " + suite + " session - " + purpose + " - " + class
 	c, err := crop.NewSessionCipher(ct, s.kxKeyMaker, keyContext, s.local, s.remote, false)
 	if err != nil {
@@ -768,6 +837,8 @@ func (k *sessionKeys) burn() {
 	if k == nil {
 		return
 	}
+	// crop.SessionCipher.Burn clears the chain keys, and crop.KeyMaker.Burn the
+	// key material: whatever uses them later fails with ErrBurned.
 	for _, class := range []*sessionClass{k.prio, k.regular} {
 		if class != nil {
 			class.cipher.Burn()
@@ -950,6 +1021,12 @@ func (s *EncryptionSession) OpenAcked(prio bool, dst, sealed, additionalData []b
 
 // open is Open, and returns the class whose cipher opened the message.
 func (s *EncryptionSession) open(prio bool, dst, sealed, additionalData []byte) ([]byte, *sessionClass, error) {
+	// crop.SessionCipher.Open authenticates the message before it records its
+	// sequence number, accepts each number once and up to 64 behind the
+	// highest, and fails with ErrDecryptionFailed for every message that it
+	// rejects, after which it may have overwritten the bytes past dst: in
+	// place, those of the message. It counts no rejections: keys.failed counts
+	// those of keys that never opened one.
 	class, unconfirmed := s.openingKeys(prio)
 	plaintext, seq, err := []byte(nil), uint64(0), ErrEncryptionNotSetUp
 	switch {
