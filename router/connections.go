@@ -88,6 +88,23 @@ func (r *Router) setConnState(key connStateKey, entry *connStateEntry) {
 	defer r.connStatesLock.Unlock()
 
 	r.connStates[key] = entry
+	byKey := r.connStatesByRemote[key.remoteIP]
+	if byKey == nil {
+		byKey = make(map[connStateKey]*connStateEntry)
+		r.connStatesByRemote[key.remoteIP] = byKey
+	}
+	byKey[key] = entry
+}
+
+// removeConnState removes the entry of the connection. The caller holds
+// connStatesLock for writing.
+func (r *Router) removeConnState(key connStateKey) {
+	delete(r.connStates, key)
+	byKey := r.connStatesByRemote[key.remoteIP]
+	delete(byKey, key)
+	if len(byKey) == 0 {
+		delete(r.connStatesByRemote, key.remoteIP)
+	}
 }
 
 // checkPolicy returns the status of the connection that the packet belongs to,
@@ -193,7 +210,7 @@ func (r *Router) checkSimilarOutboundStatus(w *mgr.WorkerCtx, connKey connStateK
 	now := time.Now()
 	mustBeNewerThan := now.Add(-errorStatusTime).Unix()
 stateSearch:
-	for key, state := range r.connStates {
+	for key, state := range r.connStatesByRemote[connKey.remoteIP] {
 		switch {
 		case state.inbound:
 			// Skip inbound.
@@ -203,8 +220,7 @@ stateSearch:
 			// Skip own entry.
 		case state.lastSeen.Load() < mustBeNewerThan:
 		// Entry too old to take into account.
-		case key.remoteIP == connKey.remoteIP &&
-			state.currentStatus(now) == connStatusUnreachable:
+		case state.currentStatus(now) == connStatusUnreachable:
 			// Router seems to be unreachable. Take over when it was marked, so
 			// that the mark expires on both at once.
 			if !connState.markUnreachable(state.unreachableAt.Load()) {
@@ -218,8 +234,7 @@ stateSearch:
 			)
 			break stateSearch
 
-		case key.remoteIP == connKey.remoteIP &&
-			key.protocol == connKey.protocol &&
+		case key.protocol == connKey.protocol &&
 			key.remotePort == connKey.remotePort:
 			// Router cannot handle connection.
 			switch connStatus(state.status.Load()) { //nolint:exhaustive
@@ -270,8 +285,8 @@ func (r *Router) markRouterUnreachable(dst netip.Addr) {
 	defer r.connStatesLock.RUnlock()
 
 states:
-	for key, entry := range r.connStates {
-		if key.remoteIP == dst && entry.markUnreachable(now) {
+	for _, entry := range r.connStatesByRemote[dst] {
+		if entry.markUnreachable(now) {
 			// Notify waiting workers.
 			for {
 				select {
@@ -289,9 +304,8 @@ func (r *Router) markConnectionDst(status connStatus, dst netip.Addr, protocol u
 	defer r.connStatesLock.RUnlock()
 
 states:
-	for key, entry := range r.connStates {
-		if key.remoteIP == dst &&
-			key.protocol == protocol &&
+	for key, entry := range r.connStatesByRemote[dst] {
+		if key.protocol == protocol &&
 			key.remotePort == port {
 			// Mark destination service as denied.
 			entry.status.Store(uint32(status))

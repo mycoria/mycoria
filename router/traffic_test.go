@@ -549,3 +549,14 @@ func TestKeysThatDoNotOpenAreReplaced(t *testing.T) {
 		t.Fatal("the sender kept keys that the receiver cannot open")
 	}
 }
+
+// testConnKey returns the key of a TCP connection of r with the router remote.
+func testConnKey(r *Router, remote string, localPort, remotePort uint16) connStateKey {
+	return connStateKey{
+		localIP:    r.instance.Identity().IP,
+		remoteIP:   netip.MustParseAddr(remote),
+		protocol:   6,
+		localPort:  localPort,
+		remotePort: remotePort,
+	}
+}

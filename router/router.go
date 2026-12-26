@@ -34,8 +34,12 @@ type Router struct {
 	pingHandlers     map[string]PingHandler
 	pingHandlersLock sync.RWMutex
 
-	connStates     map[connStateKey]*connStateEntry
-	connStatesLock sync.RWMutex
+	connStates map[connStateKey]*connStateEntry
+	// connStatesByRemote holds the entries of connStates by remote router,
+	// so that the checks that every outbound packet and every error ping
+	// run look only at that router's entries. connStatesLock guards both.
+	connStatesByRemote map[netip.Addr]map[connStateKey]*connStateEntry
+	connStatesLock     sync.RWMutex
 
 	HelloPing      *HelloPingHandler
 	PingPong       *PingPongHandler
@@ -90,13 +94,14 @@ func New(instance instance, routerConfig Config) (*Router, error) {
 
 	// Create router.
 	r := &Router{
-		mgr:          mgr.New("router"),
-		routerConfig: routerConfig,
-		input:        make(chan frame.Frame),
-		table:        tbl,
-		pingHandlers: make(map[string]PingHandler),
-		connStates:   make(map[connStateKey]*connStateEntry),
-		instance:     instance,
+		mgr:                mgr.New("router"),
+		routerConfig:       routerConfig,
+		input:              make(chan frame.Frame),
+		table:              tbl,
+		pingHandlers:       make(map[string]PingHandler),
+		connStates:         make(map[connStateKey]*connStateEntry),
+		connStatesByRemote: make(map[netip.Addr]map[connStateKey]*connStateEntry),
+		instance:           instance,
 	}
 	if r.instance.Config().System.DisableTun {
 		r.handleTraffic.Store(false)

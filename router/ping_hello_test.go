@@ -217,20 +217,20 @@ func TestHelloResponseFailureCancels(t *testing.T) {
 // newTestRouter returns a router with a new identity, made by New, without
 // links, switch or TUN device. Ping handlers that send need their send
 // replaced, as the router has no route to send on.
-func newTestRouter(t *testing.T) *Router {
-	t.Helper()
+func newTestRouter(tb testing.TB) *Router {
+	tb.Helper()
 
-	return newTestRouterWithConfig(t, &config.Config{})
+	return newTestRouterWithConfig(tb, &config.Config{})
 }
 
 // newTestRouterWithConfig returns a router with the given config, which has
 // a new identity and no tun device, peering or switch.
-func newTestRouterWithConfig(t *testing.T, cfg *config.Config) *Router {
-	t.Helper()
+func newTestRouterWithConfig(tb testing.TB, cfg *config.Config) *Router {
+	tb.Helper()
 
 	id, _, err := m.GeneratePrivacyAddress(context.Background())
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	inst := &testInstance{
 		config:       cfg,
@@ -240,7 +240,7 @@ func newTestRouterWithConfig(t *testing.T, cfg *config.Config) *Router {
 	inst.state = state.New(inst, nil)
 	r, err := New(inst, Config{})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	// Test routers have no peering, and so no handshakes.
 	r.HelloPing.handshakeInProgress = func(netip.Addr) bool { return false }
@@ -286,8 +286,8 @@ func testFrameOfSize(t *testing.T, src, dst netip.Addr, size int) frame.Frame {
 }
 
 // testWorker returns a worker context for calling handlers.
-func testWorker(t *testing.T) *mgr.WorkerCtx {
-	t.Helper()
+func testWorker(tb testing.TB) *mgr.WorkerCtx {
+	tb.Helper()
 
 	var w *mgr.WorkerCtx
 	err := mgr.New("test").Do("test", func(wc *mgr.WorkerCtx) error {
@@ -295,7 +295,7 @@ func testWorker(t *testing.T) *mgr.WorkerCtx {
 		return nil
 	})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return w
 }
