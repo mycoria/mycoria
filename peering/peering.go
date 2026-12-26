@@ -262,8 +262,8 @@ func (p *Peering) HandshakeInProgress(router netip.Addr) bool {
 // that relaying the router's frames reserves it only for an attacker that one
 // of the two routers dialled, which could relay a link between them as well.
 // While a handshake that such an attacker stalls runs, until the setup
-// deadline ends it, the two routers also ignore each other's hellos; see
-// HandshakeInProgress.
+// deadline ends it, the two routers also ignore each other's hellos and "no
+// encryption keys" errors, and send no such errors; see HandshakeInProgress.
 func (p *Peering) startHandshake(router netip.Addr) error {
 	p.linksLock.Lock()
 	defer p.linksLock.Unlock()

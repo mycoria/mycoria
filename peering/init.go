@@ -59,16 +59,20 @@ func setupErrorLevel(err error) slog.Level {
 const (
 	challengeSize    = 32
 	minChallengeSize = 16
+
+	// handshakeHashContext labels the hash of a handshake, so that it never
+	// equals a hash of other data; see handshakeHash.
+	handshakeHashContext = "mycoria peering handshake v1"
 )
 
 type peeringRequestState struct { //nolint:maligned
 	peering *Peering
 
-	// step designates the current peering step:
-	// 0: waiting for request
-	// 1: waiting for response
-	// 2: waiting for ack
-	// 3: finished
+	// step is the message of the other router that the handshake waits for:
+	// 1: its request, which this router answers with its response
+	// 2: its response, which a server answers with its ack
+	// 3: its ack, which a client answers with its own
+	// 4: none, as the handshake is done
 	step int
 
 	client  bool
@@ -90,7 +94,15 @@ type peeringRequestState struct { //nolint:maligned
 	// gets at step 2, once the router proved that it takes part in this
 	// handshake.
 	remoteTunMTU int
-	challenge    []byte
+
+	// challenge and remoteChallenge are the challenges of this router's and of
+	// the other router's request, and offers the key exchanges that the client
+	// offers in its response, as this router sent or received them.
+	challenge       []byte
+	remoteChallenge []byte
+	offers          []state.KeyShare
+	// hash is the handshakeHash of this handshake, from the server's ack on.
+	hash []byte
 }
 
 type peeringRequest struct {
@@ -117,15 +129,17 @@ type peeringResponse struct {
 }
 
 // peeringAck ends the handshake. The server's carries its exchange key, and the
-// client's, which carries nothing, shows the server that the client completed
-// the key exchange. Challenge is never set: a peering response sets it, so that
-// neither one nor the server's ack passes as the client's; see
-// handlePeeringAck.
+// client's, which carries none, shows the server that the client completed the
+// key exchange. Handshake is the handshakeHash of the handshake that the ack
+// belongs to; routers of v0.6.0 neither send nor check it. Challenge is never
+// set: a peering response sets it, so that neither one nor the server's ack
+// passes as the client's; see handlePeeringAck.
 type peeringAck struct {
 	Challenge       []byte `cbor:"c,omitempty"   json:"c,omitempty"`
 	Ack             bool   `cbor:"ack,omitempty" json:"ack,omitempty"`
 	KeyExchange     []byte `cbor:"kx,omitempty"  json:"kx,omitempty"`
 	KeyExchangeType string `cbor:"kxt,omitempty" json:"kxt,omitempty"`
+	Handshake       []byte `cbor:"hs,omitempty"  json:"hs,omitempty"`
 
 	Err string `cbor:"err,omitempty" json:"err,omitempty"`
 }
@@ -177,8 +191,8 @@ func refusalReason(data []byte) string {
 // of this router. It does not record the frame's signed time: anyone who
 // connects to two routers can relay a frame that the one signed elsewhere to
 // the other, whose recorded time would make this router refuse the frames of
-// the router dated before it, as those on their way. Once the frame shows that
-// it belongs to this handshake, the caller records it with
+// the router dated before it, as those on their way. Once the frame proves to be
+// for this router and to fit the step, the caller records it with
 // state.Session.CheckSignedTime, which refuses a replay.
 //
 // If verify fails and in is an error reply with a reason, it returns an error
@@ -418,6 +432,7 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// Copy challenge to response.
 	// Sign it with the frame later.
 	resp.Challenge = r.Challenge
+	state.remoteChallenge = r.Challenge
 
 	// Hold the router for the rest of the setup: a newcomer to a full table
 	// may evict a router that only the replay hold of a signed frame keeps,
@@ -441,6 +456,7 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 			return nil, fmt.Errorf("init key exchange: %w", err)
 		}
 		state.kxStarted = true
+		state.offers = offers
 		resp.KeyExchanges = offers
 	}
 
@@ -580,12 +596,56 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	// router's ack leaves this router on the new keys and the client on the
 	// old ones, until those that do not open are replaced. TODO(peering): drop
 	// this note — waits on routers of v0.6.0 being gone from the network.
+	//
+	// And another: the acks of v0.6.0 do not name their handshake. A relay that
+	// a client dials twice within the setup timeout can hand the server the
+	// client's response of the first dial, and the client, in the second one,
+	// the server's ack to it. If either of the two runs v0.6.0, both handshakes
+	// then succeed with keys that differ, until those that do not open are
+	// replaced; otherwise, the client refuses the ack; see handlePeeringAck.
 	state.kxCompleting = true
 	kxKey, kxType, err := state.session.Encryption().InitKeyServerDeferred(r.KeyExchanges, state.peering.instance.Config().EncryptionSuites())
 	if err != nil {
 		return nil, fmt.Errorf("process key exchange: %w", err)
 	}
-	return state.ackFrame(in, &peeringAck{KeyExchange: kxKey, KeyExchangeType: kxType})
+	state.offers = r.KeyExchanges
+	state.setHash(kxType, kxKey)
+	return state.ackFrame(in, &peeringAck{KeyExchange: kxKey, KeyExchangeType: kxType, Handshake: state.hash})
+}
+
+// setHash sets the hash of the handshake, in which the server chose the key
+// exchange kxType and answered it with kxKey.
+func (state *peeringRequestState) setHash(kxType string, kxKey []byte) {
+	local, remote := state.peering.instance.Identity().IP, state.remoteIP
+	if state.client {
+		state.hash = handshakeHash(local, remote, state.challenge, state.remoteChallenge, state.offers, kxType, kxKey)
+	} else {
+		state.hash = handshakeHash(remote, local, state.remoteChallenge, state.challenge, state.offers, kxType, kxKey)
+	}
+}
+
+// handshakeHash returns the hash of a peering handshake as one of its routers
+// saw it: of the routers, the challenges of their requests, the key exchanges
+// that the client offered, in their order, and the one that the server chose,
+// with its key. The routers of one handshake get the same hash, and no two
+// handshakes have the same one, as the challenges are random. Each router signs
+// it in its ack, so that the other completes the key exchange only if both saw
+// the same handshake; see handlePeeringAck. The hash is not secret.
+func handshakeHash(client, server netip.Addr, clientChallenge, serverChallenge []byte, offers []state.KeyShare, kxType string, kxKey []byte) []byte {
+	vh := crop.NewValueHasher(crop.BLAKE3.New())
+	vh.AddString(handshakeHashContext)
+	vh.Add(client.AsSlice())
+	vh.Add(server.AsSlice())
+	vh.Add(clientChallenge)
+	vh.Add(serverChallenge)
+	vh.AddUint(uint64(len(offers)))
+	for _, offer := range offers {
+		vh.AddString(offer.Type)
+		vh.Add(offer.Key)
+	}
+	vh.AddString(kxType)
+	vh.Add(kxKey)
+	return vh.Sum(nil)
 }
 
 // ackFrame returns the signed frame of the ack that answers in, whose memory it
@@ -657,6 +717,21 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) (frame.Frame,
 		return nil, errors.New("key exchange missing")
 	}
 
+	// Refuse the ack of another handshake: its key exchange does not go with the
+	// one that this router offered or answered here, which completing it would
+	// not show, as any key gives session keys. A relay can hold the messages of
+	// several handshakes between two routers, and pass those of one off as those
+	// of another. A router that signs the hash always does, so that a relay
+	// cannot leave it out. TODO(peering): refuse acks without the hash, and drop
+	// the check for other frames above, which the hash covers then — waits on
+	// routers of v0.6.0 being gone from the network.
+	if state.client {
+		state.setHash(r.KeyExchangeType, r.KeyExchange)
+	}
+	if len(r.Handshake) > 0 && subtle.ConstantTimeCompare(r.Handshake, state.hash) == 0 {
+		return nil, errors.New("ack of another handshake")
+	}
+
 	// Check and record the signed time, as the frame is an ack for this router.
 	err = state.session.CheckSignedTime(in.SequenceTime())
 	if err != nil {
@@ -678,7 +753,7 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) (frame.Frame,
 	if err != nil {
 		return nil, fmt.Errorf("complete key exchange: %w", err)
 	}
-	return state.ackFrame(in, &peeringAck{})
+	return state.ackFrame(in, &peeringAck{Handshake: state.hash})
 }
 
 // endHandshake releases the router that the handshake reserved, if any. It

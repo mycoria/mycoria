@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -323,6 +324,170 @@ func testServerRefusesAsAck(t *testing.T, serverAck bool) {
 	checkFramesOpen(t, iA, iB)
 }
 
+// relayChoice is which of the messages of two handshakes between a client, which
+// dials twice, and a server, which takes two connections, a relay between them
+// passes on. The numbers are those of the dial or the connection that sent the
+// message, from 0.
+type relayChoice struct {
+	// requestTo is the connection whose request each dial gets.
+	requestTo [2]int
+	// clientRequestTo is the dial whose request each connection gets.
+	clientRequestTo [2]int
+	// clientResponseTo is the dial whose response each connection gets. The
+	// first connection may get none, -1; it ends before the second goes on.
+	clientResponseTo [2]int
+	// response and ack are the connections whose response and ack the second
+	// dial gets.
+	response, ack int
+}
+
+// consistent returns whether the second dial and the second connection see the
+// same handshake. The server's response is not part of that, as any that echoes
+// the client's challenge says the same.
+func (c relayChoice) consistent() bool {
+	return c.requestTo[1] == 1 && c.clientRequestTo[1] == 1 && c.clientResponseTo[1] == 1 &&
+		c.clientRequestTo[c.response] == 1 && c.ack == 1
+}
+
+// relayChoices returns every choice of a relay.
+func relayChoices() []relayChoice {
+	var choices []relayChoice
+	for i := range 1 << 6 {
+		bit := func(n int) int { return i >> n & 1 }
+		for first := -1; first < 2; first++ {
+			for second := range 2 {
+				choices = append(choices, relayChoice{
+					requestTo:        [2]int{bit(0), bit(1)},
+					clientRequestTo:  [2]int{bit(2), bit(3)},
+					clientResponseTo: [2]int{first, second},
+					response:         bit(4),
+					ack:              bit(5),
+				})
+			}
+		}
+	}
+	return choices
+}
+
+// TestRelayCannotMixHandshakes checks that a relay that a router dials twice,
+// one dial after the other, cannot have the router and a server complete two
+// different handshakes, whichever of their messages it passes on: the two link
+// only if they saw the same handshake, and the keys that they have after it
+// open each other's frames, whether they linked or not. Mixed up, both
+// handshakes would succeed with keys that differ, and the relay could stop the
+// traffic between the two routers for as long as it is dialled.
+func TestRelayCannotMixHandshakes(t *testing.T) {
+	t.Parallel()
+
+	// The routers of all choices have the same two identities, as making one
+	// costs more than the handshakes, but each choice has its own state.
+	idClient, idServer := testIdentity(t, m.AddressKeyToolID), testIdentity(t, m.AddressKeyToolID)
+	linked := 0
+	for _, choice := range relayChoices() {
+		if choice.consistent() {
+			linked++
+		}
+		t.Run(fmt.Sprintf("%+v", choice), func(t *testing.T) {
+			t.Parallel()
+
+			iClient, iServer := introducedInstancesOf(t, idClient, idServer)
+			testRelayedHandshakes(t, iClient, iServer, choice)
+		})
+	}
+	if linked == 0 {
+		t.Error("no choice in which the routers link")
+	}
+}
+
+// testRelayedHandshakes runs TestRelayCannotMixHandshakes for one choice of the
+// relay between the two routers. The relay drops what a router refuses.
+func testRelayedHandshakes(t *testing.T, iClient, iServer instance, choice relayChoice) {
+	t.Helper()
+
+	pClient, pServer := New(iClient, nil), New(iServer, nil)
+	open := func(p *Peering, client bool) (*peeringRequestState, frame.Frame) {
+		handshake, request, err := p.createPeeringRequest(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handshake, request
+	}
+	// pass has the handshake handle a copy of the frame, and returns its answer,
+	// or none if it refuses the frame.
+	pass := func(to *peeringRequestState, f frame.Frame) (frame.Frame, bool) {
+		if f == nil {
+			return nil, false
+		}
+		answer, err := to.handle(f.Clone())
+		if err != nil {
+			return nil, false
+		}
+		return answer, true
+	}
+	end := func(handshake *peeringRequestState) {
+		handshake.cancelKeyExchange()
+		handshake.endHandshake()
+	}
+	var dials, conns [2]*peeringRequestState
+	var clientRequests, requests, clientResponses, responses, acks [2]frame.Frame
+
+	// The server answers on both connections before the handshake of either goes
+	// on, as it refuses a second one from then on.
+	conns[0], requests[0] = open(pServer, false)
+	conns[1], requests[1] = open(pServer, false)
+	for i := range dials {
+		dials[i], clientRequests[i] = open(pClient, true)
+		clientResponses[i], _ = pass(dials[i], requests[choice.requestTo[i]])
+		if i == 0 {
+			end(dials[i]) // The relay closes it, so that the client dials again.
+		}
+	}
+	for i, conn := range conns {
+		responses[i], _ = pass(conn, clientRequests[choice.clientRequestTo[i]])
+	}
+
+	client, server := dials[1], conns[1]
+	_, clientOn := pass(client, responses[choice.response])
+	if choice.clientResponseTo[0] >= 0 {
+		acks[0], _ = pass(conns[0], clientResponses[choice.clientResponseTo[0]])
+	}
+	end(conns[0])
+	var serverOn bool
+	acks[1], serverOn = pass(server, clientResponses[choice.clientResponseTo[1]])
+	var ack frame.Frame
+	if clientOn {
+		ack, clientOn = pass(client, acks[choice.ack])
+	}
+	if serverOn {
+		_, serverOn = pass(server, ack)
+	}
+
+	if serverOn != choice.consistent() {
+		t.Errorf("server completed the handshake: %v, want %v", serverOn, choice.consistent())
+	}
+	if !clientOn {
+		end(client)
+	}
+	if !serverOn {
+		end(server)
+	}
+	if clientOn && serverOn {
+		clientLink, err := client.finalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverLink, err := server.finalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = sealTestLinkFrame(t, clientLink, testData).Unseal(serverLink)
+		if err != nil {
+			t.Errorf("link keys differ: %v", err)
+		}
+	}
+	checkFramesOpen(t, iClient, iServer)
+}
+
 // TestServerTakesEarlyAck checks that a handshake with a client of v0.6.0, which
 // sends its ack before the server's ack arrives, ends with keys that both
 // routers share, so that routers of both releases link. TODO(peering): drop
@@ -440,8 +605,16 @@ func TestServerSwitchesKeysWithoutAck(t *testing.T) {
 func introducedTestInstances(t *testing.T) (iA, iB instance) {
 	t.Helper()
 
-	iA = getTestInstance(t, config.MakeTestConfig(config.Store{}))
-	iB = getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	return introducedInstancesOf(t, testIdentity(t, m.AddressKeyToolID), testIdentity(t, m.AddressKeyToolID))
+}
+
+// introducedInstancesOf is introducedTestInstances for routers with the
+// identities idA and idB.
+func introducedInstancesOf(t *testing.T, idA, idB *m.Address) (iA, iB instance) {
+	t.Helper()
+
+	iA = getTestInstanceOf(t, config.MakeTestConfig(config.Store{}), idA)
+	iB = getTestInstanceOf(t, config.MakeTestConfig(config.Store{}), idB)
 	routerA, routerB := iA.Identity().IP, iB.Identity().IP
 	err := iA.State().AddRouter(&iB.Identity().PublicAddress, false)
 	if err != nil {
@@ -536,10 +709,24 @@ func getTestInstance(t *testing.T, c *config.Config) instance {
 func getTestInstanceOfType(t *testing.T, c *config.Config, kpType crop.KeyPairType) instance {
 	t.Helper()
 
+	return getTestInstanceOf(t, c, testIdentity(t, kpType))
+}
+
+// testIdentity returns a new identity of the key pair type.
+func testIdentity(t *testing.T, kpType crop.KeyPairType) *m.Address {
+	t.Helper()
+
 	id, _, err := m.GeneratePrivacyAddressOfType(context.Background(), kpType)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return id
+}
+
+// getTestInstanceOf returns a test instance with the identity.
+func getTestInstanceOf(t *testing.T, c *config.Config, id *m.Address) instance {
+	t.Helper()
+
 	instance := &testInstance{
 		VersionStub:      "v0.0.0",
 		ConfigStub:       c,
@@ -733,6 +920,226 @@ func TestPeeringResponseKnownAnswer(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decoded, response) {
 		t.Fatalf("decoded %+v, want %+v", decoded, response)
+	}
+}
+
+// TestPeeringAckKnownAnswers pins the encoding of the acks of a peering
+// handshake, the server's and the client's with the hash of the handshake, and
+// the one that a client of v0.6.0 sends, so that a change of the format, which
+// routers must agree on, fails here; and checks that a router of v0.6.0, which
+// does not know the hash, reads the rest of an ack that has one.
+func TestPeeringAckKnownAnswers(t *testing.T) {
+	t.Parallel()
+
+	// v060Ack is the ack as v0.6.0 declares it.
+	type v060Ack struct {
+		Ack             bool   `cbor:"ack,omitempty"`
+		KeyExchange     []byte `cbor:"kx,omitempty"`
+		KeyExchangeType string `cbor:"kxt,omitempty"`
+		Err             string `cbor:"err,omitempty"`
+	}
+
+	for _, test := range []struct {
+		name string
+		ack  peeringAck
+		want string
+	}{
+		{
+			"server's",
+			peeringAck{KeyExchange: []byte{1, 2}, KeyExchangeType: m.LegacySuite, Handshake: []byte{3, 4}},
+			"a3626b78420102636b787469436c61737369635631626873420304",
+		},
+		{"client's", peeringAck{Handshake: []byte{3, 4}}, "a1626873420304"},
+		{"client's of v0.6.0", peeringAck{}, "a0"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := cbor.Marshal(&test.ack)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hex.EncodeToString(got) != test.want {
+				t.Fatalf("encoded %x, want %s", got, test.want)
+			}
+			var decoded peeringAck
+			err = cbor.Unmarshal(got, &decoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(decoded, test.ack) {
+				t.Errorf("decoded %+v, want %+v", decoded, test.ack)
+			}
+			var old v060Ack
+			err = cbor.Unmarshal(got, &old)
+			if err != nil {
+				t.Fatalf("v0.6.0 does not read the ack: %v", err)
+			}
+			if want := (v060Ack{KeyExchange: test.ack.KeyExchange, KeyExchangeType: test.ack.KeyExchangeType}); !reflect.DeepEqual(old, want) {
+				t.Errorf("v0.6.0 reads %+v, want %+v", old, want)
+			}
+		})
+	}
+}
+
+// TestHandshakeHash pins the hash that the routers of a peering handshake send
+// each other in their acks, so that a change, which would have them refuse each
+// other, fails here; and checks that it differs with every part of the
+// handshake, so that no router takes the ack of a handshake that differs in one
+// for its own.
+func TestHandshakeHash(t *testing.T) {
+	t.Parallel()
+
+	type handshake struct {
+		client, server                   netip.Addr
+		clientChallenge, serverChallenge []byte
+		offers                           []state.KeyShare
+		kxType                           string
+		kxKey                            []byte
+	}
+	valid := func() handshake {
+		return handshake{
+			client:          netip.MustParseAddr("fd00::1"),
+			server:          netip.MustParseAddr("fd00::2"),
+			clientChallenge: []byte{1, 2, 3},
+			serverChallenge: []byte{4, 5, 6},
+			offers:          []state.KeyShare{{Type: solidV1, Key: []byte{7, 8}}, {Type: m.LegacySuite, Key: []byte{9}}},
+			kxType:          solidV1,
+			kxKey:           []byte{10, 11},
+		}
+	}
+	hash := func(h handshake) string {
+		return hex.EncodeToString(handshakeHash(h.client, h.server, h.clientChallenge, h.serverChallenge, h.offers, h.kxType, h.kxKey))
+	}
+
+	const want = "64d44a66ba4be5d3b3bf59f26268f57ac1fa2049937a8e3910e119f4fda49e11"
+	if got := hash(valid()); got != want {
+		t.Errorf("hash is %s, want %s", got, want)
+	}
+
+	seen := map[string]string{want: "the handshake"}
+	for _, test := range []struct {
+		name   string
+		change func(h *handshake)
+	}{
+		{"routers swapped", func(h *handshake) { h.client, h.server = h.server, h.client }},
+		{"other client", func(h *handshake) { h.client = netip.MustParseAddr("fd00::3") }},
+		{"other server", func(h *handshake) { h.server = netip.MustParseAddr("fd00::3") }},
+		{"other client challenge", func(h *handshake) { h.clientChallenge[0]++ }},
+		{"other server challenge", func(h *handshake) { h.serverChallenge[0]++ }},
+		{"challenges swapped", func(h *handshake) { h.clientChallenge, h.serverChallenge = h.serverChallenge, h.clientChallenge }},
+		{"byte moved between the challenges", func(h *handshake) {
+			h.clientChallenge, h.serverChallenge = []byte{1, 2, 3, 4}, []byte{5, 6}
+		}},
+		{"offer missing", func(h *handshake) { h.offers = h.offers[:1] }},
+		{"offers in another order", func(h *handshake) { h.offers[0], h.offers[1] = h.offers[1], h.offers[0] }},
+		{"other offered type", func(h *handshake) { h.offers[1].Type = solidV1 }},
+		{"other offered key", func(h *handshake) { h.offers[1].Key[0]++ }},
+		{"other chosen type", func(h *handshake) { h.kxType = m.LegacySuite }},
+		{"other chosen key", func(h *handshake) { h.kxKey[0]++ }},
+	} {
+		h := valid()
+		test.change(&h)
+		got := hash(h)
+		if other, ok := seen[got]; ok {
+			t.Errorf("%s: same hash as %s", test.name, other)
+		}
+		seen[got] = test.name
+	}
+}
+
+// TestAckOfAnotherHandshakeRefused checks that both routers of a handshake
+// refuse an ack with a hash that is not that of the handshake, without recording
+// its signed time or replacing the keys that they have, so that a relay cannot
+// pass off the ack of another handshake; and that they take one without a hash,
+// as routers of v0.6.0 send it.
+func TestAckOfAnotherHandshakeRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name  string
+		hash  func(hash []byte) []byte
+		taken bool
+	}{
+		{"right", func(hash []byte) []byte { return hash }, true},
+		{"missing", func([]byte) []byte { return nil }, true},
+		{"one bit off", func(hash []byte) []byte { return append(slices.Clone(hash[:31]), hash[31]^1) }, false},
+		{"cut short", func(hash []byte) []byte { return hash[:31] }, false},
+		{"one byte", func(hash []byte) []byte { return hash[:1] }, false},
+		{"byte added", func(hash []byte) []byte { return append(slices.Clone(hash), 0) }, false},
+	} {
+		for _, toServer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s to server %v", test.name, toServer), func(t *testing.T) {
+				t.Parallel()
+
+				testAckHash(t, toServer, test.hash, test.taken)
+			})
+		}
+	}
+}
+
+// testAckHash runs TestAckOfAnotherHandshakeRefused for one ack: the client's,
+// if toServer is set, or else the server's, whose hash it changes.
+func testAckHash(t *testing.T, toServer bool, change func(hash []byte) []byte, taken bool) {
+	t.Helper()
+
+	iClient, iServer := introducedTestInstances(t)
+	client, requestClient, err := New(iClient, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, requestServer, err := New(iServer, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// handle has the handshake handle the frame, and returns its answer, an ack
+	// with the hash changed if changed is set.
+	handle := func(handshake *peeringRequestState, f frame.Frame, changed bool) frame.Frame {
+		answered := f.Clone()
+		answer, err := handshake.handle(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !changed {
+			return answer
+		}
+		ack := new(peeringAck)
+		err = cbor.Unmarshal(answer.MessageData(), ack)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ack.Handshake) != 32 {
+			t.Fatalf("ack with a hash of %d bytes", len(ack.Handshake))
+		}
+		ack.Handshake = change(ack.Handshake)
+		answer, err = handshake.ackFrame(answered, ack)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return answer
+	}
+
+	response := handle(client, requestServer, false)
+	handle(client, handle(server, requestClient, false), false)
+	ack := handle(server, response, !toServer)
+	receiver, local, remote := client, iClient, iServer
+	if toServer {
+		ack = handle(client, ack, true)
+		receiver, local, remote = server, iServer, iClient
+	}
+
+	oldCiphers := sessionCiphers(local, remote.Identity().IP)
+	signed := ack.SequenceTime()
+	_, err = receiver.handle(ack)
+	if (err == nil) != taken {
+		t.Fatalf("ack taken: %v (%v), want %v", err == nil, err, taken)
+	}
+	if replaced := sessionCiphers(local, remote.Identity().IP) != oldCiphers; replaced != taken {
+		t.Errorf("replaced the keys: %v, want %v", replaced, taken)
+	}
+	latest := local.State().ReplayInfo(remote.Identity().IP).Latest
+	if recorded := !latest.Before(signed); recorded != taken {
+		t.Errorf("recorded the time of the ack: %v, want %v", recorded, taken)
 	}
 }
 
