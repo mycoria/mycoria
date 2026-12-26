@@ -444,7 +444,10 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 		}
 
 		// Close the link once its cipher needs a new key: it seals no more
-		// frames, and a new link sets up new keys.
+		// frames, and a new link sets up new keys. Every Seal error after
+		// which a crop session cipher seals nothing more matches
+		// crop.ErrNewKeyNeeded, except crop.ErrBurned: a link burns its keys
+		// as it closes. Its other errors concern the one frame.
 		if errors.Is(err, crop.ErrNewKeyNeeded) {
 			link.Close(func() {
 				w.Warn(

@@ -356,25 +356,12 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, _ *PingHea
 		return nil
 	}
 
-	// Select peers to forward to.
-	var forwardTo []peering.Link
-	if f.DstIP() == m.RouterAddress {
-		// If announcement is destined for all routers, forward to all links.
-		forwardTo = h.links()
-	} else {
-		// Otherwise, only forward to best next hop.
-		rte, _ := h.r.table.LookupNearestRoute(f.DstIP())
-		if rte == nil {
-			return errors.New("not routing: table empty")
-		}
-		forwardTo = []peering.Link{h.r.instance.Peering().GetLink(rte.NextHop)}
-	}
-
-	// Forward to all peers, except where it came from.
+	// Forward to all peers, except where it came from: an announcement goes to
+	// all routers, see checkPingFrame.
 	apx := f.AppendixData()
 	signingContext := h.signingContext(f)
 forwardToPeers:
-	for _, sendLink := range forwardTo {
+	for _, sendLink := range h.links() {
 		// Check if the announcement should be forwarded to this link.
 		switch {
 		case sendLink == nil:
@@ -465,6 +452,11 @@ func (h *AnnouncePingHandler) signingContext(f frame.Frame) []byte {
 // announceHopContext, as signing contexts take at most 255 bytes, which the
 // frame signatures of post-quantum identities exceed.
 func announceSigningContext(src netip.Addr, signedAt time.Time, frameSig []byte) []byte {
+	// crop.NewValueHasher(h) writes every field with its position, type and
+	// length, so that no field can shift into the next; its methods panic
+	// for a nil hash, which crop.Hash.New returns for an unknown name only,
+	// not for the constant BLAKE3. Sum, called once, appends the digest to
+	// nil: a new slice.
 	vh := crop.NewValueHasher(crop.BLAKE3.New())
 	vh.AddString(announceHopContext)
 	vh.Add(src.AsSlice())

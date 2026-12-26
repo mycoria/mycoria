@@ -122,6 +122,8 @@ func (s *Session) TakeHopCopy(seqTime time.Time, peer netip.Addr, path []netip.A
 		b := router.As16()
 		routers = append(routers, b[:]...)
 	}
+	// crop.Hash.Digest panics for a hash that crop does not know; BLAKE3 is a
+	// constant that it knows, with a digest of 32 bytes.
 	digest := binary.BigEndian.Uint64(crop.BLAKE3.Digest(routers))
 
 	s.lock.Lock()

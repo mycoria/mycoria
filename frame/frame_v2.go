@@ -33,12 +33,14 @@ import (
 // - Message Data ([]byte; Message Length bytes)
 //   - Sealed frames: crop's sealed message — sequence number (uint32),
 //     ciphertext, tag [16]byte and, for AES-256-GCM, nonce [12]byte —
-//     authenticated with everything before it as additional data
+//     authenticated with everything before it as additional data, with the
+//     TTL and the flow control flags zeroed
 //   - Signed frames: the message
 // --- signed frames only
 // - Signature Length (uint16)
 // - Signature ([]byte) [of the sender's identity key, with the context
-//   "mycoria frame v2", of everything before it]
+//   "mycoria frame v2", of everything before the signature length, with the
+//   TTL and the flow control flags zeroed]
 // ----
 // - Message Appendix Data [not authenticated]
 //   - Only for Router Messages for router to tack on their data, which may be signed or encrypted.

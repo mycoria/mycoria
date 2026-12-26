@@ -72,7 +72,9 @@ func New(instance instance) (*Dashboard, error) {
 	}
 	d.registerRoutes()
 
-	// Generate token secret.
+	// Generate token secret: crypto/rand.Read never returns an error; it
+	// crashes the program instead. The secret keys the request tokens, and
+	// stays in this process.
 	d.tokenSecret = make([]byte, tokenSecretSize)
 	_, err := rand.Read(d.tokenSecret)
 	if err != nil {

@@ -302,7 +302,8 @@ func DeriveSwitchLabelFromIP(ip netip.Addr) (label SwitchLabel, ok bool) {
 
 // GetRandomSwitchLabel generate a random switch label.
 func GetRandomSwitchLabel(forRoutableAddress bool) (label SwitchLabel, ok bool) {
-	// Get two bytes of random data.
+	// Get two bytes of random data: crypto/rand.Read never returns an error.
+	// The label needs no secrecy; it is random to avoid clashes.
 	var r [2]byte
 	_, err := rand.Read(r[:])
 	if err != nil {

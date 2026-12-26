@@ -62,13 +62,14 @@ Start one read-only `general-purpose` agent per component, one after another, wi
 > Audit `<component>` of Mycoria, a Go overlay network daemon at `<repository path>` to which
 > any node on the network can send input. Find a way to break it. Read-only: never edit files.
 >
-> Use as checklists the _Security_ rules in `AGENTS.md`, and section 1 of `REVIEW.md`. Attack it
-> as another node that can send any frame, ping or announcement, as a peer in the middle of the
-> handshake, as a local program and as a website that the local browser opens. Check that each
-> doc comment's contract holds in the code, on every path, and that every call into
-> `github.com/mycoria/crop` meets the contract that crop's doc comment states. Check the
-> wire formats against the layouts documented in the code, such as `frame/frame_v2.go`,
-> `peering/link_frame.go` and `router/ping.go`.
+> Use as checklists the _Security_ rules in `AGENTS.md`, section 1 of `REVIEW.md`, and, if
+> section 1 of `REVIEW_CRYPTO.md` lists the component or a part of it, section 2 of that
+> guide. Attack it as another node that can send any frame, ping or announcement, as a peer
+> in the middle of the handshake, as a local program and as a website that the local browser
+> opens. Check that each doc comment's contract holds in the code, on every path, and that
+> every call into `github.com/mycoria/crop` meets the contract that crop's doc comment
+> states. Check the wire formats against the layouts documented in the code, such as
+> `frame/frame_v2.go`, `peering/link_frame.go` and `router/ping.go`.
 >
 > Report only what you can back with a concrete attack: the inputs or calls an attacker
 > controls, and what they gain. Report at most 10 findings, graded as `REVIEW.md` says, each on

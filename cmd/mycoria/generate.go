@@ -151,7 +151,8 @@ func generate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Generate address.
+	// Generate address, of the identity key pair type of the suite that
+	// m.GetSuite returned: crop.Suite.KeyPairType is a constant of it.
 	addr, _, err := m.GenerateRoutableAddressOfType(cmd.Context(), suite.KeyPairType(), []netip.Prefix{prefix}, m.CommonConflictingPrefixes, generateEasing)
 	if err != nil {
 		return fmt.Errorf("failed to generate address: %w", err)

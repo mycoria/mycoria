@@ -40,16 +40,20 @@ Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just vet`, 
 
 ## Step 3 — Review
 
-Read `REVIEW.md` and review the change by its _What to check_, in its order. Read the
-surrounding code and the callers wherever the diff alone does not show whether the change is
-right. A finding needs a concrete scenario; drop what you cannot back with one.
+Read `REVIEW.md` and review the change by its _What to check_, in its order. If the change
+touches anything that section 1 of `REVIEW_CRYPTO.md` lists, also read that guide and walk its
+checklist. Read the surrounding code and the callers wherever the diff alone does not show
+whether the change is right. A finding needs a concrete scenario; drop what you cannot back
+with one.
 
 **If this session wrote the change,** your reading is anchored on the reasoning that produced
 it. Then also start one `general-purpose` agent with this brief, filled in:
 
 > Review a change to Mycoria, a Go overlay network daemon to which any node on the network can
 > send input, in the repository at `<path>`: `git diff <base>` plus the untracked files `<list>`. Judge it as
-> `REVIEW.md` describes, by the rules in `AGENTS.md`. Assume it is wrong somewhere and find where.
+> `REVIEW.md` describes, by the rules in `AGENTS.md`, and, if it touches anything that section 1
+> of `REVIEW_CRYPTO.md` lists, by that guide's checklist. Assume it is wrong somewhere and find
+> where.
 > Read-only: never edit, write or delete files. Verify each finding in the code, and report only
 > what has a concrete failure scenario. Report at most 10 findings, graded as `REVIEW.md` says,
 > each on one line as `grade | file:line | defect | scenario | fix`. Nothing else.

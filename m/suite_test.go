@@ -15,8 +15,9 @@ const (
 )
 
 // TestSuites pins the names of the suites that routers support, which configs
-// select them by and routers send each other: a name that changed, or that
-// stood for other algorithms, would break both. A suite that routers do not
+// select them by and routers send each other, and the algorithms that routers
+// use of each: a name that changed, or that stood for other algorithms, such as
+// after an update of crop, would break both. A suite that routers do not
 // support has no name, and the default is SolidV1.
 func TestSuites(t *testing.T) {
 	t.Parallel()
@@ -24,11 +25,14 @@ func TestSuites(t *testing.T) {
 	tests := []struct {
 		name string
 		want crop.Suite
-		ok   bool
+		// algorithms are the suite's key exchange, key maker, key pair and
+		// cipher types.
+		algorithms [4]string
+		ok         bool
 	}{
-		{name: classicV1, want: crop.ClassicV1, ok: true},
-		{name: liteV1, want: crop.LiteV1, ok: true},
-		{name: solidV1, want: crop.SolidV1, ok: true},
+		{name: classicV1, want: crop.ClassicV1, algorithms: [4]string{"X25519", "BLAKE3", "Ed25519", "ChaCha20-Poly1305"}, ok: true},
+		{name: liteV1, want: crop.LiteV1, algorithms: [4]string{"MLKEM768-X25519", "HKDF-SHA512", "MLDSA65-Ed25519-SHA512", "ChaCha20-Poly1305"}, ok: true},
+		{name: solidV1, want: crop.SolidV1, algorithms: [4]string{"MLKEM1024-P384", "HKDF-SHA512", "MLDSA87-ECDSA-P521-SHA512", "AES-256-GCM"}, ok: true},
 		{name: "solidv1"},
 		{name: "Default"},
 		{name: ""},
@@ -40,6 +44,15 @@ func TestSuites(t *testing.T) {
 			got, ok := GetSuite(tt.name)
 			if ok != tt.ok || got != tt.want {
 				t.Fatalf("GetSuite(%q) = %v, %t", tt.name, got, ok)
+			}
+			algorithms := [4]string{
+				got.KeyExchangeType().String(),
+				got.KeyMakerType().String(),
+				got.KeyPairType().String(),
+				got.CipherType().String(),
+			}
+			if algorithms != tt.algorithms {
+				t.Errorf("GetSuite(%q) has the algorithms %q, want %q", tt.name, algorithms, tt.algorithms)
 			}
 		})
 	}
@@ -117,7 +130,7 @@ func TestSuitesAllowed(t *testing.T) {
 		if err != nil {
 			t.Errorf("%s: key pair: %v", name, err)
 		}
-		_, err = crop.NewChallenge(suite.ChallengeType(), "test", "a", "b")
+		_, err = suite.NewKeyedChallenge(crop.NewSecret(32), crop.ChallengeContext{Purpose: "test", LocalID: "a", Order: crop.ProveFirst})
 		if err != nil {
 			t.Errorf("%s: challenge: %v", name, err)
 		}
