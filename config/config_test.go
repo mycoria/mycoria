@@ -188,3 +188,33 @@ func TestRouterSuiteSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestServiceURLProtocols checks that a service URL allows the protocols that
+// its scheme names, on its port, so that a service opens what it says to
+// other routers, and a udp service does not open TCP instead.
+func TestServiceURLProtocols(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		url  string
+		want []string
+	}{
+		{"tcp://:22", []string{"6-22"}},
+		{"udp://:53", []string{"17-53"}},
+		{"http://", []string{"6-80", "17-80"}},
+		{"https://:8443", []string{"6-8443", "17-8443"}},
+		{"icmp6:", []string{"58-0"}},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			t.Parallel()
+
+			got, _, err := getInfoFromURL(tc.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("policy keys %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
