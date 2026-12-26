@@ -255,8 +255,21 @@ func (h *HelloPingHandler) Send(dstIP netip.Addr) (notify <-chan struct{}, err e
 	return pingState.notify, nil
 }
 
-// Handle handles incoming ping frames.
+// errHelloNotSigned is returned for a hello that comes in a sealed frame.
+var errHelloNotSigned = errors.New("hello is not in a signed frame")
+
+// Handle handles incoming ping frames. It refuses a hello request or response
+// that does not come as a signed frame.RouterPing with errHelloNotSigned,
+// before it changes anything.
 func (h *HelloPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHeader, data []byte) error {
+	// Take hellos only in signed frames, as which routers send them: a hello
+	// replaces the keys, and can change their suite, so the other router's
+	// identity must sign it. A sealed frame shows only that its sender has the
+	// keys that the hello would replace.
+	if f.MessageType() != frame.RouterPing {
+		return fmt.Errorf("%w: %s", errHelloNotSigned, f.MessageType())
+	}
+
 	if hdr.FollowUp {
 		return h.handlePingHelloResponse(w, f, hdr, data)
 	}

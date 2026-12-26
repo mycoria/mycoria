@@ -750,6 +750,89 @@ func testSignedPingOfType(t *testing.T, from *Router, dst netip.Addr, pingType s
 	return f
 }
 
+// TestSealedHelloRefused checks that a router refuses a hello request and a
+// hello response in a sealed frame, which would replace the keys, and the
+// suite, that the routers have without a signature of the other router's
+// identity: the keys that seal the frame stay in use at both routers, and a
+// hello that waits for its response still takes the signed one.
+func TestSealedHelloRefused(t *testing.T) {
+	t.Parallel()
+
+	client, server := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, client, server)
+	clientIP, serverIP := client.instance.Identity().IP, server.instance.Identity().IP
+	clientKeys, serverKeys := testKeys(t, clientIP, serverIP)
+	client.instance.State().GetSession(serverIP).SetEncryptionSession(clientKeys)
+	server.instance.State().GetSession(clientIP).SetEncryptionSession(serverKeys)
+	w := testWorker(t)
+	var hello sendPingOpts
+	client.HelloPing.send = func(opts sendPingOpts) error {
+		hello = opts
+		return nil
+	}
+	server.HelloPing.send = func(sendPingOpts) error {
+		t.Error("sealed hello request answered")
+		return nil
+	}
+	_, err := client.HelloPing.Send(serverIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request HelloPingRequest
+	err = cbor.Unmarshal(hello.pingData, &request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, replyType, err := newTestServerSession().InitKeyServer(request.KeyExchanges, m.DefaultEncryptionSuites())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := cbor.Marshal(&HelloPingResponse{KeyExchange: reply, KeyExchangeType: replyType})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// deliver passes the hello ping with opts, sent as msgType, from a router
+	// to the other one.
+	deliver := func(from, to *Router, opts sendPingOpts, msgType frame.MessageType) error {
+		opts.msgType = msgType
+		f, err := from.pingFrame(opts, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return to.handleFrame(w, f)
+	}
+	responseOpts := sendPingOpts{dst: clientIP, pingID: hello.pingID, pingType: helloPingType, pingData: response, followUp: true}
+	err = deliver(client, server, hello, frame.RouterCtrl)
+	if !errors.Is(err, errHelloNotSigned) {
+		t.Errorf("sealed request: got %v, want %v", err, errHelloNotSigned)
+	}
+	err = deliver(server, client, responseOpts, frame.RouterCtrl)
+	if !errors.Is(err, errHelloNotSigned) {
+		t.Errorf("sealed response: got %v, want %v", err, errHelloNotSigned)
+	}
+
+	// An ack ping opens only under the keys from before the hellos.
+	for _, dir := range [][2]*Router{{client, server}, {server, client}} {
+		ack := sendPingOpts{dst: dir[1].instance.Identity().IP, pingType: ackPingType, pingData: ackPingData}
+		err = deliver(dir[0], dir[1], ack, frame.RouterCtrl)
+		if err != nil {
+			t.Errorf("ping under the keys from before the sealed hellos: %v", err)
+		}
+	}
+
+	if !client.HelloPing.pending(serverIP) {
+		t.Fatal("sealed response ended the hello")
+	}
+	err = deliver(server, client, responseOpts, frame.RouterPing)
+	if err != nil {
+		t.Fatalf("signed response after the sealed one: %v", err)
+	}
+	if client.HelloPing.pending(serverIP) {
+		t.Fatal("signed response did not complete the hello")
+	}
+}
+
 // TestHelloHoldsBothRouters checks that a hello holds the other router on
 // both sides for as long as unused keys stay, also on the server, whose keys
 // the key exchange sets up in place; without the hold, the server would drop
