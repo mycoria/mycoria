@@ -98,6 +98,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   challenges and hashes come from `github.com/mycoria/crop`. Never implement a primitive, and
   don't call a primitive that crop offers directly from `crypto/*` or `golang.org/x/crypto`
   in new code. The direct uses that predate this rule move to crop when their code changes.
+  In non-test code, `TestCryptoImports` refuses `math/rand` and every cryptography package
+  that it knows but those of `allowedCryptoImports` in `crypto_test.go`.
 - **Fail closed on untrusted input.** Anything that comes from another node, a peer, a local
   program, a website or a file — frames, pings, announcements and their attachments, peering
   messages, DNS queries, HTTP requests, the config file, stored state — is validated before
@@ -158,6 +160,8 @@ Other nodes run older releases, and routers keep their config and state across u
   - a new version of a wire format, and ending the transition from an old one;
   - the crop suites and algorithms that Mycoria uses and allows;
   - the `go` line in `go.mod`, and `new-from-rev` in `.golangci.yml`;
+  - loosening a check in `crypto_test.go`: a new entry in `allowedCryptoImports`, or one less
+    in another of its lists;
   - committed Claude Code configuration other than skills: `.mcp.json`, every file under
     `.claude/` outside `.claude/skills/`, such as `settings.json` or a subagent in
     `.claude/agents/`, and `hooks` in a skill. Their permissions, hooks and servers apply to
