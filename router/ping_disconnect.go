@@ -36,9 +36,10 @@ const (
 
 	// linkLossDelay is how long a link has been down when this router tells
 	// the others, so that a link that comes back soon costs no routes, and
-	// the least time between two such reports. It is longer than
-	// disconnectForwardInterval, so that a report that takes a few seconds
-	// less to arrive than the one before is still forwarded.
+	// the least time between two such reports. The router that dialled a lost
+	// link dials it again at once and every 4 seconds; see peering.redialLost.
+	// It is longer than disconnectForwardInterval, so that a report that takes
+	// a few seconds less to arrive than the one before is still forwarded.
 	//
 	// A known limit: a link that was down for longer brings back at once only
 	// the routes to the two routers that it links, which announce themselves on
