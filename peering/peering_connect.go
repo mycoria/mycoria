@@ -214,100 +214,9 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 		connected[peeringURL] = newLink.Peer()
 	}
 
-	// Connect to the two nearest routers in the address space.
+	// Connect to the nearest routers in the address space.
 	if p.instance.Config().Router.AutoConnect || p.instance.Config().Router.MinAutoConnect != 0 {
-		minConnect := p.instance.Config().Router.MinAutoConnect
-		switch {
-		case minConnect <= 0:
-			minConnect = 2
-		case minConnect < 1:
-			minConnect = 1
-		case minConnect > 25:
-			minConnect = 25
-		}
-
-		nearest, err := p.instance.State().QueryNearestRouters(p.instance.Identity().IP, 100)
-		if err != nil {
-			w.Warn(
-				"failed to query nearest routers",
-				"err", err,
-			)
-		} else {
-			var connectedCnt int
-
-		connectToNearest:
-			for _, near := range nearest {
-				// Connect to nearest reachable routers.
-				if connectedCnt >= minConnect {
-					break
-				}
-
-				// Check if we are already connected.
-				if p.GetLink(near.Address.IP) != nil {
-					// Aleady connected!
-					connectedCnt++
-					continue connectToNearest
-				}
-
-				// Check if we are already connected to a peer with any of the advertised IANA IPs.
-				for _, iana := range near.PublicInfo.IANA {
-					if p.GetLinkByRemoteHost(iana) != nil {
-						// Aleady connected to this host, but to another router.
-						// This is common when a Mycoria router changes ID.
-						continue connectToNearest
-					}
-				}
-
-				// Attempt to connect.
-				for _, listener := range near.PublicInfo.Listeners {
-					u, err := m.ParsePeeringURL(listener)
-					if err != nil {
-						w.Warn(
-							"invalid listener",
-							"router", near.Address.IP,
-							"value", listener,
-							"err", err,
-						)
-						continue connectToNearest
-					}
-
-					// Try to connect on all available Domains/IPs.
-					for _, iana := range near.PublicInfo.IANA {
-						u.Domain = iana
-						if p.redials(u) {
-							continue
-						}
-						p.redialLost(w)
-						if p.GetLink(near.Address.IP) != nil {
-							// The lost link to this router is back.
-							connectedCnt++
-							continue connectToNearest
-						}
-						_, err = p.PeerWith(u, netip.Addr{})
-						if err == nil {
-							// Connected!
-							connectedCnt++
-							continue connectToNearest
-						}
-
-						// Log error according to source.
-						logLevel := setupErrorLevel(err)
-						var opError *net.OpError
-						if errors.As(err, &opError) {
-							// Log network errors only on debug, as they are common.
-							logLevel = slog.LevelDebug
-						}
-						w.Log(
-							logLevel,
-							"failed to auto connect",
-							"router", near.Address.IP,
-							"peeringURL", u.String(),
-							"err", err,
-						)
-					}
-				}
-			}
-		}
+		p.connectNearest(w)
 	}
 
 	// Bootstrap if we have no link.
@@ -346,6 +255,103 @@ func (p *Peering) checkConnect(w *mgr.WorkerCtx, connected map[string]netip.Addr
 
 			// Bootstrapping with one router is enough.
 			return
+		}
+	}
+}
+
+// connectNearest dials the nearest routers in the address space that this
+// router has no link to, until it is linked to as many of them as configured.
+func (p *Peering) connectNearest(w *mgr.WorkerCtx) {
+	minConnect := p.instance.Config().Router.MinAutoConnect
+	switch {
+	case minConnect <= 0:
+		minConnect = 2
+	case minConnect < 1:
+		minConnect = 1
+	case minConnect > 25:
+		minConnect = 25
+	}
+
+	nearest, err := p.instance.State().QueryNearestRouters(p.instance.Identity().IP, 100)
+	if err != nil {
+		w.Warn(
+			"failed to query nearest routers",
+			"err", err,
+		)
+		return
+	}
+
+	var connectedCnt int
+
+connectToNearest:
+	for _, near := range nearest {
+		// Connect to nearest reachable routers.
+		if connectedCnt >= minConnect {
+			break
+		}
+
+		// Check if we are already connected.
+		if p.GetLink(near.Address.IP) != nil {
+			// Aleady connected!
+			connectedCnt++
+			continue connectToNearest
+		}
+
+		// Check if we are already connected to a peer with any of the advertised IANA IPs.
+		for _, iana := range near.PublicInfo.IANA {
+			if p.GetLinkByRemoteHost(iana) != nil {
+				// Aleady connected to this host, but to another router.
+				// This is common when a Mycoria router changes ID.
+				continue connectToNearest
+			}
+		}
+
+		// Attempt to connect.
+		for _, listener := range near.PublicInfo.Listeners {
+			u, err := m.ParsePeeringURL(listener)
+			if err != nil {
+				w.Warn(
+					"invalid listener",
+					"router", near.Address.IP,
+					"value", listener,
+					"err", err,
+				)
+				continue connectToNearest
+			}
+
+			// Try to connect on all available Domains/IPs.
+			for _, iana := range near.PublicInfo.IANA {
+				u.Domain = iana
+				if p.redials(u) {
+					continue
+				}
+				p.redialLost(w)
+				if p.GetLink(near.Address.IP) != nil {
+					// The lost link to this router is back.
+					connectedCnt++
+					continue connectToNearest
+				}
+				_, err = p.PeerWith(u, netip.Addr{})
+				if err == nil {
+					// Connected!
+					connectedCnt++
+					continue connectToNearest
+				}
+
+				// Log error according to source.
+				logLevel := setupErrorLevel(err)
+				if _, ok := errors.AsType[*net.OpError](err); ok {
+					// Log network errors only on debug, as they are common.
+					logLevel = slog.LevelDebug
+				}
+				w.Log(
+					logLevel,
+					"failed to auto connect",
+					"router", near.Address.IP,
+					"peeringURL", u.String(),
+					"err", err,
+				)
+			}
 		}
 	}
 }
