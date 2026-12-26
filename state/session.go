@@ -114,9 +114,11 @@ func (s *Session) Signing() *SigningSession {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// Create a new signing session, if it does not exist yet. The key of a
-	// router that the state restored from storage may not load, as storage
-	// keeps routers whose keys crop refuses; the session then verifies nothing.
+	// Create a new signing session, if it does not exist yet. The key loads:
+	// every router's address is verified, which loads its key, before the
+	// router enters the table, also when the state restores it from storage
+	// (see State.load). Should it fail all the same, the session verifies
+	// nothing.
 	if s.signing == nil {
 		remoteKey, err := s.address.Key()
 		if err != nil {

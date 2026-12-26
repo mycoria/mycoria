@@ -256,8 +256,9 @@ func TestStartHandshake(t *testing.T) {
 // at step 2 proved that it takes part in the handshake, so that a relayed
 // peering request reserves nothing; that frames of a second handshake with a
 // reserved router are refused, at step 1 and step 2, before their signature is
-// checked, so that they leave the router's replay time alone, which the next
-// frames of the handshake in progress are checked against; and that a
+// checked, which costs much for post-quantum identities, and leave the
+// router's replay time alone, which the next frames of the handshake in
+// progress are checked against; and that a
 // response from a linked router is refused only after its signature is
 // checked, so that the refusal names an authenticated router, and before the
 // server's key exchange, so that it leaves the session keys alone.

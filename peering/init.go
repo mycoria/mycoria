@@ -323,22 +323,21 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 		return nil, ErrHandshakeInProgress
 	}
 
+	// Check the request's signature with the address's key, which is the key
+	// of the router's session too, before anything changes state, so that a
+	// request that does not come from the router, which any node can make up
+	// from the router's public address, changes none.
+	err = in.Verify(remoteKey)
+	if err != nil {
+		return nil, fmt.Errorf("integrity violated: %w", err)
+	}
+
 	// Get session and add router if necessary.
 	session := state.peering.instance.State().GetSession(remoteAddr.IP)
-	verified := false
 	if session == nil {
-		// Check the request's signature with the address's key, and its
-		// signed time, before adding the router, so that a request that does
-		// not come from the router, which any node can make up from the
-		// router's public address, and a replay of an old request of the
-		// router change no state. The time is checked again below, with the
-		// session; the signature is not, as the session's key is the
-		// address's.
-		err = in.Verify(remoteKey)
-		if err != nil {
-			return nil, fmt.Errorf("integrity violated: %w", err)
-		}
-		verified = true
+		// Check the request's signed time before adding the router, so that a
+		// replay of an old request of the router adds no router. The time is
+		// checked again below, with the session.
 		err = state.peering.instance.State().CheckNewRouterTime(remoteAddr.IP, in.SequenceTime())
 		if err != nil {
 			return nil, fmt.Errorf("request from new router: %w", err)
@@ -358,25 +357,14 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	}
 	state.session = session
 
-	// Check the signature, and the signed time against the router's latest
-	// one, without recording it: anyone can relay a request that the router
-	// sent elsewhere, whose time would otherwise make this router refuse the
+	// Check the signed time against the router's latest one, without
+	// recording it: anyone can relay a request that the router sent
+	// elsewhere, whose time would otherwise make this router refuse the
 	// router's frames dated before it, as those on their way. The response
 	// at step 2, which the router signs for this handshake, records its
 	// time. A replay of the request passes this step again, which costs this
 	// router a signature, as a fresh request does: the setup limits bound
-	// both. Verify a new router's signature once, as it costs much for
-	// post-quantum identities.
-	if !verified {
-		key, err := session.Signing().RemoteKey()
-		if err != nil {
-			return nil, fmt.Errorf("integrity violated: %w", err)
-		}
-		err = in.Verify(key)
-		if err != nil {
-			return nil, fmt.Errorf("integrity violated: verify: %w", err)
-		}
-	}
+	// both.
 	err = session.PeekSignedTime(in.SequenceTime())
 	if err != nil {
 		return nil, fmt.Errorf("integrity violated: %w", err)

@@ -409,35 +409,54 @@ func TestPeeringResponseKnownAnswer(t *testing.T) {
 	}
 }
 
-// TestPeeringRequestWithBadSignature checks that a peering request from a
-// router that the receiver does not know, with a valid address but a
-// signature that fails, is refused and leaves the router out of the table, as
-// any node can make up such a request from the router's public address.
+// TestPeeringRequestWithBadSignature checks that a peering request with a
+// valid address but a signature that fails is refused, from a router that the
+// receiver knows, whose session it leaves alone, such as its TUN MTU, and from
+// one that it does not, which it leaves out of the table, as any node can make
+// up such a request from the router's public address.
 func TestPeeringRequestWithBadSignature(t *testing.T) {
 	t.Parallel()
 
-	newPeering := func() *Peering {
-		return New(getTestInstance(t, config.MakeTestConfig(config.Store{
-			Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
-		})), nil)
-	}
-	sender, receiver := newPeering(), newPeering()
-	_, request, err := sender.createPeeringRequest(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateR, _, err := receiver.createPeeringRequest(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Signature()[0] ^= 1
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprintf("known %v", known), func(t *testing.T) {
+			t.Parallel()
 
-	_, err = stateR.handle(request)
-	if err == nil {
-		t.Fatal("peering request with a bad signature taken")
-	}
-	if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
-		t.Fatal("router of a request with a bad signature got into the table")
+			newPeering := func() *Peering {
+				return New(getTestInstance(t, config.MakeTestConfig(config.Store{
+					Router: config.Router{Universe: testUniverse, UniverseSecret: testUniverseSecret},
+				})), nil)
+			}
+			sender, receiver := newPeering(), newPeering()
+			if known {
+				err := receiver.instance.State().AddRouter(&sender.instance.Identity().PublicAddress, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, request, err := sender.createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateR, _, err := receiver.createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Signature()[0] ^= 1
+
+			_, err = stateR.handle(request)
+			if err == nil {
+				t.Fatal("peering request with a bad signature taken")
+			}
+			session := receiver.instance.State().GetSession(sender.instance.Identity().IP)
+			switch {
+			case !known && session != nil:
+				t.Fatal("router of a request with a bad signature got into the table")
+			case known && session == nil:
+				t.Fatal("known router left the table")
+			case known && session.TunMTU() != 0:
+				t.Fatalf("request with a bad signature set the TUN MTU to %d", session.TunMTU())
+			}
+		})
 	}
 }
 
