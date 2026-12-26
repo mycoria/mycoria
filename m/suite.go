@@ -20,9 +20,11 @@ const (
 
 // suites holds the crop suites that routers support, by the name that the
 // config selects them by: the name of the crop variable. Routers send it to
-// each other as the suite's key exchange type. A suite's algorithms never
-// change, as a new set of algorithms is a new suite, so its name stands for
-// them. crop's suites are package variables, which nothing may assign to.
+// each other as the suite's key exchange type. It stands for the suite's key
+// exchange, key maker, key pair and cipher types, so those must be the same in
+// every release of crop, which TestSuites checks. Routers use no other
+// algorithm of a suite. crop's suites are package variables, which nothing may
+// assign to.
 var suites = map[string]crop.Suite{
 	LegacySuite: crop.ClassicV1,
 	"LiteV1":    crop.LiteV1,

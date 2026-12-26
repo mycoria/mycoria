@@ -454,7 +454,7 @@ trusted sources, not every one:
 The rows were last checked against these releases. `/update-deps` raises crop's once every row
 holds for the new release, and a change of the `go` line calls for the same check:
 
-- crop v0.5.1;
+- crop v0.6.0;
 - Go 1.27.5.
 
 | Call site | Callee | Purpose | Input | Checked |
@@ -485,7 +485,7 @@ holds for the new release, and a change of the `go` line calls for the same chec
 | `m/port.go` `GetRandomPrivatePort` | `crypto/rand.Int`, `crypto/rand.Reader` | random private port | local | constant maximum above 0 |
 | `m/suite.go` `SuiteOfKeyPairType` | `crop.Suite.KeyPairType` | suite of a key pair type | peer, storage | exact |
 | `m/suite.go` `init` | `crop.AddAllowedSuites` | allow the three suites | local | panics on an error, which only an unknown suite gives |
-| `m/suite.go` `suites` | `crop.ClassicV1`, `crop.LiteV1`, `crop.SolidV1` | supported suites by name | local | package variables of crop, which nothing assigns to |
+| `m/suite.go` `suites` | `crop.ClassicV1`, `crop.LiteV1`, `crop.SolidV1` | supported suites by name | local | package variables of crop, which nothing assigns to; `TestSuites` pins the algorithms that routers use |
 | `m/switch_label.go` `GetRandomSwitchLabel` | `crypto/rand.Read` | random switch label | local | never fails; callers check that the label is free |
 | `peering/init.go` `Peering.createPeeringRequest` | `crypto/rand.Read` | 32-byte challenge of a handshake | local | never fails; new for each connection |
 | `peering/init.go` `handshakeHash` | `crop.Hash.New`, `crop.NewValueHasher`, `crop.ValueHasher.Add`, `crop.ValueHasher.AddString`, `crop.ValueHasher.AddUint`, `crop.ValueHasher.Sum` | hash of a handshake, which both acks sign | peer, local | constant hash name; label first, then every field with its length; summed once |
