@@ -214,8 +214,7 @@ Other nodes run older releases, and routers keep their config and state across u
   Its test's doc comment says so, e.g. "The steps run in order on one session." Tests need
   no root, no network and no TUN device: peering tests connect through pipes
   (`NewConnectedPipeStacks`).
-- New tests use only the standard library's `testing` package; the older tests that use
-  testify's `assert` move to it when they change.
+- Tests use only the standard library's `testing` package, not an assertion library.
 - A test's doc comment states the invariant it guards and the failure it prevents, in the
   present tense — not the story of the bug that led to it.
 - New code that parses input from other nodes gets a fuzz target; a crash saves its input

@@ -2,146 +2,81 @@ package m
 
 import (
 	"testing"
-
-	"github.com/stretchr/testify/assert"
 )
 
-func parseT(t *testing.T, definition string) *PeeringURL {
-	t.Helper()
-
-	tr, err := ParsePeeringURL(definition)
-	if err != nil {
-		t.Fatal(err)
-		return nil
-	}
-	return tr
-}
-
-func parseTError(definition string) error {
-	_, err := ParsePeeringURL(definition)
-	return err
-}
-
+// TestPeeringURLParsing checks that peering URLs parse into their parts, with
+// the path escaped, that they format back into their canonical form, and that
+// a URL without a port, or with one outside 1-65535, is refused.
 func TestPeeringURLParsing(t *testing.T) {
 	t.Parallel()
 
-	// test parsing
+	const (
+		smtp    = "smtp"
+		http    = "http"
+		example = "example.com"
+	)
 
-	assert.Equal(t, &PeeringURL{
-		Protocol: "tcp",
-		Port:     47369,
-	}, parseT(t, "tcp:47369"), "should match")
+	for _, test := range []struct {
+		url       string
+		want      PeeringURL
+		formatted string // Empty: the URL itself.
+	}{
+		{url: "tcp:47369", want: PeeringURL{Protocol: "tcp", Port: 47369}},
+		{url: "mycoria:47369", want: PeeringURL{Protocol: "mycoria", Port: 47369}},
+		{url: "smtp:25", want: PeeringURL{Protocol: smtp, Port: 25}},
+		{url: "smtp://:25", want: PeeringURL{Protocol: smtp, Port: 25}, formatted: "smtp:25"},
+		{url: "smtp:587", want: PeeringURL{Protocol: smtp, Port: 587}},
+		{url: "imap:143", want: PeeringURL{Protocol: "imap", Port: 143}},
+		{url: "http:80", want: PeeringURL{Protocol: http, Port: 80}},
+		{url: "http://example.com:80", want: PeeringURL{Protocol: http, Domain: example, Port: 80}},
+		{url: "https:443", want: PeeringURL{Protocol: "https", Port: 443}},
+		{url: "ws:80", want: PeeringURL{Protocol: "ws", Port: 80}},
+		{
+			url:  "wss://example.com:443/mycoria",
+			want: PeeringURL{Protocol: "wss", Domain: example, Port: 443, Path: "/mycoria"},
+		},
+		{
+			url:       "http://example.com:80/test test",
+			want:      PeeringURL{Protocol: http, Domain: example, Port: 80, Path: "/test%20test"},
+			formatted: "http://example.com:80/test%20test",
+		},
+		{
+			url:  "http://example.com:80/test%20test",
+			want: PeeringURL{Protocol: http, Domain: example, Port: 80, Path: "/test%20test"},
+		},
+		{
+			url:  "http://example.com:80/test?key=value",
+			want: PeeringURL{Protocol: http, Domain: example, Port: 80, Path: "/test?key=value"},
+		},
+	} {
+		t.Run(test.url, func(t *testing.T) {
+			t.Parallel()
 
-	assert.Equal(t, &PeeringURL{
-		Protocol: "smtp",
-		Port:     25,
-	}, parseT(t, "smtp:25"), "should match")
+			got, err := ParsePeeringURL(test.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *got != test.want {
+				t.Errorf("parsed %+v, want %+v", *got, test.want)
+			}
+			wantFormatted := test.formatted
+			if wantFormatted == "" {
+				wantFormatted = test.url
+			}
+			if formatted := got.String(); formatted != wantFormatted {
+				t.Errorf("formatted %q, want %q", formatted, wantFormatted)
+			}
+		})
+	}
 
-	assert.Equal(t, &PeeringURL{
-		Protocol: "smtp",
-		Port:     25,
-	}, parseT(t, "smtp://:25"), "should match")
+	for _, url := range []string{"tcp", "tcp:", "tcp:0", "tcp:65536"} {
+		t.Run("refuse "+url, func(t *testing.T) {
+			t.Parallel()
 
-	assert.Equal(t, &PeeringURL{
-		Protocol: "smtp",
-		Port:     587,
-	}, parseT(t, "smtp:587"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "imap",
-		Port:     143,
-	}, parseT(t, "imap:143"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "http",
-		Port:     80,
-	}, parseT(t, "http:80"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "http",
-		Domain:   "example.com",
-		Port:     80,
-	}, parseT(t, "http://example.com:80"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "https",
-		Port:     443,
-	}, parseT(t, "https:443"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "ws",
-		Port:     80,
-	}, parseT(t, "ws:80"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "wss",
-		Domain:   "example.com",
-		Port:     443,
-		Path:     "/mycoria",
-	}, parseT(t, "wss://example.com:443/mycoria"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "http",
-		Domain:   "example.com",
-		Port:     80,
-	}, parseT(t, "http://example.com:80"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "http",
-		Domain:   "example.com",
-		Port:     80,
-		Path:     "/test%20test",
-	}, parseT(t, "http://example.com:80/test test"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "http",
-		Domain:   "example.com",
-		Port:     80,
-		Path:     "/test%20test",
-	}, parseT(t, "http://example.com:80/test%20test"), "should match")
-
-	assert.Equal(t, &PeeringURL{
-		Protocol: "http",
-		Domain:   "example.com",
-		Port:     80,
-		Path:     "/test?key=value",
-	}, parseT(t, "http://example.com:80/test?key=value"), "should match")
-
-	// test parsing and formatting
-
-	assert.Equal(t, "mycoria:47369",
-		parseT(t, "mycoria:47369").String(), "should match")
-	assert.Equal(t, "smtp:25",
-		parseT(t, "smtp:25").String(), "should match")
-	assert.Equal(t, "smtp:25",
-		parseT(t, "smtp://:25").String(), "should match")
-	assert.Equal(t, "smtp:587",
-		parseT(t, "smtp:587").String(), "should match")
-	assert.Equal(t, "imap:143",
-		parseT(t, "imap:143").String(), "should match")
-	assert.Equal(t, "http:80",
-		parseT(t, "http:80").String(), "should match")
-	assert.Equal(t, "http://example.com:80",
-		parseT(t, "http://example.com:80").String(), "should match")
-	assert.Equal(t, "https:443",
-		parseT(t, "https:443").String(), "should match")
-	assert.Equal(t, "ws:80",
-		parseT(t, "ws:80").String(), "should match")
-	assert.Equal(t, "wss://example.com:443/mycoria",
-		parseT(t, "wss://example.com:443/mycoria").String(), "should match")
-	assert.Equal(t, "http://example.com:80",
-		parseT(t, "http://example.com:80").String(), "should match")
-	assert.Equal(t, "http://example.com:80/test%20test",
-		parseT(t, "http://example.com:80/test test").String(), "should match")
-	assert.Equal(t, "http://example.com:80/test%20test",
-		parseT(t, "http://example.com:80/test%20test").String(), "should match")
-	assert.Equal(t, "http://example.com:80/test?key=value",
-		parseT(t, "http://example.com:80/test?key=value").String(), "should match")
-
-	// test invalid
-
-	assert.NotEqual(t, parseTError("tcp"), nil, "should fail")
-	assert.NotEqual(t, parseTError("tcp:"), nil, "should fail")
-	assert.NotEqual(t, parseTError("tcp:0"), nil, "should fail")
-	assert.NotEqual(t, parseTError("tcp:65536"), nil, "should fail")
+			_, err := ParsePeeringURL(url)
+			if err == nil {
+				t.Error("parsed")
+			}
+		})
+	}
 }
