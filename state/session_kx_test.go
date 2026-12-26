@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mycoria/crop"
@@ -498,6 +499,374 @@ func TestInitCleanupServer(t *testing.T) {
 			checkSessionCiphers(t, client, server)
 		})
 	}
+}
+
+// TestInitKeyServerDeferred checks that a server's deferred key exchange keeps
+// the ciphers that the session has, and that no link session is derived from it,
+// until InitKeyServerInstall makes the ciphers from it; and that install fails
+// once InitCleanup dropped the exchange, once a hello's key exchange replaced
+// it, and without one, leaving the ciphers that both routers have, so that a
+// handshake that the client gave up leaves the routers on matching keys.
+func TestInitKeyServerDeferred(t *testing.T) {
+	t.Parallel()
+
+	// deferred returns a client and a server with matching keys, and a second
+	// key exchange that the server completed deferred, with its reply.
+	deferred := func(t *testing.T) (client, server *EncryptionSession, reply []byte, replyType string) {
+		t.Helper()
+
+		client, server = newSessionPair()
+		err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.InitCleanup()
+		server.InitCleanup()
+		offers, err := client.InitKeyClientStart([]string{m.DefaultSuite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prio, regular := server.prio, server.regular
+		reply, replyType, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if server.prio != prio || server.regular != regular {
+			t.Fatal("deferred key exchange replaced the ciphers")
+		}
+		return client, server, reply, replyType
+	}
+
+	t.Run("install", func(t *testing.T) {
+		t.Parallel()
+
+		client, server, reply, replyType := deferred(t)
+		_, err := server.DeriveSessionFromKX(linkFrames)
+		if err == nil {
+			t.Fatal("derived a session from a deferred key exchange")
+		}
+		prio := server.prio
+		err = server.InitKeyServerInstall()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if server.prio == prio {
+			t.Fatal("install kept the old ciphers")
+		}
+		err = client.InitKeyClientComplete(reply, replyType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSessionCiphers(t, client, server)
+	})
+
+	t.Run("cleanup before install", func(t *testing.T) {
+		t.Parallel()
+
+		client, server, _, _ := deferred(t)
+		server.InitCleanup()
+		err := server.InitKeyServerInstall()
+		if err == nil {
+			t.Fatal("installed a key exchange that InitCleanup dropped")
+		}
+		client.InitKeyClientCancel()
+		checkSessionCiphers(t, client, server)
+	})
+
+	t.Run("replaced by a hello", func(t *testing.T) {
+		t.Parallel()
+
+		_, server, _, _ := deferred(t)
+		hello := sessionOfA()
+		err := runKeyExchange(t, hello, server, m.DefaultSuite, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = server.InitKeyServerInstall()
+		if err == nil {
+			t.Fatal("installed a key exchange that a hello replaced")
+		}
+		checkSessionCiphers(t, hello, server)
+	})
+
+	t.Run("none deferred", func(t *testing.T) {
+		t.Parallel()
+
+		client, server := newSessionPair()
+		err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = server.InitKeyServerInstall()
+		if err == nil {
+			t.Fatal("installed without a deferred key exchange")
+		}
+		checkSessionCiphers(t, client, server)
+	})
+}
+
+// deferredTestExchange returns a client and a server, with matching keys if
+// introduced is true, and a second key exchange of the suite that the server
+// completed deferred, with its reply.
+func deferredTestExchange(t *testing.T, suite string, introduced bool) (client, server *EncryptionSession, reply []byte, replyType string) {
+	t.Helper()
+
+	client, server = newSessionPair()
+	if introduced {
+		err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.InitCleanup()
+		server.InitCleanup()
+		checkSessionCiphers(t, client, server)
+	}
+	offers, err := client.InitKeyClientStart([]string{suite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, replyType, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client, server, reply, replyType
+}
+
+// openInPlace opens the message in place, as frames do, and checks its
+// plaintext. A cipher that fails to open a message in place clears it.
+func openInPlace(s *EncryptionSession, prio bool, sealed []byte) error {
+	n := len(sealed)
+	plaintext, err := s.Open(prio, sealed[crop.SessionSeqSize:crop.SessionSeqSize:n], sealed, testAdditionalData)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(plaintext, testData) || &plaintext[0] != &sealed[crop.SessionSeqSize] {
+		return fmt.Errorf("opened %q, not in place", plaintext)
+	}
+	return nil
+}
+
+// TestFrameConfirmsDeferredKeys checks that a server switches to the keys of a
+// deferred key exchange with the first frame from the client that opens under
+// them, for each class and suite, also when the handshake failed at the server
+// before the client's ack, and when the server had no keys before: the client
+// has given up its keys from before by then. The switch burns the old keys,
+// keeps the replay check of the new ones, and leaves InitKeyServerInstall and
+// the link's session to a handshake that goes on.
+func TestFrameConfirmsDeferredKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, suite := range m.DefaultEncryptionSuites() {
+		for _, prio := range []bool{true, false} {
+			for _, introduced := range []bool{true, false} {
+				for _, failed := range []bool{true, false} {
+					t.Run(fmt.Sprintf("%s prio %v introduced %v failed %v", suite, prio, introduced, failed), func(t *testing.T) {
+						t.Parallel()
+
+						client, server, reply, replyType := deferredTestExchange(t, suite, introduced)
+						if server.IsSetUp() != introduced {
+							t.Fatal("deferred key exchange set up the keys")
+						}
+						old := server.prio
+						err := client.InitKeyClientComplete(reply, replyType)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if failed {
+							server.InitCleanup()
+						}
+
+						sealed := sealTestMessage(t, client, prio)
+						replay := bytes.Clone(sealed)
+						err = openInPlace(server, prio, sealed)
+						if err != nil {
+							t.Fatalf("frame under the new keys: %v", err)
+						}
+						if server.prio == old || server.unconfirmed != nil || server.Suite() != suite {
+							t.Fatal("server did not switch to the new keys")
+						}
+						if introduced {
+							_, _, err = old.cipher.Seal(nil, testData, nil)
+							if !errors.Is(err, crop.ErrBurned) {
+								t.Errorf("old cipher still seals: %v", err)
+							}
+						}
+						err = openInPlace(server, prio, replay)
+						if err == nil {
+							t.Error("the frame that confirmed the keys opened again")
+						}
+						checkSessionCiphers(t, client, server)
+
+						err = server.InitKeyServerInstall()
+						if (err != nil) != failed {
+							t.Fatalf("install after the switch: %v", err)
+						}
+						if failed {
+							return
+						}
+						clientLink, err := client.DeriveSessionFromKX(linkFrames)
+						if err != nil {
+							t.Fatal(err)
+						}
+						serverLink, err := server.DeriveSessionFromKX(linkFrames)
+						if err != nil {
+							t.Fatal(err)
+						}
+						checkSessionCiphers(t, clientLink, serverLink)
+						checkSessionCiphers(t, client, server)
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestDeferredKeysUnconfirmed checks what does not switch a server to the keys
+// of a deferred key exchange: frames under the keys from before, which it
+// still opens, as those of a client that gave up the exchange; and forged
+// ones, which it refuses as without the exchange, so that no one but the
+// client can make it give up its keys. A key exchange that completes later,
+// and Burn, drop the unconfirmed keys, and so does a frame under the old ones
+// later than unconfirmedKeysTime after the exchange.
+func TestDeferredKeysUnconfirmed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("client gave up", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			client, server, _, _ := deferredTestExchange(t, m.DefaultSuite, true)
+			client.InitKeyClientCancel()
+			server.InitCleanup()
+			old, unconfirmed := server.prio, server.unconfirmed
+			for _, prio := range []bool{true, false} {
+				err := openInPlace(server, prio, sealTestMessage(t, client, prio))
+				if err != nil {
+					t.Fatalf("frame under the old keys: %v", err)
+				}
+			}
+			time.Sleep(unconfirmedKeysTime)
+			checkSessionCiphers(t, client, server)
+			if server.prio != old || server.unconfirmed == nil {
+				t.Fatal("frames under the old keys changed the keys")
+			}
+			time.Sleep(time.Nanosecond)
+			checkSessionCiphers(t, client, server)
+			if server.prio != old || server.unconfirmed != nil {
+				t.Error("unconfirmed keys kept after unconfirmedKeysTime")
+			}
+			_, _, err := unconfirmed.regular.cipher.Seal(nil, testData, nil)
+			if !errors.Is(err, crop.ErrBurned) {
+				t.Errorf("dropped cipher still seals: %v", err)
+			}
+		})
+	})
+
+	t.Run("forged frame", func(t *testing.T) {
+		t.Parallel()
+
+		for _, introduced := range []bool{true, false} {
+			client, server, reply, replyType := deferredTestExchange(t, m.DefaultSuite, introduced)
+			err := client.InitKeyClientComplete(reply, replyType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, unconfirmed := server.prio, server.unconfirmed
+			forged := sealTestMessage(t, client, false)
+			forged[len(forged)-1] ^= 1
+			err = openInPlace(server, false, forged)
+			if err == nil || errors.Is(err, ErrEncryptionNotSetUp) == introduced {
+				t.Errorf("introduced %v: forged frame: got %v", introduced, err)
+			}
+			if server.prio != old || server.unconfirmed != unconfirmed {
+				t.Errorf("introduced %v: forged frame changed the keys", introduced)
+			}
+			err = openInPlace(server, false, sealTestMessage(t, client, false))
+			if err != nil {
+				t.Errorf("introduced %v: frame after a forged one: %v", introduced, err)
+			}
+		}
+	})
+
+	for name, drop := range map[string]func(t *testing.T, server *EncryptionSession){
+		"later key exchange": func(t *testing.T, server *EncryptionSession) {
+			t.Helper()
+			err := runKeyExchange(t, sessionOfA(), server, m.DefaultSuite, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		},
+		"later deferred key exchange": func(t *testing.T, server *EncryptionSession) {
+			t.Helper()
+			offers, err := sessionOfA().InitKeyClientStart([]string{m.DefaultSuite})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+			if err != nil {
+				t.Fatal(err)
+			}
+		},
+		"burn": func(_ *testing.T, server *EncryptionSession) { server.Burn() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server, reply, replyType := deferredTestExchange(t, m.DefaultSuite, true)
+			err := client.InitKeyClientComplete(reply, replyType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unconfirmed := server.unconfirmed
+			drop(t, server)
+			if server.unconfirmed == unconfirmed {
+				t.Error("unconfirmed keys kept")
+			}
+			_, _, err = unconfirmed.prio.cipher.Seal(nil, testData, nil)
+			if !errors.Is(err, crop.ErrBurned) {
+				t.Errorf("dropped cipher still seals: %v", err)
+			}
+			err = openInPlace(server, false, sealTestMessage(t, client, false))
+			if err == nil {
+				t.Error("frame under dropped keys opened")
+			}
+		})
+	}
+}
+
+// TestDeferredKeysConcurrent checks, also under the race detector, that every
+// frame of a client opens when the server's workers open them at the same time
+// as the client's ack arrives, whichever of them switches the keys.
+func TestDeferredKeysConcurrent(t *testing.T) {
+	t.Parallel()
+
+	client, server, reply, replyType := deferredTestExchange(t, m.DefaultSuite, true)
+	err := client.InitKeyClientComplete(reply, replyType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fewer frames than may arrive out of order.
+	sealed := make([][]byte, 50)
+	for i := range sealed {
+		sealed[i] = sealTestMessage(t, client, false)
+	}
+	var workers sync.WaitGroup
+	for i := range sealed {
+		workers.Go(func() {
+			err := openInPlace(server, false, sealed[i])
+			if err != nil {
+				t.Errorf("frame %d: %v", i, err)
+			}
+		})
+	}
+	workers.Go(func() {
+		err := server.InitKeyServerInstall()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	workers.Wait()
+	checkSessionCiphers(t, client, server)
 }
 
 // TestInitKeyClientCancel checks that a canceled key exchange holds no key and

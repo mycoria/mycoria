@@ -128,6 +128,12 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 // as the response can set them up after Unseal and end the hello before the
 // check. If the response is lost, this router drops the frames until the
 // hello times out, as it cannot send to the router before then either.
+//
+// A known limit: the keys of a peering handshake that failed at its last
+// message do not count, as the router may not have them; see
+// state.EncryptionSession.InitKeyServerDeferred. If it does, a forged frame in
+// its name that arrives before its own first one makes it drop them, and the
+// next frame between the routers sets up new ones.
 func (r *Router) answerMissingKeys(w *mgr.WorkerCtx, src netip.Addr, session *state.Session) error {
 	if r.HelloPing.pending(src) || session.Encryption().IsSetUp() {
 		w.Debug(

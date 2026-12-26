@@ -804,18 +804,16 @@ func (link *LinkBase) handleSetupMessages(client bool) (_ *peeringRequestState, 
 			return nil, fmt.Errorf("handle peering msg %d: %w", i, err)
 		}
 
-		// If there is no respose, we are done with the setup.
+		// Answer it, unless this router has nothing to send at this step.
 		if f == nil {
-			return state, nil
+			continue
 		}
-
-		// Return response.
 		err = link.writeFrame(f)
 		if err != nil {
 			return nil, fmt.Errorf("write peering msg response %d: %w", i+1, err)
 		}
 	}
-	return nil, errors.New("too much setup")
+	return state, nil
 }
 
 func (link *LinkBase) getFallbackLatency() uint16 {

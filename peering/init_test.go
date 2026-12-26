@@ -75,23 +75,7 @@ func TestPeeringInit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for {
-		newMsgFromA, err := stateA.handle(msgFromB)
-		if err != nil {
-			t.Fatal(err)
-		}
-		newMsgFromB, err := stateB.handle(msgFromA)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		msgFromB = newMsgFromB
-		msgFromA = newMsgFromA
-
-		if msgFromA == nil && msgFromB == nil {
-			break
-		}
-	}
+	runHandshake(t, stateA, stateB, msgFromA, msgFromB)
 
 	// Derive encryption session for link layer.
 	linkEncA, err := stateA.finalize()
@@ -125,6 +109,332 @@ func TestPeeringInit(t *testing.T) {
 	}
 }
 
+// runHandshake has a and b handle each other's frames, from their requests on,
+// until neither has a frame to send.
+func runHandshake(t *testing.T, a, b *peeringRequestState, fromA, fromB frame.Frame) {
+	t.Helper()
+
+	for fromA != nil || fromB != nil {
+		var nextFromA, nextFromB frame.Frame
+		var err error
+		if fromB != nil {
+			nextFromA, err = a.handle(fromB)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if fromA != nil {
+			nextFromB, err = b.handle(fromA)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		fromA, fromB = nextFromA, nextFromB
+	}
+}
+
+// TestServerInstallsKeysAtStep3 checks that the server of a handshake with a
+// router that it has end-to-end keys with keeps them through step 2, where it
+// completes the key exchange, and replaces them only at step 3, once the
+// client's ack showed that the client completed it too, which the client sends
+// only after that: a handshake that fails before, as when the client refuses
+// the server's response for a handshake that crossed this one, or a relay
+// drops the server's ack, would otherwise leave the two routers on different
+// keys until those fail. After step 3, frames that either router seals open at
+// the other.
+func TestServerInstallsKeysAtStep3(t *testing.T) {
+	t.Parallel()
+
+	iA, iB := introducedTestInstances(t)
+	oldCiphers := sessionCiphers(iB, iA.Identity().IP)
+
+	a, requestA, err := New(iA, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, requestB, err := New(iB, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseA, err := a.handle(requestB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseB, err := b.handle(requestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	early, err := a.handle(responseB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if early != nil {
+		t.Fatal("client sent an ack before it completed the key exchange")
+	}
+	ackB, err := b.handle(responseA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackA, err := a.handle(ackB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ackA == nil {
+		t.Fatal("client sent no ack")
+	}
+	if sessionCiphers(iB, iA.Identity().IP) != oldCiphers {
+		t.Fatal("server replaced its keys before the client's ack")
+	}
+	_, err = b.handle(ackA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ciphers := sessionCiphers(iB, iA.Identity().IP); ciphers[0] == oldCiphers[0] || ciphers[1] == oldCiphers[1] {
+		t.Fatal("server kept its old keys after step 3")
+	}
+	for _, st := range []*peeringRequestState{a, b} {
+		_, err = st.finalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkFramesOpen(t, iA, iB)
+}
+
+// TestServerKeepsKeysWhenClientGivesUp checks that a handshake that the client
+// gives up after the server's step 2, as when it refuses the server's response
+// for a handshake that crossed this one, leaves both routers on the keys that
+// they had, so that their frames still open at each other.
+func TestServerKeepsKeysWhenClientGivesUp(t *testing.T) {
+	t.Parallel()
+
+	iA, iB := introducedTestInstances(t)
+	a, requestA, err := New(iA, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, requestB, err := New(iB, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseA, err := a.handle(requestB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.handle(requestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.handle(responseA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The client gives up before its step 2; the server's handshake then
+	// fails at its step 3.
+	a.cancelKeyExchange()
+	b.cancelKeyExchange()
+	checkFramesOpen(t, iA, iB)
+}
+
+// TestServerRefusesOtherFramesAsAck checks that the server of a handshake does
+// not take another frame that the client signed for it in a second handshake,
+// dated later, as the client's ack: a response, which anyone who dials the
+// client and relays a request of the server gets, or the client's ack as the
+// server of a handshake that crosses the first one, which a relay between the
+// two gets. Either could otherwise make the server give up the keys that both
+// routers have, although the client did not complete the exchange.
+func TestServerRefusesOtherFramesAsAck(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"response", "server's ack"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			testServerRefusesAsAck(t, name == "server's ack")
+		})
+	}
+}
+
+// testServerRefusesAsAck runs TestServerRefusesOtherFramesAsAck for the
+// client's ack as a server, or else for its response.
+func testServerRefusesAsAck(t *testing.T, serverAck bool) {
+	t.Helper()
+
+	iA, iB := introducedTestInstances(t)
+	oldCiphers := sessionCiphers(iB, iA.Identity().IP)
+
+	// B dials A too: it answers A's request before the other handshake.
+	other, requestOther, err := New(iA, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialler, relayed, err := New(iB, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseB, err := dialler.handle(requestOther)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, requestA, err := New(iA, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, requestB, err := New(iB, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseA, err := a.handle(requestB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.handle(requestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.handle(responseA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A answers B's request, and as the server also B's response.
+	passedOff, err := other.handle(relayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if serverAck {
+		passedOff, err = other.handle(responseB)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = b.handle(passedOff)
+	if err == nil {
+		t.Error("server took it as the client's ack")
+	}
+	if sessionCiphers(iB, iA.Identity().IP) != oldCiphers {
+		t.Error("server replaced its keys for it")
+	}
+	for _, handshake := range []*peeringRequestState{a, b, other, dialler} {
+		handshake.cancelKeyExchange()
+	}
+	checkFramesOpen(t, iA, iB)
+}
+
+// TestServerTakesEarlyAck checks that a handshake with a client of v0.6.0, which
+// sends its ack before the server's ack arrives, ends with keys that both
+// routers share, so that routers of both releases link. TODO(peering): drop
+// this test — waits on routers of v0.6.0 being gone from the network.
+func TestServerTakesEarlyAck(t *testing.T) {
+	t.Parallel()
+
+	iClient, iServer := introducedTestInstances(t)
+	client, requestClient, err := New(iClient, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, requestServer, err := New(iServer, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseClient, err := client.handle(requestServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseServer, err := server.handle(requestClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The client answers the server's response with its ack.
+	answered := responseServer.Clone()
+	_, err = client.handle(responseServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackClient, err := client.ackFrame(answered, &peeringAck{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ackServer, err := server.handle(responseClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = server.handle(ackClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.handle(ackServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, handshake := range []*peeringRequestState{client, server} {
+		_, err = handshake.finalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkFramesOpen(t, iClient, iServer)
+}
+
+// TestServerSwitchesKeysWithoutAck checks that a handshake that fails at the
+// server's step 3 after the client completed the key exchange, as when a relay
+// drops the client's ack, leaves the routers with keys that they share: the
+// first frame from the client opens and switches the server to the new keys,
+// so that its frames open at the client too, and their traffic goes on.
+func TestServerSwitchesKeysWithoutAck(t *testing.T) {
+	t.Parallel()
+
+	iA, iB := introducedTestInstances(t)
+	oldCiphers := sessionCiphers(iB, iA.Identity().IP)
+	a, requestA, err := New(iA, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, requestB, err := New(iB, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseA, err := a.handle(requestB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseB, err := b.handle(requestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.handle(responseB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackB, err := b.handle(responseA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.handle(ackB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The server's handshake fails without the client's ack.
+	b.cancelKeyExchange()
+	if sessionCiphers(iB, iA.Identity().IP) != oldCiphers {
+		t.Fatal("server switched its keys before a frame from the client")
+	}
+
+	// The client's frame goes first.
+	checkFramesOpen(t, iA, iB)
+	if sessionCiphers(iB, iA.Identity().IP) == oldCiphers {
+		t.Fatal("server kept its old keys after a frame from the client")
+	}
+}
+
 // introducedTestInstances returns the instances of two routers that know each
 // other and have matching end-to-end keys, as a hello sets them up.
 func introducedTestInstances(t *testing.T) (iA, iB instance) {
@@ -147,6 +457,29 @@ func introducedTestInstances(t *testing.T) (iA, iB instance) {
 	iA.State().GetSession(routerB).SetEncryptionSession(client)
 	iB.State().GetSession(routerA).SetEncryptionSession(server)
 	return iA, iB
+}
+
+// checkFramesOpen checks that a frame that either router seals with its
+// end-to-end keys opens at the other.
+func checkFramesOpen(t *testing.T, iA, iB instance) {
+	t.Helper()
+
+	for _, ends := range [][2]instance{{iA, iB}, {iB, iA}} {
+		from, to := ends[0], ends[1]
+		src, dst := from.Identity().IP, to.Identity().IP
+		f, err := from.FrameBuilder().NewFrameV2(src, dst, frame.NetworkTraffic, nil, testData, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Seal(from.State().GetSession(dst))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Unseal(to.State().GetSession(src))
+		if err != nil {
+			t.Fatalf("frame from %s does not open: %v", src, err)
+		}
+	}
 }
 
 // TestRefusalReason checks that the reason of an error reply is read and
@@ -299,19 +632,13 @@ func TestPeeringRefusesIdentitySuite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var refused error
-		for refused == nil && (msgFromR != nil || msgFromO != nil) {
-			var newMsgFromR, newMsgFromO frame.Frame
-			newMsgFromR, refused = stateR.handle(msgFromO)
-			if refused != nil {
-				break
-			}
-			newMsgFromO, err = stateO.handle(msgFromR)
-			if err != nil {
-				t.Fatalf("refusing dials %v: other router failed first: %v", refusingDials, err)
-			}
-			msgFromR, msgFromO = newMsgFromR, newMsgFromO
+		// The other router takes the request of the refusing one, which
+		// refuses the other's.
+		_, err = stateO.handle(msgFromR)
+		if err != nil {
+			t.Fatalf("refusing dials %v: other router failed first: %v", refusingDials, err)
 		}
+		_, refused := stateR.handle(msgFromO)
 		if !errors.Is(refused, state.ErrIdentityNotAccepted) {
 			t.Fatalf("refusing dials %v: got %v, want %v", refusingDials, refused, state.ErrIdentityNotAccepted)
 		}
@@ -610,13 +937,17 @@ func TestHandshakeRecordsTime(t *testing.T) {
 	}
 
 	signed := response.SequenceTime()
-	_, err = server.handle(response)
+	ackServer, err := server.handle(response)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkRecorded("response", signed)
 
-	ack, err := client.handle(responseServer)
+	_, err = client.handle(responseServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err := client.handle(ackServer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -887,17 +1218,7 @@ func TestPeeringWithPostQuantumIdentities(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for msgFromD != nil || msgFromO != nil {
-				newMsgFromD, err := stateD.handle(msgFromO)
-				if err != nil {
-					t.Fatal(err)
-				}
-				newMsgFromO, err := stateO.handle(msgFromD)
-				if err != nil {
-					t.Fatal(err)
-				}
-				msgFromD, msgFromO = newMsgFromD, newMsgFromO
-			}
+			runHandshake(t, stateD, stateO, msgFromD, msgFromO)
 			for _, s := range []*peeringRequestState{stateD, stateO} {
 				_, err := s.finalize()
 				if err != nil {

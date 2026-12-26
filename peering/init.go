@@ -116,7 +116,13 @@ type peeringResponse struct {
 	Err string `cbor:"err,omitempty" json:"err,omitempty"`
 }
 
+// peeringAck ends the handshake. The server's carries its exchange key, and the
+// client's, which carries nothing, shows the server that the client completed
+// the key exchange. Challenge is never set: a peering response sets it, so that
+// neither one nor the server's ack passes as the client's; see
+// handlePeeringAck.
 type peeringAck struct {
+	Challenge       []byte `cbor:"c,omitempty"   json:"c,omitempty"`
 	Ack             bool   `cbor:"ack,omitempty" json:"ack,omitempty"`
 	KeyExchange     []byte `cbor:"kx,omitempty"  json:"kx,omitempty"`
 	KeyExchangeType string `cbor:"kxt,omitempty" json:"kxt,omitempty"`
@@ -250,7 +256,7 @@ func (state *peeringRequestState) handle(in frame.Frame) (response frame.Frame, 
 	case 2: // waiting for response
 		response, err = state.handlePeeringResponse(in)
 	case 3: // waiting for ack
-		err = state.handlePeeringAck(in)
+		response, err = state.handlePeeringAck(in)
 	default:
 		return nil, errors.New("invalid peering state")
 	}
@@ -532,11 +538,12 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	}
 
 	// Reserve the router for this handshake, or refuse it if another one
-	// runs or a link to it is listed, before a key exchange sets the
-	// router's session keys: the server's at this step, the client's at
-	// step 3. Only now has the router proved that it takes part in this
-	// handshake opposite this router, by signing this connection's challenge:
-	// anyone can relay a peering request that it sent elsewhere.
+	// runs or a link to it is listed, before a key exchange changes the
+	// router's session: the server completes its key exchange at this step,
+	// and the client at step 3. Only now has the router proved that it takes
+	// part in this handshake opposite this router, by signing this
+	// connection's challenge: anyone can relay a peering request that it sent
+	// elsewhere.
 	err = state.peering.startHandshake(state.remoteIP)
 	if err != nil {
 		return nil, err
@@ -549,88 +556,129 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 		state.session.SetTunMTU(state.remoteTunMTU)
 	}
 
-	// Start building response.
-	resp := &peeringAck{}
-
-	// Process key exchange.
-	if !state.client {
-		state.kxCompleting = true
-		kxKey, kxType, err := state.session.Encryption().InitKeyServer(r.KeyExchanges, state.peering.instance.Config().EncryptionSuites())
-		if err != nil {
-			return nil, fmt.Errorf("process key exchange: %w", err)
-		}
-		resp.KeyExchange = kxKey
-		resp.KeyExchangeType = kxType
+	// The client waits for the server's ack, which completes its key exchange,
+	// before it sends its own; see handlePeeringAck.
+	if state.client {
+		return nil, nil //nolint:nilnil // No frame to answer with.
 	}
 
-	// Create response frame.
-	msg, err := cbor.Marshal(resp)
+	// Process key exchange. Keep the router's session keys until step 3,
+	// where the client's ack shows that it completed the exchange, so that a
+	// handshake that fails before, as when the client refuses this response
+	// for a handshake that crossed this one, or a relay drops this router's
+	// ack, leaves the routers on the keys that both have. The client completes
+	// the exchange once this router's ack arrives, so a handshake whose step 3
+	// fails here after that, as when a relay drops the client's ack, or the
+	// ack comes too late or is refused, leaves only the client on the new
+	// keys: this router's session keeps them too, and switches to them with
+	// the first frame from the client that opens under them. A known limit:
+	// until the client sends one, it does not open this router's frames, and
+	// replaces its keys if that lasts; see state.ErrKeysDoNotOpen.
+	//
+	// Another one: a client of v0.6.0 sends its ack at its step 2, before it
+	// completes the exchange. A relay that passes that on and drops this
+	// router's ack leaves this router on the new keys and the client on the
+	// old ones, until those that do not open are replaced. TODO(peering): drop
+	// this note — waits on routers of v0.6.0 being gone from the network.
+	state.kxCompleting = true
+	kxKey, kxType, err := state.session.Encryption().InitKeyServerDeferred(r.KeyExchanges, state.peering.instance.Config().EncryptionSuites())
+	if err != nil {
+		return nil, fmt.Errorf("process key exchange: %w", err)
+	}
+	return state.ackFrame(in, &peeringAck{KeyExchange: kxKey, KeyExchangeType: kxType})
+}
+
+// ackFrame returns the signed frame of the ack that answers in, whose memory it
+// takes over.
+func (state *peeringRequestState) ackFrame(in frame.Frame, ack *peeringAck) (frame.Frame, error) {
+	msg, err := cbor.Marshal(ack)
 	if err != nil {
 		return nil, fmt.Errorf("marshal ack: %w", err)
 	}
-	if err := in.Reply(nil, msg, nil); err != nil {
+	err = in.Reply(nil, msg, nil)
+	if err != nil {
 		return nil, fmt.Errorf("frame reply: %w", err)
 	}
-	response := in
-
-	// Sign and return.
-	if err := response.Seal(state.session); err != nil {
+	err = in.Seal(state.session)
+	if err != nil {
 		return nil, err
 	}
-	return response, nil
+	return in, nil
 }
 
-func (state *peeringRequestState) handlePeeringAck(in frame.Frame) error {
+// handlePeeringAck handles the other router's ack at step 3, which ends the
+// handshake. On the server, it switches to the new keys, and returns no frame.
+// On the client, it completes the key exchange, and returns the client's ack,
+// which the server waits for: the client sends it only now, so that the server
+// does not give up the keys that both have while the client may still fail to
+// get the new ones.
+func (state *peeringRequestState) handlePeeringAck(in frame.Frame) (frame.Frame, error) {
 	if state.step != 3 {
-		return fmt.Errorf("wrong step for receiving peering ack: %d", state.step)
+		return nil, fmt.Errorf("wrong step for receiving peering ack: %d", state.step)
 	}
 
 	// Verify integrity and check IPs.
 	if in.MessageType() != frame.RouterPing {
-		return fmt.Errorf("unexpected frame type: %s", in.MessageType())
+		return nil, fmt.Errorf("unexpected frame type: %s", in.MessageType())
 	}
 	err := state.verify(in)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if in.SrcIP() != state.remoteIP {
-		return errors.New("peering response src IP does not match session")
+		return nil, errors.New("peering ack src IP does not match session")
 	}
 	if in.DstIP() != state.peering.instance.Identity().IP {
-		return errors.New("peering response dst IP does not match session")
+		return nil, errors.New("peering ack dst IP does not match session")
 	}
 
 	// Unmarshal request.
 	r := new(peeringAck)
 	err = cbor.Unmarshal(in.MessageData(), r)
 	if err != nil {
-		return fmt.Errorf("unmarshal peering ack: %w", err)
+		return nil, fmt.Errorf("unmarshal peering ack: %w", err)
 	}
 
 	// Check for error.
 	if r.Err != "" {
-		return fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, cleanReason(r.Err))
+		return nil, fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, cleanReason(r.Err))
 	}
 
+	// On the server, refuse the other frames that a client signs for this router
+	// in a handshake: a peering response, which decodes as an ack with a
+	// challenge, and the ack of a server, which carries a key exchange. A relay
+	// can get the client to sign one, by dialling it or in a handshake that
+	// crosses this one, and pass it off as the client's ack, although the client
+	// did not complete this handshake's key exchange.
+	if !state.client && (len(r.Challenge) > 0 || len(r.KeyExchange) > 0) {
+		return nil, errors.New("got another peering frame for the client's ack")
+	}
 	if state.client && (len(r.KeyExchange) == 0 || r.KeyExchangeType == "") {
-		return errors.New("key exchange missing")
+		return nil, errors.New("key exchange missing")
 	}
 
 	// Check and record the signed time, as the frame is an ack for this router.
 	err = state.session.CheckSignedTime(in.SequenceTime())
 	if err != nil {
-		return fmt.Errorf("integrity violated: %w", err)
+		return nil, fmt.Errorf("integrity violated: %w", err)
 	}
 
-	// Complete key exchange, if on client.
-	if state.client {
-		state.kxCompleting = true
-		if err := state.session.Encryption().InitKeyClientComplete(r.KeyExchange, r.KeyExchangeType); err != nil {
-			return fmt.Errorf("complete key exchange: %w", err)
+	// On the server, switch to the keys of the key exchange that it completed
+	// at step 2, unless a frame from the client did that already; on the
+	// client, complete the key exchange.
+	if !state.client {
+		err = state.session.Encryption().InitKeyServerInstall()
+		if err != nil {
+			return nil, fmt.Errorf("install keys: %w", err)
 		}
+		return nil, nil //nolint:nilnil // No frame to answer with.
 	}
-
-	return nil
+	state.kxCompleting = true
+	err = state.session.Encryption().InitKeyClientComplete(r.KeyExchange, r.KeyExchangeType)
+	if err != nil {
+		return nil, fmt.Errorf("complete key exchange: %w", err)
+	}
+	return state.ackFrame(in, &peeringAck{})
 }
 
 // endHandshake releases the router that the handshake reserved, if any. It
@@ -647,7 +695,9 @@ func (state *peeringRequestState) endHandshake() {
 // keys do not stay in the router's session until the next exchange with the
 // router: one that the handshake started as client and did not complete, and
 // one that it completed, or failed to complete after storing its keys, which
-// only finalize cleans up otherwise. It accepts a nil state.
+// only finalize cleans up otherwise. The session ciphers of one that it
+// completed as server stay, as the client may have completed it too; see
+// state.EncryptionSession.InitKeyServerDeferred. It accepts a nil state.
 func (state *peeringRequestState) cancelKeyExchange() {
 	if state == nil {
 		return
