@@ -33,6 +33,11 @@ const (
 
 var errAnnouncementIsLooping = errors.New("announcement is looping")
 
+// errAnnounceChainBroken is returned for an announcement with a part that
+// names a router it was sent to other than the next one on its path: a
+// forwarder removed the hops before it.
+var errAnnounceChainBroken = errors.New("announcement chain broken")
+
 // AnnouncePingHandler handles announce pings.
 type AnnouncePingHandler struct {
 	r *Router
@@ -77,6 +82,10 @@ type AnnouncePingMsg struct {
 	// It only has 1 peer or only lite peers.
 	Stub    bool      `cbor:"s,omitempty" json:"s,omitempty"`
 	Expires time.Time `cbor:"e,omitempty" json:"e,omitempty"`
+	// To is the peer that the origin sent the announcement to, under the
+	// frame's signature; see checkAnnounceChain. Routers of v0.6.0 leave it
+	// out, and ignore it.
+	To netip.Addr `cbor:"t,omitzero" json:"t,omitzero"`
 }
 
 // AnnouncePingAttachment is an announce ping attachment. A router that
@@ -84,7 +93,9 @@ type AnnouncePingMsg struct {
 // followed by the router's signature of it, with the signing context of the
 // announcement: the signature takes the rest of the appendix, as its length
 // depends on the router's identity key pair type. NextAttachment holds the
-// appendix that the router received.
+// appendix that the router received. To is the peer that the router
+// forwarded the announcement to, under the router's signature; see
+// checkAnnounceChain. Routers of v0.6.0 leave it out, and ignore it.
 type AnnouncePingAttachment struct {
 	Router       m.PublicAddress `cbor:"r"           json:"r"`
 	Delay        uint16          `cbor:"d,omitempty" json:"d,omitempty"`
@@ -92,10 +103,13 @@ type AnnouncePingAttachment struct {
 	ReturnLabel  m.SwitchLabel   `cbor:"b,omitempty" json:"b,omitempty"`
 
 	NextAttachment []byte `cbor:"n,omitempty" json:"n,omitempty"`
+
+	To netip.Addr `cbor:"t,omitzero" json:"t,omitzero"`
 }
 
 // Send announces this router on each of the links, to the link's peer only,
-// with the link's return label: one announcement cycle, at now. The
+// with the link's return label and naming the peer as the router it is sent
+// to: one announcement cycle, at now. The
 // announcements of a cycle are dated the same, so that the routers beyond the
 // peers take the copies that reach them through different peers as copies of
 // one announcement, which they forward, and no copy is dated later than
@@ -121,6 +135,7 @@ func (h *AnnouncePingHandler) Send(w *mgr.WorkerCtx, links []peering.Link, stub 
 
 	for _, link := range links {
 		msg.ReturnLabel = link.SwitchLabel()
+		msg.To = link.Peer()
 		err := h.announce(&msg, link.Peer(), now)
 		if err != nil {
 			w.Warn("failed to announce to peer", "router", link.Peer(), "err", err)
@@ -314,13 +329,15 @@ forwardToPeers:
 			}
 		}
 
-		// Marshal attachment.
+		// Marshal the attachment, which names the peer that it goes to, so
+		// that the peer can tell that no hop was removed.
 		attach := AnnouncePingAttachment{
 			Router:         h.r.instance.Identity().PublicAddress,
 			Delay:          recvLink.Latency(),
 			ForwardLabel:   recvLink.SwitchLabel(),
 			ReturnLabel:    sendLink.SwitchLabel(),
 			NextAttachment: apx,
+			To:             sendLink.Peer(),
 		}
 		attachData, err := cbor.Marshal(attach)
 		if err != nil {
@@ -381,13 +398,50 @@ func announceSigningContext(src netip.Addr, signedAt time.Time, frameSig []byte)
 	return vh.Sum(nil)
 }
 
+// signedAttachment is a decoded hop attachment, with the bytes that its
+// signature signs and the signature.
+type signedAttachment struct {
+	attached    *AnnouncePingAttachment
+	signed, sig []byte
+}
+
+// checkAnnounceChain checks that each part of an announcement to self that
+// names the router it was sent to names the next router on the path to self:
+// the outermost of the attachments self, each other attachment the router of
+// the attachment outside it, and the message, whose To is msgTo, the router
+// of the innermost attachment, or self without attachments. It returns
+// errAnnounceChainBroken if not, so that a forwarder cannot remove the hops
+// before it, whose signatures cover the routers they name, to pass the
+// announcement off as a shorter route. It compares addresses only, so that
+// it costs nothing before the signatures are verified. A part without To,
+// which routers of v0.6.0 send, is not checked, as a known limit: a forwarder
+// can still remove the hops that forwarded the announcement after such a
+// part was added.
+//
+// TODO(router): refuse parts without To — waits on no router of v0.6.0 showing
+// up in announcements, by RouterInfo.Version, for one release cycle.
+func checkAnnounceChain(self, msgTo netip.Addr, attachments []signedAttachment) error {
+	next := self
+	for i, a := range attachments {
+		if a.attached.To.IsValid() && a.attached.To != next {
+			return fmt.Errorf("%w: attachment at layer %d names %s, not %s", errAnnounceChainBroken, i+1, a.attached.To, next)
+		}
+		next = a.attached.Router.IP
+	}
+	if msgTo.IsValid() && msgTo != next {
+		return fmt.Errorf("%w: message names %s, not %s", errAnnounceChainBroken, msgTo, next)
+	}
+	return nil
+}
+
 // parseAnnouncePing returns the message and the hops of the announcement f,
 // with the ping data pingData, which the peer delivered: the hops in the
 // order of the attachments, the peer's first. It returns
 // errAnnouncementIsLooping for an announcement that this router forwarded
 // before. It decodes every attachment, and checks their number, that this
-// router is not among them and that the peer added the outermost one, or
-// sent the announcement if it has none, before it verifies any attachment,
+// router is not among them, that the peer added the outermost one, or sent
+// the announcement if it has none, and the chain of the routers that the
+// parts name, see checkAnnounceChain, before it verifies any attachment,
 // as the signature of a router with a post-quantum identity costs up to a
 // millisecond to verify, so that an announcement that fails those checks
 // costs no verification.
@@ -400,10 +454,6 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, 
 	}
 
 	// Decode the attachments.
-	type signedAttachment struct {
-		attached    *AnnouncePingAttachment
-		signed, sig []byte
-	}
 	var attachments []signedAttachment
 	apx := f.AppendixData()
 	for i := 1; len(apx) > 0; i++ {
@@ -435,6 +485,10 @@ func (h *AnnouncePingHandler) parseAnnouncePing(f frame.Frame, pingData []byte, 
 		return nil, nil, errors.New("announce ping has no appendix, but source does not match peer")
 	case len(attachments) > 0 && attachments[0].attached.Router.IP != peer:
 		return nil, nil, errors.New("last announce ping attachment does not match peer")
+	}
+	err = checkAnnounceChain(h.r.instance.Identity().IP, msg.To, attachments)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Check the attachments' signatures, add their routers if new, and

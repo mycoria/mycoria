@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -153,11 +154,27 @@ func newTestIdentity(t *testing.T, kpType crop.KeyPairType) *m.Address {
 
 // testAnnouncement returns an announcement from origin with a hop attachment
 // of each of the forwarders, the first one added first, signed as forwarding
-// routers sign them, and its ping body.
+// routers sign them, and its ping body. Each part names the router it is
+// sent to: the message the first forwarder, or the receiver without
+// forwarders, and each attachment the next forwarder, or the receiver.
 func testAnnouncement(t *testing.T, receiver *Router, origin *m.Address, forwarders []*m.Address) (frame.Frame, []byte) {
 	t.Helper()
 
-	body, err := cbor.Marshal(&AnnouncePingMsg{})
+	to := receiver.instance.Identity().IP
+	if len(forwarders) > 0 {
+		to = forwarders[0].IP
+	}
+	f, body := testOrigin(t, receiver, origin, &AnnouncePingMsg{To: to})
+	defer f.ReturnToPool()
+	return testForwarded(t, receiver, f, forwarders), body
+}
+
+// testOrigin returns the announcement msg from origin, signed as origin
+// sends it, and its ping body.
+func testOrigin(t *testing.T, receiver *Router, origin *m.Address, msg *AnnouncePingMsg) (frame.Frame, []byte) {
+	t.Helper()
+
+	body, err := cbor.Marshal(msg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,25 +187,50 @@ func testAnnouncement(t *testing.T, receiver *Router, origin *m.Address, forward
 	if err != nil {
 		t.Fatal(err)
 	}
-	announcement := testForwarded(t, receiver, f, forwarders)
-	f.ReturnToPool()
-	return announcement, body
+	return f, body
 }
 
 // testForwarded returns a copy of the announcement f with a hop attachment of
 // each of the forwarders, the first one added first, signed as forwarding
-// routers sign them.
+// routers sign them, each naming the next forwarder, or the receiver.
 func testForwarded(t *testing.T, receiver *Router, f frame.Frame, forwarders []*m.Address) frame.Frame {
+	t.Helper()
+
+	hops := make([]testHop, len(forwarders))
+	for i, id := range forwarders {
+		hops[i] = testHop{id: id, to: receiver.instance.Identity().IP}
+		if i+1 < len(forwarders) {
+			hops[i].to = forwarders[i+1].IP
+		}
+	}
+	return testHops(t, receiver, f, hops)
+}
+
+// testHop is a hop attachment of the router id that names to, or no router if
+// to is the zero address, signed by signer, or by id if signer is nil.
+type testHop struct {
+	id     *m.Address
+	to     netip.Addr
+	signer *m.Address
+}
+
+// testHops returns a copy of the announcement f with the hop attachments
+// hops, the first one added first, signed as forwarding routers sign them.
+func testHops(t *testing.T, receiver *Router, f frame.Frame, hops []testHop) frame.Frame {
 	t.Helper()
 
 	signingContext := receiver.AnnouncePing.signingContext(f)
 	var apx []byte
-	for _, id := range forwarders {
-		data, err := cbor.Marshal(AnnouncePingAttachment{Router: id.PublicAddress, NextAttachment: apx})
+	for _, hop := range hops {
+		data, err := cbor.Marshal(AnnouncePingAttachment{Router: hop.id.PublicAddress, NextAttachment: apx, To: hop.to})
 		if err != nil {
 			t.Fatal(err)
 		}
-		sig, err := id.SignWithContext(data, signingContext)
+		signer := hop.signer
+		if signer == nil {
+			signer = hop.id
+		}
+		sig, err := signer.SignWithContext(data, signingContext)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -453,6 +495,7 @@ type testLink struct {
 func (l testLink) Peer() netip.Addr           { return l.peer }
 func (l testLink) SwitchLabel() m.SwitchLabel { return l.label }
 func (l testLink) Latency() uint16            { return 1 }
+func (l testLink) Lite() bool                 { return false }
 
 // TestAnnouncementReplayFromPeer checks that a router handles an
 // announcement once per peer that delivers it, so that a peer cannot make it
@@ -466,7 +509,9 @@ func TestAnnouncementReplayFromPeer(t *testing.T) {
 	receiver := newTestRouterWithConfig(t, &config.Config{Router: config.Router{Stub: true}})
 	origin := newTestIdentity(t, crop.KeyPairTypeEd25519)
 	a, b := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519)
-	announcement, body := testAnnouncement(t, receiver, origin, nil)
+	// The message names no peer, as v0.6.0's do, as the test delivers it
+	// through two.
+	announcement, body := testOrigin(t, receiver, origin, &AnnouncePingMsg{})
 	defer announcement.ReturnToPool()
 	err := receiver.instance.State().AddRouter(&origin.PublicAddress, false)
 	if err != nil {
@@ -501,7 +546,7 @@ func TestAnnouncementReplayFromPeer(t *testing.T) {
 
 // TestAnnounceOnceToEachLink checks that an announcement cycle sends each
 // link's peer one announcement, to all routers, with that link's return
-// label, and all of them dated the same, so that the routers beyond the peers
+// label, naming the peer, and all of them dated the same, so that the routers beyond the peers
 // take the copies through each peer as copies of one announcement, and none
 // can make them refuse the others as delayed; that a receiver takes the
 // cycle's announcements of both links, through both peers; and that a link
@@ -573,8 +618,9 @@ func TestAnnounceOnceToEachLink(t *testing.T) {
 		if msg.Expires.Unix() != cycle.Add(announceInterval*2+10*time.Second).Unix() {
 			t.Errorf("announcement %d expires %v, not from the cycle's time", i, msg.Expires)
 		}
-		if msg.ReturnLabel != link.SwitchLabel() || !msg.Stub {
-			t.Errorf("announcement %d has return label %d, stub %v; want %d, stub", i, msg.ReturnLabel, msg.Stub, link.SwitchLabel())
+		if msg.ReturnLabel != link.SwitchLabel() || !msg.Stub || msg.To != link.Peer() {
+			t.Errorf("announcement %d has return label %d, stub %v, to %s; want %d, stub, to %s",
+				i, msg.ReturnLabel, msg.Stub, msg.To, link.SwitchLabel(), link.Peer())
 		}
 		forwarded := testForwarded(t, receiver, s.f, peers[i:i+1])
 		forwarded.SetRecvLink(link)
@@ -667,4 +713,331 @@ func TestAnnounceSigningContext(t *testing.T) {
 			t.Fatalf("context of %d bytes", n)
 		}
 	})
+}
+
+// TestAnnounceChain checks that a router takes an announcement only if each
+// of its parts that names the router it was sent to names the next router on
+// the path to this router: the outermost attachment this router, each other
+// attachment the router of the attachment outside it, and the message the
+// router of the innermost attachment, or this router without attachments;
+// that it refuses it otherwise with errAnnounceChainBroken, also when the
+// signatures are bad, as it checks the chain before it verifies any; and that
+// it takes parts that name no router, as routers of v0.6.0 send them. So a
+// forwarder cannot remove the hops before it to pass an announcement off as a
+// shorter route.
+func TestAnnounceChain(t *testing.T) {
+	t.Parallel()
+
+	origin := newTestIdentity(t, crop.KeyPairTypeEd25519)
+	h1, h2, h3 := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519)
+	x := newTestIdentity(t, crop.KeyPairTypeEd25519)
+
+	// who names the router that a part names.
+	type who int
+	const (
+		none who = iota
+		self     // the receiver
+		toH1
+		toH2
+		toH3
+		toX
+		ipv4
+		ipv4Mapped
+		zonedSelf
+	)
+	addr := func(w who, me netip.Addr) netip.Addr {
+		switch w {
+		case none:
+			return netip.Addr{}
+		case toH1:
+			return h1.IP
+		case toH2:
+			return h2.IP
+		case toH3:
+			return h3.IP
+		case toX:
+			return x.IP
+		case ipv4:
+			return netip.MustParseAddr("192.0.2.1")
+		case ipv4Mapped:
+			return netip.MustParseAddr("::ffff:192.0.2.1")
+		case zonedSelf:
+			return me.WithZone("eth0")
+		case self:
+			return me
+		}
+		panic("unknown router")
+	}
+	type hop struct {
+		id     *m.Address
+		to     who
+		signer *m.Address
+	}
+	for _, test := range []struct {
+		name   string
+		msgTo  who
+		hops   []hop // the first added first
+		broken bool
+	}{
+		{"no hops", self, nil, false},
+		{"one hop", toH1, []hop{{h1, self, nil}}, false},
+		{"three hops", toH1, []hop{{h1, toH2, nil}, {h2, toH3, nil}, {h3, self, nil}}, false},
+		{"parts naming no router", none, []hop{{h1, none, nil}, {h2, none, nil}}, false},
+		{"old and new parts mixed", toH1, []hop{{h1, none, nil}, {h2, self, nil}}, false},
+		{"no hops, naming another router", toX, nil, true},
+		{"all hops removed", toH1, []hop{{h3, self, nil}}, true},
+		{"middle hop removed", toH1, []hop{{h1, toH2, nil}, {h3, self, nil}}, true},
+		{"outermost naming another router", toH1, []hop{{h1, toX, nil}}, true},
+		{"IPv4 address", ipv4, nil, true},
+		{"IPv4-mapped address", ipv4Mapped, nil, true},
+		{"zoned address", zonedSelf, nil, true},
+		{"broken, with a bad signature", toX, []hop{{h1, self, x}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			receiver := newTestRouter(t)
+			self := receiver.instance.Identity().IP
+			f, body := testOrigin(t, receiver, origin, &AnnouncePingMsg{To: addr(test.msgTo, self)})
+			hops := make([]testHop, len(test.hops))
+			for i, h := range test.hops {
+				hops[i] = testHop{id: h.id, to: addr(h.to, self), signer: h.signer}
+			}
+			forwarded := testHops(t, receiver, f, hops)
+			f.ReturnToPool()
+			defer forwarded.ReturnToPool()
+			peer := origin.IP
+			if len(hops) > 0 {
+				peer = hops[len(hops)-1].id.IP
+			}
+
+			_, _, err := receiver.AnnouncePing.parseAnnouncePing(forwarded, body, peer)
+			if test.broken != errors.Is(err, errAnnounceChainBroken) || (!test.broken && err != nil) {
+				t.Fatalf("got %v; want a broken chain: %v", err, test.broken)
+			}
+		})
+	}
+}
+
+// TestAnnounceToDecoding pins how the router that a part of an announcement
+// names decodes, so that ending the transition, which refuses parts that name
+// no router, refuses the right ones: an empty, null or undefined value names
+// none, as does an empty first one of two, which wins; the key matches
+// without regard to case; four bytes are an IPv4 address; and a value of
+// another size or type fails the whole message. Only the part's signer can
+// make these, as the signatures cover them.
+func TestAnnounceToDecoding(t *testing.T) {
+	t.Parallel()
+
+	const fd1, fd2 = "50fd000000000000000000000000000001", "50fd000000000000000000000000000002"
+	for _, test := range []struct {
+		name    string
+		cbor    string
+		want    string // "" for no router
+		decodes bool
+	}{
+		{"empty", "a1617440", "", true},
+		{"null", "a16174f6", "", true},
+		{"undefined", "a16174f7", "", true},
+		{"four bytes", "a161744401020304", "1.2.3.4", true},
+		{"empty, then set", "a2617440" + "6174" + fd1, "", true},
+		{"set twice", "a26174" + fd1 + "6174" + fd2, "fd00::1", true},
+		{"key in capitals", "a16154" + fd1, "fd00::1", true},
+		{"three bytes", "a1617443010203", "", false},
+		{"text", "a161746178", "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			data, err := hex.DecodeString(test.cbor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg AnnouncePingMsg
+			err = cbor.Unmarshal(data, &msg)
+			if (err == nil) != test.decodes {
+				t.Fatalf("decoded: %v (%v), want %v", err == nil, err, test.decodes)
+			}
+			if test.decodes && (msg.To.IsValid() != (test.want != "") || test.want != "" && msg.To != netip.MustParseAddr(test.want)) {
+				t.Errorf("names %v, want %q", msg.To, test.want)
+			}
+		})
+	}
+}
+
+// v060AnnouncePingMsg and v060AnnouncePingAttachment are the CBOR formats of
+// the announcement in v0.6.0, which has no To.
+type (
+	v060AnnouncePingMsg struct {
+		Info        *m.RouterInfo `cbor:"i,omitempty"`
+		ReturnLabel m.SwitchLabel `cbor:"b,omitempty"`
+		Stub        bool          `cbor:"s,omitempty"`
+		Expires     time.Time     `cbor:"e,omitempty"`
+	}
+	v060AnnouncePingAttachment struct {
+		Router         m.PublicAddress `cbor:"r"`
+		Delay          uint16          `cbor:"d,omitempty"`
+		ForwardLabel   m.SwitchLabel   `cbor:"f,omitempty"`
+		ReturnLabel    m.SwitchLabel   `cbor:"b,omitempty"`
+		NextAttachment []byte          `cbor:"n,omitempty"`
+	}
+)
+
+// TestAnnounceFormats pins the encoding of the announcement message and of
+// its hop attachment, with and without the router that they name, and that
+// without it they encode as v0.6.0 encodes them, so that routers of both
+// releases sign and verify the same bytes.
+func TestAnnounceFormats(t *testing.T) {
+	t.Parallel()
+
+	to := netip.MustParseAddr("fd00::1")
+	for _, test := range []struct {
+		name string
+		v    any
+		v060 any // nil if v0.6.0 has no such value
+		want string
+	}{
+		{"message", &AnnouncePingMsg{ReturnLabel: 7}, &v060AnnouncePingMsg{ReturnLabel: 7}, "a26162076165f6"},
+		{"message naming a router", &AnnouncePingMsg{ReturnLabel: 7, To: to}, nil, "a36162076165f6617450fd000000000000000000000000000001"},
+		{
+			"attachment",
+			&AnnouncePingAttachment{Delay: 5, ForwardLabel: 1, ReturnLabel: 2, NextAttachment: []byte{9}},
+			&v060AnnouncePingAttachment{Delay: 5, ForwardLabel: 1, ReturnLabel: 2, NextAttachment: []byte{9}},
+			"a56172a0616405616601616202616e4109",
+		},
+		{
+			"attachment naming a router",
+			&AnnouncePingAttachment{Delay: 5, ForwardLabel: 1, ReturnLabel: 2, NextAttachment: []byte{9}, To: to},
+			nil,
+			"a66172a0616405616601616202616e4109617450fd000000000000000000000000000001",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := cbor.Marshal(test.v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hex.EncodeToString(got) != test.want {
+				t.Errorf("encodes as %x, want %s", got, test.want)
+			}
+			if test.v060 == nil {
+				return
+			}
+			old, err := cbor.Marshal(test.v060)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, old) {
+				t.Errorf("encodes as %x, v0.6.0 as %x", got, old)
+			}
+		})
+	}
+}
+
+// TestAnnounceDecodesAsV060 checks that a router of v0.6.0 takes an
+// announcement whose parts name the router they were sent to: the message
+// decodes with its format, and a hop attachment splits into the same signed
+// bytes and signature, which verifies, so that routers of v0.6.0 take the
+// routes of the announcements of newer routers, and forward them.
+func TestAnnounceDecodesAsV060(t *testing.T) {
+	t.Parallel()
+
+	receiver := newTestRouter(t)
+	origin, hop := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519)
+	f, body := testAnnouncement(t, receiver, origin, []*m.Address{hop})
+	defer f.ReturnToPool()
+
+	var msg v060AnnouncePingMsg
+	err := cbor.Unmarshal(body, &msg)
+	if err != nil {
+		t.Fatalf("message: %v", err)
+	}
+	apx := f.AppendixData()
+	var attached v060AnnouncePingAttachment
+	sig, err := cbor.UnmarshalFirst(apx, &attached)
+	if err != nil {
+		t.Fatalf("attachment: %v", err)
+	}
+	_, signed, newSig, err := parseAnnounceAttachment(apx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(sig, newSig) || !bytes.Equal(apx[:len(apx)-len(sig)], signed) {
+		t.Fatal("v0.6.0 splits the attachment otherwise")
+	}
+	if attached.Router.IP != hop.IP {
+		t.Fatalf("attachment of %s, want %s", attached.Router.IP, hop.IP)
+	}
+	key, err := attached.Router.VerifiedKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = m.VerifyWithContext(key, apx[:len(apx)-len(sig)], sig, receiver.AnnouncePing.signingContext(f))
+	if err != nil {
+		t.Fatalf("signature: %v", err)
+	}
+}
+
+// TestForwardNamesEachLink checks that a router that forwards an
+// announcement names in each copy's attachment the peer of the link that it
+// sends the copy on, so that each peer takes its own copy, and a peer that
+// gets the copy of another refuses it as a broken chain. The cases run in
+// order on the frames that the forwarder sent, which the test returns to the
+// pool at its end.
+func TestForwardNamesEachLink(t *testing.T) {
+	t.Parallel()
+
+	forwarder, b, c := newTestRouter(t), newTestRouter(t), newTestRouter(t)
+	bIP, cIP := b.instance.Identity().IP, c.instance.Identity().IP
+	origin, peer := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519)
+	err := forwarder.instance.State().AddRouter(&origin.PublicAddress, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The announcement as the peer delivers it, which the frame handler
+	// opened.
+	announcement, body := testAnnouncement(t, forwarder, origin, []*m.Address{peer})
+	defer announcement.ReturnToPool()
+	err = announcement.Unseal(forwarder.instance.State().GetSession(origin.IP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := []peering.Link{testLink{peer: peer.IP, label: 1}, testLink{peer: bIP, label: 2}, testLink{peer: cIP, label: 3}}
+	forwarder.AnnouncePing.links = func() []peering.Link { return links }
+	sent := map[netip.Addr]frame.Frame{}
+	forwarder.AnnouncePing.send = func(f frame.Frame, peer netip.Addr) error {
+		sent[peer] = f
+		return nil
+	}
+	defer func() {
+		for _, f := range sent {
+			f.ReturnToPool()
+		}
+	}()
+	announcement.SetRecvLink(links[0])
+
+	err = forwarder.AnnouncePing.Handle(testWorker(t), announcement, &PingHeader{}, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 2 || sent[bIP] == nil || sent[cIP] == nil {
+		t.Fatalf("forwarded to %v, want the two other peers", slices.Collect(maps.Keys(sent)))
+	}
+	for _, test := range []struct {
+		name     string
+		receiver *Router
+		f        frame.Frame
+		broken   bool
+	}{
+		{"b takes its copy", b, sent[bIP], false},
+		{"c takes its copy", c, sent[cIP], false},
+		{"b refuses the copy of c", b, sent[cIP], true},
+	} {
+		_, _, err := test.receiver.AnnouncePing.parseAnnouncePing(test.f, body, forwarder.instance.Identity().IP)
+		if test.broken != errors.Is(err, errAnnounceChainBroken) || (!test.broken && err != nil) {
+			t.Errorf("%s: got %v; want a broken chain: %v", test.name, err, test.broken)
+		}
+	}
 }
