@@ -1,0 +1,7 @@
+/* Mycoria's look, loaded after bootstrap.min.css. */
+
+/* Show the logo for the background that the theme switch sets. */
+[data-bs-theme=dark] .logo-light,
+:root:not([data-bs-theme=dark]) .logo-dark {
+  display: none;
+}
