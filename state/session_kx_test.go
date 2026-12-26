@@ -382,6 +382,187 @@ func TestSessionKnownAnswers(t *testing.T) {
 	}
 }
 
+// testOffers returns the offers that the tests of the keys' ID make it for.
+func testOffers() []KeyShare {
+	return []KeyShare{{Type: solidV1, Key: []byte{1, 2, 3}}, {Type: m.LegacySuite, Key: []byte{4, 5}}}
+}
+
+// TestKeysIDKnownAnswers pins the ID of the keys that a key maker of each suite
+// makes: a router names its keys with it to routers of other releases, which
+// would take another ID for that of other keys.
+func TestKeysIDKnownAnswers(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ suite, want string }{
+		{m.LegacySuite, "0f31afe467571f30e56f050e24b6fbe2"},
+		{liteV1, "044a3470e3e48043570f38a9aa4dedb2"},
+		{solidV1, "940e30fed9ff5ef3b28857d82d007b14"},
+	} {
+		t.Run(tc.suite, func(t *testing.T) {
+			t.Parallel()
+
+			suite, _ := m.GetSuite(tc.suite)
+			keyMaker, err := crop.NewKeyMaker(suite.KeyMakerType(), bytes.Repeat([]byte{0x42}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewEncryptionSessionWithKeys(testRouterA, testRouterB, tc.suite, framesPurpose, keyMaker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := testKeysID(t, s, testOffers())
+			if hex.EncodeToString(got) != tc.want {
+				t.Errorf("got %x, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// testKeysID returns the ID of the session's keys for the offers.
+func testKeysID(t *testing.T, s *EncryptionSession, offers []KeyShare) []byte {
+	t.Helper()
+
+	id, err := s.KeysID(offers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(id) != keysIDSize {
+		t.Fatalf("ID %x has %d bytes, want %d", id, len(id), keysIDSize)
+	}
+	return id
+}
+
+// TestKeysID checks that both sides of a key exchange make the same ID of their
+// keys for the same offers, before and after the keys opened frames, so that the
+// server knows which keys the client has; and that every other ID differs from
+// it: for other offers, however little they differ, for the keys of another
+// exchange, and without keys, where each one is random. A relay could otherwise
+// tell from two of them whether two routers have keys, or replaced them.
+func TestKeysID(t *testing.T) {
+	t.Parallel()
+
+	client, server := newSessionPair()
+	seen := make(map[string]string)
+	differs := func(name string, id []byte) {
+		if other, ok := seen[string(id)]; ok {
+			t.Errorf("%s: same ID as %s", name, other)
+		}
+		seen[string(id)] = name
+	}
+
+	differs("no keys", testKeysID(t, client, testOffers()))
+	differs("no keys, again", testKeysID(t, client, testOffers()))
+	for _, exchange := range []string{"first keys", "second keys"} {
+		err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := testKeysID(t, client, testOffers())
+		differs(exchange, id)
+		checkSessionCiphers(t, client, server)
+		for _, s := range []*EncryptionSession{client, server} {
+			if got := testKeysID(t, s, testOffers()); !bytes.Equal(got, id) {
+				t.Errorf("%s: ID %x after frames, want %x", exchange, got, id)
+			}
+		}
+	}
+
+	offers := testOffers()
+	for _, tc := range []struct {
+		name   string
+		offers []KeyShare
+	}{
+		{"no offers", nil},
+		{"one offer less", offers[:1]},
+		{"other order", []KeyShare{offers[1], offers[0]}},
+		{"other suite", []KeyShare{{Type: liteV1, Key: offers[0].Key}, offers[1]}},
+		{"other key", []KeyShare{{Type: solidV1, Key: []byte{1, 2, 4}}, offers[1]}},
+		{"byte moved to the suite", []KeyShare{{Type: solidV1 + "\x01", Key: []byte{2, 3}}, offers[1]}},
+	} {
+		differs(tc.name, testKeysID(t, client, tc.offers))
+	}
+
+	client.Burn()
+	differs("burned", testKeysID(t, client, testOffers()))
+}
+
+// TestKeysIDSecretBurned checks that the secret of the keys' ID is cleared with
+// the keys, however the session gives them up, so that nobody who reads the
+// router's memory later can tell which IDs were of its keys; and that a session
+// whose ID cannot be made reports that, so that the client gives up the
+// handshake, as it would show a relay that it has keys by leaving the ID out.
+func TestKeysIDSecretBurned(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// giveUp has the server give up the keys that it returns, of its
+		// session or the unconfirmed ones.
+		giveUp func(t *testing.T, client, server *EncryptionSession) *keyState
+	}{
+		{"burned session", func(_ *testing.T, _, server *EncryptionSession) *keyState {
+			keys := server.prio.keys
+			server.Burn()
+			return keys
+		}},
+		{"unconfirmed keys of a burned session", func(_ *testing.T, _, server *EncryptionSession) *keyState {
+			keys := server.unconfirmed.prio.keys
+			server.Burn()
+			return keys
+		}},
+		{"keys replaced", func(t *testing.T, _, server *EncryptionSession) *keyState {
+			t.Helper()
+			keys := server.prio.keys
+			err := server.InitKeyServerInstall()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return keys
+		}},
+		{"unconfirmed keys replaced", func(t *testing.T, client, server *EncryptionSession) *keyState {
+			t.Helper()
+			keys := server.unconfirmed.prio.keys
+			server.InitCleanup()
+			offers, err := client.InitKeyClientStart([]string{m.DefaultSuite})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return keys
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server, _, _ := deferredTestExchange(t, m.DefaultSuite, true)
+			keys := tc.giveUp(t, client, server)
+			_, err := keys.id(testOffers())
+			if !errors.Is(err, crop.ErrBurned) {
+				t.Errorf("ID of keys given up: got error %v, want %v", err, crop.ErrBurned)
+			}
+			for _, id := range [][]byte{nil, {}} {
+				if keys.hasID(id, testOffers()) {
+					t.Errorf("ID %#v matches keys given up", id)
+				}
+			}
+		})
+	}
+
+	client, server := newSessionPair()
+	err := runKeyExchange(t, client, server, m.DefaultSuite, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.prio.keys.idKeys.Burn()
+	id, err := client.KeysID(testOffers())
+	if err == nil {
+		t.Errorf("ID that cannot be made: got %x, want an error", id)
+	}
+}
+
 // TestKeyExchangeSwitchSuites checks that a session that a router shares
 // between key exchanges with a peer, as server or as client, sets up matching
 // keys when a key exchange of another suite follows: it derives its keys from
@@ -528,7 +709,7 @@ func TestInitKeyServerDeferred(t *testing.T) {
 			t.Fatal(err)
 		}
 		prio, regular := server.prio, server.regular
-		reply, replyType, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+		reply, replyType, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -606,7 +787,7 @@ func TestInitKeyServerDeferred(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+		_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -652,11 +833,104 @@ func deferredTestExchange(t *testing.T, suite string, introduced bool) (client, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, replyType, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+	reply, replyType, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return client, server, reply, replyType
+}
+
+// TestInitKeyServerDeferredKeysID checks that the ID of the keys that a client
+// sends with its offers makes the ciphers of the deferred exchange before them
+// the server's, and that nothing else that a client can send does: a client that
+// completed that exchange has no other keys, and one that did not has those of
+// the server's session. The server answers all of them alike, so that neither a
+// client nor a relay learns which keys the server has.
+func TestInitKeyServerDeferredKeysID(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// id returns the ID that the client sends with the offers. kept are
+		// the server's keys, and unconfirmed those of the deferred exchange.
+		id       func(kept, unconfirmed func([]KeyShare) []byte, offers []KeyShare) []byte
+		switches bool
+	}{
+		{"unconfirmed keys", func(_, unconfirmed func([]KeyShare) []byte, offers []KeyShare) []byte { return unconfirmed(offers) }, true},
+		{"unconfirmed keys, other offers", func(_, unconfirmed func([]KeyShare) []byte, _ []KeyShare) []byte { return unconfirmed(testOffers()) }, false},
+		{"session's keys", func(kept, _ func([]KeyShare) []byte, offers []KeyShare) []byte { return kept(offers) }, false},
+		{"none, as of v0.6.0", func(_, _ func([]KeyShare) []byte, _ []KeyShare) []byte { return nil }, false},
+		{"empty", func(_, _ func([]KeyShare) []byte, _ []KeyShare) []byte { return []byte{} }, false},
+		{"unknown", func(_, _ func([]KeyShare) []byte, _ []KeyShare) []byte { return bytes.Repeat([]byte{1}, keysIDSize) }, false},
+		{"cut short", func(_, unconfirmed func([]KeyShare) []byte, offers []KeyShare) []byte {
+			return unconfirmed(offers)[:keysIDSize-1]
+		}, false},
+		{"too long", func(_, unconfirmed func([]KeyShare) []byte, offers []KeyShare) []byte {
+			return append(unconfirmed(offers), 0)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server, reply, replyType := deferredTestExchange(t, m.DefaultSuite, true)
+			idOf := func(keys *keyState) func([]KeyShare) []byte {
+				return func(offers []KeyShare) []byte {
+					id, err := keys.id(offers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return id
+				}
+			}
+			kept, unconfirmed := server.prio.keys, server.unconfirmed.prio.keys
+			if tc.switches {
+				err := client.InitKeyClientComplete(reply, replyType)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			server.InitCleanup()
+			offers, err := client.InitKeyClientStart([]string{m.DefaultSuite})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := tc.id(idOf(kept), idOf(unconfirmed), offers)
+			answer, answerType, err := server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(answer) != len(reply) || answerType != replyType {
+				t.Errorf("server answered with %d bytes of %s, want %d of %s", len(answer), answerType, len(reply), replyType)
+			}
+			if switched := server.prio.keys == unconfirmed; switched != tc.switches {
+				t.Errorf("server switched to the unconfirmed keys: %v, want %v", switched, tc.switches)
+			}
+			// The client gives up the last exchange: the two still share keys.
+			client.InitKeyClientCancel()
+			checkSessionCiphers(t, client, server)
+		})
+	}
+
+	// A server without keys has only the unconfirmed ones to switch to.
+	t.Run("server without keys", func(t *testing.T) {
+		t.Parallel()
+
+		client, server, reply, replyType := deferredTestExchange(t, m.DefaultSuite, false)
+		err := client.InitKeyClientComplete(reply, replyType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.InitCleanup()
+		offers, err := client.InitKeyClientStart([]string{m.DefaultSuite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites(), testKeysID(t, client, offers))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSessionCiphers(t, client, server)
+	})
 }
 
 // openInPlace opens the message in place, as frames do, and checks its
@@ -829,7 +1103,7 @@ func TestDeferredKeysUnconfirmed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+			_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

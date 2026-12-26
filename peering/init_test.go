@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -553,6 +556,353 @@ func TestRelayCannotMixCrossedHandshakes(t *testing.T) {
 	checkFramesOpen(t, iA, iB)
 }
 
+// relayedDial is a handshake between two routers through a relay, which holds
+// the messages that are on their way to each side: to side 0, the router that
+// dialled, and to side 1, the one that it dialled. A side is nil once its
+// connection is closed.
+type relayedDial struct {
+	sides    [2]*peeringRequestState
+	messages [2][]frame.Frame
+}
+
+// dialRelayed starts a handshake that the router from dials to the router to.
+func dialRelayed(t *testing.T, from, to *Peering) *relayedDial {
+	t.Helper()
+
+	// A router dials again only after a while. Its request, which is dated a
+	// little before it is made, is refused if it is dated before the router's
+	// last message.
+	time.Sleep(time.Second)
+	d := new(relayedDial)
+	for side, p := range []*Peering{from, to} {
+		handshake, request, err := p.createPeeringRequest(side == 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.sides[side] = handshake
+		d.messages[1-side] = append(d.messages[1-side], request)
+	}
+	return d
+}
+
+// deliver has the side handle the next message to it, if there is one, and
+// closes its connection if it refuses it or completes the handshake.
+func (d *relayedDial) deliver(t *testing.T, side int) {
+	t.Helper()
+
+	handshake := d.sides[side]
+	if handshake == nil || len(d.messages[side]) == 0 {
+		return
+	}
+	message := d.messages[side][0]
+	d.messages[side] = d.messages[side][1:]
+	answer, err := handshake.handle(message)
+	if err != nil {
+		d.close(side)
+		return
+	}
+	if answer != nil {
+		d.messages[1-side] = append(d.messages[1-side], answer)
+	}
+	if handshake.step == 4 {
+		_, err = handshake.finalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		handshake.endHandshake()
+		d.sides[side] = nil
+	}
+}
+
+// close closes the connection of the side, before its handshake completed.
+func (d *relayedDial) close(side int) {
+	d.sides[side].cancelKeyExchange()
+	d.sides[side].endHandshake()
+	d.sides[side] = nil
+}
+
+// TestDroppedAcksKeepKeys checks that a relay that a router dials twice leaves
+// it and the server on keys that open each other's frames when it drops the
+// client's ack of the first dial and the server's ack of the second: the client
+// has the keys of the first dial then, which the server never saw confirmed, and
+// must not give up for those of the second.
+func TestDroppedAcksKeepKeys(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		iClient, iServer := introducedTestInstances(t)
+		pClient, pServer := New(iClient, nil), New(iServer, nil)
+
+		first := dialRelayed(t, pClient, pServer)
+		for _, side := range []int{0, 1, 0, 1, 0} {
+			first.deliver(t, side)
+		}
+		if first.sides[0] != nil || len(first.messages[1]) != 1 {
+			t.Fatal("client did not complete the first handshake")
+		}
+		first.close(1)
+
+		second := dialRelayed(t, pClient, pServer)
+		for _, side := range []int{0, 1, 0, 1} {
+			second.deliver(t, side)
+		}
+		if second.sides[0] == nil || len(second.messages[0]) != 1 {
+			t.Fatal("server did not send its ack in the second handshake")
+		}
+		second.close(0)
+		second.close(1)
+
+		checkFramesOpen(t, iClient, iServer)
+	})
+}
+
+// TestHeldResponseKeepsKeys checks that a relay leaves two routers on keys that
+// open each other's frames when it holds back a client's response, and passes it
+// on only after the client completed a later dial, whose ack it dropped: the
+// response names the keys that the client had before that, so the server must
+// refuse it as older than the last one, and keep the keys that the client has.
+func TestHeldResponseKeepsKeys(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		iClient, iServer := introducedTestInstances(t)
+		pClient, pServer := New(iClient, nil), New(iServer, nil)
+
+		first := dialRelayed(t, pClient, pServer)
+		first.deliver(t, 0)
+		first.deliver(t, 1)
+		first.close(0)
+
+		second := dialRelayed(t, pClient, pServer)
+		for _, side := range []int{0, 1, 0, 1, 0} {
+			second.deliver(t, side)
+		}
+		if second.sides[0] != nil || len(second.messages[1]) != 1 {
+			t.Fatal("client did not complete the second handshake")
+		}
+		second.close(1)
+
+		if first.sides[1] == nil || len(first.messages[1]) != 1 {
+			t.Fatal("client's response in the first handshake is not on its way")
+		}
+		first.deliver(t, 1)
+		if first.sides[1] != nil {
+			t.Error("server took a response that is older than the last one")
+			first.close(1)
+		}
+
+		// The server learns from the client's frame which keys it has.
+		_ = passFrame(t, iServer, iClient)
+		_ = passFrame(t, iClient, iServer)
+		checkFramesOpen(t, iClient, iServer)
+	})
+}
+
+// TestClientHidesKeys checks that a relay cannot tell from a dialing router's
+// responses whether the router has keys with the one whose request the relay
+// passes on, and whether they are in use: each response has an ID of the keys
+// that no other has, and all have the same size. The steps run in order on one
+// pair of routers.
+func TestClientHidesKeys(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		iClient, iServer := introducedTestInstances(t)
+		pClient, pServer := New(iClient, nil), New(iServer, nil)
+		client, server := iClient.Identity().IP, iServer.Identity().IP
+
+		size := 0
+		seen := make(map[string]bool)
+		for _, step := range []struct {
+			name    string
+			prepare func()
+		}{
+			{"unused keys", func() {}},
+			{"used keys", func() { checkFramesOpen(t, iClient, iServer) }},
+			{"no keys", func() {
+				iClient.State().GetSession(server).SetEncryptionSession(state.NewEncryptionSession(client, server))
+			}},
+		} {
+			step.prepare()
+			for range 2 {
+				d := dialRelayed(t, pClient, pServer)
+				d.deliver(t, 0)
+				message := d.messages[1][1].MessageData()
+				var response peeringResponse
+				err := cbor.Unmarshal(message, &response)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(response.KeysID) != 16 || seen[string(response.KeysID)] {
+					t.Errorf("%s: response has the ID %x, want 16 bytes that no other has", step.name, response.KeysID)
+				}
+				seen[string(response.KeysID)] = true
+				if size == 0 {
+					size = len(message)
+				}
+				if len(message) != size {
+					t.Errorf("%s: response has %d bytes, others %d", step.name, len(message), size)
+				}
+				d.close(0)
+				d.close(1)
+			}
+		}
+	})
+}
+
+// TestServerTakesAnyKeysID checks that a handshake succeeds, with an ack of the
+// same size, whatever the client sends as the ID of its keys: none, as a client
+// of v0.6.0, which it links with, or one that matches no keys, whatever its size.
+// An error or another answer would tell the client or a relay about the server's
+// keys, and cut off routers of v0.6.0.
+func TestServerTakesAnyKeysID(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		iClient, iServer := introducedTestInstances(t)
+		pClient, pServer := New(iClient, nil), New(iServer, nil)
+		size := 0
+		for _, id := range [][]byte{nil, {1}, make([]byte, 16), make([]byte, 17), make([]byte, 5000)} {
+			d := dialRelayed(t, pClient, pServer)
+			d.deliver(t, 0)
+			d.deliver(t, 1)
+
+			// Send the client's response again, with the other ID.
+			var response peeringResponse
+			err := cbor.Unmarshal(d.messages[1][0].MessageData(), &response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.KeysID = id
+			message, err := cbor.Marshal(&response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, server := iClient.Identity().IP, iServer.Identity().IP
+			f, err := iClient.FrameBuilder().NewFrameV2(client, server, frame.RouterPing, nil, message, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.Seal(iClient.State().GetSession(server))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.messages[1][0] = f
+
+			d.deliver(t, 0)
+			d.deliver(t, 1)
+			if len(d.messages[0]) != 1 {
+				t.Fatalf("server refused a response with an ID of %d bytes", len(id))
+			}
+			ack := len(d.messages[0][0].MessageData())
+			if size == 0 {
+				size = ack
+			}
+			if ack != size {
+				t.Errorf("ack for an ID of %d bytes has %d bytes, others %d", len(id), ack, size)
+			}
+			d.deliver(t, 0)
+			d.deliver(t, 1)
+			if d.sides[0] != nil || d.sides[1] != nil {
+				t.Fatalf("handshake with an ID of %d bytes did not complete", len(id))
+			}
+			checkFramesOpen(t, iClient, iServer)
+		}
+	})
+}
+
+// TestRelayKeepsKeys checks that a relay that one router or both dial again and
+// again leaves the two on keys that open each other's frames, at the latest
+// after one frame each way, when it closes either side of a dial at any time,
+// also instead of passing on its next message, and holds back messages until
+// after later dials. Its choices are random, from fixed seeds.
+func TestRelayKeepsKeys(t *testing.T) {
+	t.Parallel()
+
+	// As in TestRelayCannotMixHandshakes, the identities are the same for all.
+	idA, idB := testIdentity(t, m.AddressKeyToolID), testIdentity(t, m.AddressKeyToolID)
+	for seed := range int64(300) {
+		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				iA, iB := introducedInstancesOf(t, idA, idB)
+				rng := rand.New(rand.NewSource(seed)) //nolint:gosec // Not for secrets: the seed makes the run repeatable.
+				testRelayKeepsKeys(t, rng, iA, iB)
+			})
+		})
+	}
+}
+
+// testRelayKeepsKeys runs TestRelayKeepsKeys with the choices of rng.
+func testRelayKeepsKeys(t *testing.T, rng *rand.Rand, iA, iB instance) {
+	t.Helper()
+
+	// The frames of the two that are on their way: they arrive in any order,
+	// long after they were sealed, or never.
+	ends := []instance{iA, iB}
+	type sentFrame struct {
+		from int
+		f    frame.Frame
+	}
+	var sent []sentFrame
+
+	// In half of the runs, both routers dial, and in half, the two also send
+	// each other frames meanwhile. A router dials another one only once at a
+	// time, but the relay may keep the other side of an earlier dial open, and
+	// the messages to it.
+	dialers, traffic := 1+rng.Intn(2), rng.Intn(2) == 1
+	routers := []*Peering{New(iA, nil), New(iB, nil)}
+	var dials []*relayedDial
+	var last [2]*relayedDial
+	for left := 2 + rng.Intn(5); left > 0 || len(dials) > 0; {
+		if traffic && rng.Intn(8) == 0 {
+			from := rng.Intn(2)
+			sent = append(sent, sentFrame{from, sealFrame(t, ends[from], ends[1-from])})
+		}
+		if len(sent) > 0 && rng.Intn(8) == 0 {
+			next := rng.Intn(len(sent))
+			from := sent[next].from
+			_ = openFrame(sent[next].f, ends[from], ends[1-from])
+			sent = slices.Delete(sent, next, next+1)
+		}
+
+		dialer := rng.Intn(dialers)
+		if left > 0 && (last[dialer] == nil || last[dialer].sides[0] == nil) {
+			last[dialer] = dialRelayed(t, routers[dialer], routers[1-dialer])
+			dials = append(dials, last[dialer])
+			left--
+		}
+
+		// The relay passes on a message, or closes the connection instead. It
+		// mostly does that to acks: only then can one side complete the
+		// handshake without the other.
+		next, side := rng.Intn(len(dials)), rng.Intn(2)
+		d := dials[next]
+		if d.sides[side] != nil {
+			closed := 5 // Percent.
+			if d.sides[side].step == 3 {
+				closed = 40
+			}
+			if rng.Intn(100) < closed {
+				d.close(side)
+			} else {
+				d.deliver(t, side)
+			}
+		}
+		if d.sides[0] == nil && d.sides[1] == nil {
+			dials = slices.Delete(dials, next, next+1)
+		}
+	}
+
+	// Either router may send first, with keys that the other did not see
+	// confirmed, or that it gave up.
+	first := rng.Intn(2)
+	_ = passFrame(t, ends[first], ends[1-first])
+	_ = passFrame(t, ends[1-first], ends[first])
+	checkFramesOpen(t, iA, iB)
+}
+
 // TestServerTakesEarlyAck checks that a handshake with a client of v0.6.0, which
 // sends its ack before the server's ack arrives, ends with keys that both
 // routers share, so that routers of both releases link. TODO(peering): drop
@@ -703,21 +1053,41 @@ func checkFramesOpen(t *testing.T, iA, iB instance) {
 	t.Helper()
 
 	for _, ends := range [][2]instance{{iA, iB}, {iB, iA}} {
-		from, to := ends[0], ends[1]
-		src, dst := from.Identity().IP, to.Identity().IP
-		f, err := from.FrameBuilder().NewFrameV2(src, dst, frame.NetworkTraffic, nil, testData, nil)
+		err := passFrame(t, ends[0], ends[1])
 		if err != nil {
-			t.Fatal(err)
-		}
-		err = f.Seal(from.State().GetSession(dst))
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = f.Unseal(to.State().GetSession(src))
-		if err != nil {
-			t.Fatalf("frame from %s does not open: %v", src, err)
+			t.Fatalf("frame from %s does not open: %v", ends[0].Identity().IP, err)
 		}
 	}
+}
+
+// passFrame seals a frame with the end-to-end keys of the router from, and
+// returns the error of opening it at the router to.
+func passFrame(t *testing.T, from, to instance) error {
+	t.Helper()
+
+	return openFrame(sealFrame(t, from, to), from, to)
+}
+
+// sealFrame returns a frame that the router from sealed for the router to.
+func sealFrame(t *testing.T, from, to instance) frame.Frame {
+	t.Helper()
+
+	src, dst := from.Identity().IP, to.Identity().IP
+	f, err := from.FrameBuilder().NewFrameV2(src, dst, frame.NetworkTraffic, nil, testData, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.Seal(from.State().GetSession(dst))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// openFrame returns the error of opening a frame of the router from at the
+// router to.
+func openFrame(f frame.Frame, from, to instance) error {
+	return f.Unseal(to.State().GetSession(from.Identity().IP))
 }
 
 // TestRefusalReason checks that the reason of an error reply is read and
@@ -985,6 +1355,52 @@ func TestPeeringResponseKnownAnswer(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decoded, response) {
 		t.Fatalf("decoded %+v, want %+v", decoded, response)
+	}
+}
+
+// TestPeeringResponseKeysIDKnownAnswer pins the encoding of a peering response
+// that names the dialing router's keys, so that a change of the format, which
+// routers must agree on, fails here; and checks that a router of v0.6.0, which
+// does not know the name, reads the rest of the response.
+func TestPeeringResponseKeysIDKnownAnswer(t *testing.T) {
+	t.Parallel()
+
+	// v060Response is the response as v0.6.0 declares it.
+	type v060Response struct {
+		Challenge    []byte           `cbor:"c,omitempty"`
+		UniverseAuth []byte           `cbor:"ua,omitempty"`
+		KeyExchanges []state.KeyShare `cbor:"kxs,omitempty"`
+		Err          string           `cbor:"err,omitempty"`
+	}
+
+	const want = "a361634109636b787381a2617469436c61737369635631616b4103636b6964420405"
+	response := peeringResponse{
+		Challenge:    []byte{9},
+		KeyExchanges: []state.KeyShare{{Type: m.LegacySuite, Key: []byte{3}}},
+		KeysID:       []byte{4, 5},
+	}
+	got, err := cbor.Marshal(&response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(got) != want {
+		t.Errorf("encoded %x, want %s", got, want)
+	}
+	var decoded peeringResponse
+	err = cbor.Unmarshal(got, &decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded, response) {
+		t.Errorf("decoded %+v, want %+v", decoded, response)
+	}
+	var old v060Response
+	err = cbor.Unmarshal(got, &old)
+	if err != nil {
+		t.Fatalf("v0.6.0 does not read the response: %v", err)
+	}
+	if want := (v060Response{Challenge: response.Challenge, KeyExchanges: response.KeyExchanges}); !reflect.DeepEqual(old, want) {
+		t.Errorf("v0.6.0 reads %+v, want %+v", old, want)
 	}
 }
 

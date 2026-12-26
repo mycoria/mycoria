@@ -41,6 +41,7 @@ func FuzzPeeringMessages(f *testing.F) {
 	for _, msg := range []any{
 		peeringRequest{Address: addr.PublicAddress, Challenge: []byte("challenge"), LinkVersion: 1},
 		peeringResponse{Challenge: []byte("challenge"), KeyExchanges: []state.KeyShare{{Type: m.LegacySuite, Key: []byte("kx")}}},
+		peeringResponse{Challenge: []byte("challenge"), KeysID: []byte("keys id")},
 		peeringAck{Ack: true},
 		peeringAck{KeyExchange: []byte("kx"), KeyExchangeType: m.LegacySuite, Handshake: []byte("hash")},
 		peeringErr{Err: "error"},

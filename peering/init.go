@@ -119,11 +119,22 @@ type peeringRequest struct {
 
 // peeringResponse answers a peering request. In it, the dialing router offers
 // a key exchange of each suite that it sets up encryption with, by its
-// preference.
+// preference, and names the keys that its session with the other router has
+// with KeysID, the ID that state.EncryptionSession.KeysID makes for these
+// offers, so that the other router keeps them until this one shows that it has
+// the new ones; see handlePeeringResponse.
+//
+// The router that is dialled, with router.autoConnect any that announces an
+// address, may be a relay that sends the request of a third router as its own.
+// So the dialing router always sends the ID, which is random if it has no keys
+// with the other one, and looks random to a relay if it has. A relay learns from
+// it only that this router is not of v0.6.0, which neither sends nor reads it,
+// as a router's announcements tell, too.
 type peeringResponse struct {
 	Challenge    []byte           `cbor:"c,omitempty"   json:"c,omitempty"`
 	UniverseAuth []byte           `cbor:"ua,omitempty"  json:"ua,omitempty"`
 	KeyExchanges []state.KeyShare `cbor:"kxs,omitempty" json:"kxs,omitempty"`
+	KeysID       []byte           `cbor:"kid,omitempty" json:"kid,omitempty"`
 
 	Err string `cbor:"err,omitempty" json:"err,omitempty"`
 }
@@ -459,6 +470,10 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 		state.kxStarted = true
 		state.offers = offers
 		resp.KeyExchanges = offers
+		resp.KeysID, err = state.session.Encryption().KeysID(offers)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Create response frame.
@@ -588,9 +603,13 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	// fails here after that, as when a relay drops the client's ack, or the
 	// ack comes too late or is refused, leaves only the client on the new
 	// keys: this router's session keeps them too, and switches to them with
-	// the first frame from the client that opens under them. A known limit:
-	// until the client sends one, it does not open this router's frames, and
-	// replaces its keys if that lasts; see state.ErrKeysDoNotOpen.
+	// the first frame from the client that opens under them, or here, once the
+	// client dials again and names them in its response. The response is the
+	// newest signed frame that this router got from the client, as its time was
+	// checked, so that no older one names keys that the client gave up since. A
+	// known limit: until the client sends a frame, it does not open this
+	// router's frames, and replaces its keys if that lasts; see
+	// state.ErrKeysDoNotOpen.
 	//
 	// Another one: a client of v0.6.0 sends its ack at its step 2, before it
 	// completes the exchange. A relay that passes that on and drops this
@@ -605,6 +624,15 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	// then succeed with keys that differ, until those that do not open are
 	// replaced; otherwise, the client refuses the ack; see handlePeeringAck.
 	//
+	// And the last: a client of v0.6.0 does not name its keys. If a relay drops
+	// its ack of one dial and this router's ack of the next, this router gives up
+	// the keys of the first, which the client is on, for those of the second,
+	// which the client does not get, until those that do not open are replaced. A
+	// server of v0.6.0, which does not read the name, does the same to a client
+	// that names them.
+	// TODO(peering): drop this note — waits on routers of v0.6.0 being gone from
+	// the network.
+	//
 	// The key exchange here also drops the one of a handshake that this router
 	// dialled to the same router, so that it fails at its step 3 if it gets
 	// there, as after this one failed: completing it would burn the keys that
@@ -612,7 +640,7 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	// otherwise have each complete the handshake that it dialled itself, with
 	// keys that differ.
 	state.kxCompleting = true
-	kxKey, kxType, err := state.session.Encryption().InitKeyServerDeferred(r.KeyExchanges, state.peering.instance.Config().EncryptionSuites())
+	kxKey, kxType, err := state.session.Encryption().InitKeyServerDeferred(r.KeyExchanges, state.peering.instance.Config().EncryptionSuites(), r.KeysID)
 	if err != nil {
 		return nil, fmt.Errorf("process key exchange: %w", err)
 	}
@@ -638,7 +666,10 @@ func (state *peeringRequestState) setHash(kxType string, kxKey []byte) {
 // with its key. The routers of one handshake get the same hash, and no two
 // handshakes have the same one, as the challenges are random. Each router signs
 // it in its ack, so that the other completes the key exchange only if both saw
-// the same handshake; see handlePeeringAck. The hash is not secret.
+// the same handshake; see handlePeeringAck. It leaves out the client's KeysID:
+// the server acts on it before either ack, and the offers, which are new for
+// each handshake, tie it to this one, as the client signs both in one response.
+// The hash is not secret.
 func handshakeHash(client, server netip.Addr, clientChallenge, serverChallenge []byte, offers []state.KeyShare, kxType string, kxKey []byte) []byte {
 	vh := crop.NewValueHasher(crop.BLAKE3.New())
 	vh.AddString(handshakeHashContext)
