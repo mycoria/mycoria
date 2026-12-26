@@ -313,24 +313,28 @@ func TestGenericErrorLoggedAtDebug(t *testing.T) {
 	}
 }
 
-// TestNoKeysErrorIgnoredDuringHello checks that a "no encryption keys" error
+// TestNoKeysErrorIgnoredDuringSetup checks that a "no encryption keys" error
 // drops the keys for its sender, except while a hello to it is pending or in
 // its cooldown, so that a delayed error about the old keys cannot drop the
-// keys that the hello sets up.
-func TestNoKeysErrorIgnoredDuringHello(t *testing.T) {
+// keys that the hello sets up, and except during a peering handshake with it,
+// so that a frame in this router's name that makes the sender send the error
+// cannot fail the handshake.
+func TestNoKeysErrorIgnoredDuringSetup(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
 		name string
 		// hello is how long ago the hello ended, or 0 if it is pending; nil
 		// is no hello.
-		hello *time.Duration
-		keep  bool
+		hello     *time.Duration
+		handshake bool // whether a peering handshake is in progress
+		keep      bool
 	}{
-		{"no hello", nil, false},
-		{"hello pending", new(time.Duration), true},
-		{"hello in its cooldown", new(helloCooldown - time.Second), true},
-		{"hello cooldown over", new(helloCooldown + time.Second), false},
+		{"no hello", nil, false, false},
+		{"hello pending", new(time.Duration), false, true},
+		{"hello in its cooldown", new(helloCooldown - time.Second), false, true},
+		{"hello cooldown over", new(helloCooldown + time.Second), false, false},
+		{"peering handshake", nil, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -340,6 +344,9 @@ func TestNoKeysErrorIgnoredDuringHello(t *testing.T) {
 			aIP, bIP := a.instance.Identity().IP, b.instance.Identity().IP
 			client, _ := testKeys(t, aIP, bIP)
 			a.instance.State().GetSession(bIP).SetEncryptionSession(client)
+			a.HelloPing.handshakeInProgress = func(router netip.Addr) bool {
+				return test.handshake && router == bIP
+			}
 			if test.hello != nil {
 				helloState := &helloPingState{notify: make(chan struct{}), expires: time.Now().Add(helloTimeout)}
 				a.HelloPing.setActive(bIP, helloState)

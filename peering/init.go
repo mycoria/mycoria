@@ -727,13 +727,13 @@ func (state *peeringRequestState) finalize() (*state.EncryptionSession, error) {
 	}
 	// Record that the router's keys are set up, which holds the router and
 	// starts the time after which unused keys are dropped; the key exchange
-	// set them up in place. Hellos leave them alone while the handshake is in
-	// progress, but for one that set up its keys while the handshake started,
-	// see HandshakeInProgress. An error ping that replaced them
-	// before the derivation above made it fail, as the replacement holds no
-	// keys of this exchange, and the setup fails. One that replaced them
-	// since stays, and the link's keys work regardless: their ciphers keep
-	// what they derived.
+	// set them up in place. Hellos and "no encryption keys" errors leave them
+	// alone while the handshake is in progress, see HandshakeInProgress, but for
+	// one that the router was already handling as the handshake started. If that
+	// replaced them before the derivation above, the setup fails, as the
+	// replacement holds no keys of this exchange. If it replaced them since, the
+	// replacement stays, and the link's keys work regardless: their ciphers
+	// keep what they derived.
 	state.session.RecordKeysSetUp(encSession)
 	return linkSession, nil
 }

@@ -414,21 +414,23 @@ func TestHelloFastResponse(t *testing.T) {
 // that it has no keys for with "no encryption keys" while its hello to their
 // sender waits for the response or handles it: the sender already set up the
 // keys of the hello and would drop them. Without a hello, or after the
-// response, it does answer. Either way it returns the frame, which it drops,
-// to the pool.
+// response, it does answer, but not during a peering handshake, which sets up
+// keys too. Either way it returns the frame, which it drops, to the pool.
 func TestTrafficWhileHelloPending(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
-		name     string
-		pending  bool
-		handling bool
-		answered bool
+		name      string
+		pending   bool
+		handling  bool
+		answered  bool
+		handshake bool
 	}{
-		{"hello pending", true, false, false},
-		{"response being handled", true, true, false},
-		{"no hello", false, false, false},
-		{"hello answered, keys dropped since", false, false, true},
+		{name: "hello pending", pending: true},
+		{name: "response being handled", pending: true, handling: true},
+		{name: "no hello"},
+		{name: "hello answered, keys dropped since", answered: true},
+		{name: "peering handshake", handshake: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -478,6 +480,11 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 				client.HelloPing.removeActive(serverIP, client.HelloPing.getActive(serverIP))
 			}
 
+			client.HelloPing.handshakeInProgress = func(router netip.Addr) bool {
+				return test.handshake && router == serverIP
+			}
+			wantSilent := test.pending || test.handshake
+
 			// The server sends traffic with its new keys.
 			f, err := server.instance.FrameBuilder().NewFrameV2(serverIP, clientIP, frame.NetworkTraffic, nil, make([]byte, 64), nil)
 			if err != nil {
@@ -489,15 +496,15 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 			}
 
 			err = client.handleIncomingTraffic(w, f)
-			if test.pending && err != nil {
+			if wantSilent && err != nil {
 				t.Fatal(err)
 			}
 			if err == nil && !testutil.ReturnedToPool(f) {
 				t.Error("dropped frame not returned to the pool")
 			}
 			sentNoKeys := sentErrors(serverIP, pingCodeErrorNoEncryptionKeys) > 0
-			if sentNoKeys == test.pending {
-				t.Errorf("answered with \"no encryption keys\": %v, want %v", sentNoKeys, !test.pending)
+			if sentNoKeys == wantSilent {
+				t.Errorf("answered with \"no encryption keys\": %v, want %v", sentNoKeys, !wantSilent)
 			}
 		})
 	}
