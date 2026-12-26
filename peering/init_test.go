@@ -460,6 +460,43 @@ func TestPeeringRequestWithBadSignature(t *testing.T) {
 	}
 }
 
+// TestPeeringSetsTunMTUAtStep2 checks that a router's session gets the TUN MTU
+// of its peering request only with the response at step 2, which the router
+// signs for this handshake: anyone can replay a request that the router sent
+// before, which would otherwise set the MTU that the router had then.
+func TestPeeringSetsTunMTUAtStep2(t *testing.T) {
+	t.Parallel()
+
+	iA, iB := getTestInstance(t, config.MakeTestConfig(config.Store{})), getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	a, requestA, err := New(iA, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, requestB, err := New(iB, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseA, err := a.handle(requestB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.handle(requestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := iB.State().GetSession(iA.Identity().IP)
+	if got := session.TunMTU(); got != 0 {
+		t.Fatalf("request set the TUN MTU to %d", got)
+	}
+	_, err = b.handle(responseA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := session.TunMTU(), iA.Config().TunMTU(); got != want {
+		t.Fatalf("TUN MTU %d after the response, want %d", got, want)
+	}
+}
+
 // TestPeeringRequestHoldsRouter checks that a router whose peering request
 // passed is held in a full router table for the rest of the setup, so that a
 // newcomer, which may evict a router that only the replay hold of a signed

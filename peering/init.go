@@ -86,7 +86,11 @@ type peeringRequestState struct { //nolint:maligned
 	remoteIP      netip.Addr
 	remoteVersion string
 	remoteLite    bool
-	challenge     []byte
+	// remoteTunMTU is the TUN MTU of the router's request, which its session
+	// gets at step 2, once the router proved that it takes part in this
+	// handshake.
+	remoteTunMTU int
+	challenge    []byte
 }
 
 type peeringRequest struct {
@@ -364,7 +368,9 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// at step 2, which the router signs for this handshake, records its
 	// time. A replay of the request passes this step again, which costs this
 	// router a signature, as a fresh request does: the setup limits bound
-	// both.
+	// both. A known limit: the replay also holds the router for the setup
+	// below, as anyone who dials the router can make it send a fresh request
+	// for that.
 	err = session.PeekSignedTime(in.SequenceTime())
 	if err != nil {
 		return nil, fmt.Errorf("integrity violated: %w", err)
@@ -375,15 +381,11 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 		return nil, errors.New("unsupported link version")
 	}
 
-	// Apply metadata.
-	if r.TunMTU > 0 {
-		session.SetTunMTU(r.TunMTU)
-	}
-
 	// Populate state.
 	state.remoteIP = r.Address.IP
 	state.remoteVersion = r.RouterVersion
 	state.remoteLite = r.LiteMode
+	state.remoteTunMTU = r.TunMTU
 
 	// Start building response.
 	resp := &peeringResponse{}
@@ -540,6 +542,12 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 		return nil, err
 	}
 	state.reserved = state.remoteIP
+
+	// Apply metadata, only now for the same reason: a replayed request must
+	// not change the router's session.
+	if state.remoteTunMTU > 0 {
+		state.session.SetTunMTU(state.remoteTunMTU)
+	}
 
 	// Start building response.
 	resp := &peeringAck{}
