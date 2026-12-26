@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -335,8 +337,8 @@ func TestPingFromPostQuantumIdentity(t *testing.T) {
 // another type, which routers do not send, is refused at once, as the replay
 // check lets duplicates of hop pings through, so that its effect could be
 // repeated. Of the other pings to all routers, it takes disconnect pings, once
-// each, and refuses those of other types, so that a hello to all routers does
-// not have each of them answer.
+// each, and refuses those of other types, each copy for its type, so that a
+// hello to all routers does not have each of them answer.
 func TestHopPingsAreAnnouncements(t *testing.T) {
 	t.Parallel()
 
@@ -352,8 +354,8 @@ func TestHopPingsAreAnnouncements(t *testing.T) {
 		{frame.RouterHopPing, helloPingType, errHopPingType, errHopPingType},
 		{frame.RouterHopPingDeprecated, disconnectPingType, errHopPingType, errHopPingType},
 		{frame.RouterPing, disconnectPingType, nil, state.ErrImmediateDuplicateFrame},
-		{frame.RouterPing, helloPingType, errPingToAllType, state.ErrImmediateDuplicateFrame},
-		{frame.RouterPing, announcePingType, errPingToAllType, state.ErrImmediateDuplicateFrame},
+		{frame.RouterPing, helloPingType, errPingToAllType, errPingToAllType},
+		{frame.RouterPing, announcePingType, errPingToAllType, errPingToAllType},
 	} {
 		t.Run(fmt.Sprintf("%s type %d", test.pingType, test.msgType), func(t *testing.T) {
 			t.Parallel()
@@ -389,6 +391,198 @@ func TestHopPingsAreAnnouncements(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPeeringFrameAsPingChangesNothing checks that each message of a peering
+// handshake that comes as a ping, as any node that connects to its router can
+// pass it on, is refused before its signed time is recorded: the receiver still
+// takes a ping that the router dated before it and that is on its way. The
+// steps run in order on one receiver.
+func TestPeeringFrameAsPingChangesNothing(t *testing.T) {
+	t.Parallel()
+
+	sender, receiver := newTestRouter(t), newTestRouter(t)
+	introduceTestRouters(t, sender, receiver)
+	w := testWorker(t)
+	request, response, ack := testPeeringFrames(t, sender, receiver)
+	before := request.SequenceTime().Add(-time.Second)
+	for _, step := range []struct {
+		name string
+		f    frame.Frame
+	}{{"request", request}, {"response", response}, {"ack", ack}} {
+		name, f := step.name, step.f
+		// No signature covers the TTL, which is 1 for a request.
+		f.SetTTL(frame.DefaultTTL)
+		err := receiver.handleFrame(w, f)
+		if err == nil {
+			t.Fatalf("%s taken as a ping", name)
+		}
+		before = before.Add(time.Millisecond)
+		earlier := testSignedPingOfType(t, sender, receiver.instance.Identity().IP, errorPingType, before)
+		err = receiver.handleFrame(w, earlier)
+		if err != nil {
+			t.Fatalf("ping dated before the refused %s: %v", name, err)
+		}
+	}
+}
+
+// TestRefusedPingAddsNoRouter checks that a ping to all routers of a type that
+// routers do not send as such, here a hello, is refused and leaves its router,
+// which the receiver does not know, out of the table.
+func TestRefusedPingAddsNoRouter(t *testing.T) {
+	t.Parallel()
+
+	sender, receiver := newTestRouter(t), newTestRouter(t)
+	err := receiver.handleFrame(testWorker(t), testSignedPing(t, sender, m.RouterAddress))
+	if !errors.Is(err, errPingToAllType) {
+		t.Fatalf("got %v, want %v", err, errPingToAllType)
+	}
+	if receiver.instance.State().GetSession(sender.instance.Identity().IP) != nil {
+		t.Fatal("router of a refused ping got into the table")
+	}
+}
+
+// peeringInstance is the instance of a test router for its peering.
+type peeringInstance struct {
+	*testInstance
+
+	table *m.RoutingTable
+}
+
+func (i peeringInstance) RoutingTable() *m.RoutingTable { return i.table }
+
+// testPeeringFrames returns the peering request, response and ack of the router
+// from in a handshake with the router to, as the node between them gets them.
+// Both routers dial that node. As a dialling router refuses the response of
+// another dialling one, the test makes the response and the ack of to, which
+// are those of a listening router of v0.6.0.
+func testPeeringFrames(t *testing.T, from, to *Router) (request, response, ack frame.Frame) {
+	t.Helper()
+
+	fromIP, toIP := from.instance.Identity().IP, to.instance.Identity().IP
+	conn := testDial(t, from)
+	// answer passes the message of to on to from.
+	answer := func(message any) {
+		data, err := cbor.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := to.instance.FrameBuilder().NewFrameV2(toIP, fromIP, frame.RouterPing, nil, data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Seal(to.instance.State().GetSession(fromIP))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestLinkFrame(t, conn, f)
+	}
+	// next returns the next message of from, which signs all but its refusals.
+	next := func() frame.Frame {
+		f := readTestLinkFrame(t, conn)
+		err := f.Verify(from.instance.Identity().KeyPair)
+		if err != nil {
+			t.Fatalf("message %q: %v", f.MessageData(), err)
+		}
+		return f
+	}
+	// content has the fields of from's messages that the answers need.
+	var content struct {
+		Challenge    []byte           `cbor:"c"`
+		KeyExchanges []state.KeyShare `cbor:"kxs"`
+	}
+
+	request = next()
+	err := cbor.Unmarshal(request.MessageData(), &content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestLinkFrame(t, conn, readTestLinkFrame(t, testDial(t, to)))
+	response = next()
+	answer(map[string][]byte{"c": content.Challenge})
+
+	err = cbor.Unmarshal(response.MessageData(), &content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, keyType, err := state.NewEncryptionSession(toIP, fromIP).InitKeyServer(content.KeyExchanges, m.DefaultEncryptionSuites())
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer(map[string]any{"kx": key, "kxt": keyType})
+	return request, response, next()
+}
+
+// testDial has the router dial, and returns the dialled end of the connection.
+func testDial(t *testing.T, from *Router) net.Conn {
+	t.Helper()
+
+	inst := from.instance.(*testInstance) //nolint:forcetypeassert // The test router's instance.
+	inst.frameBuilder.SetFrameMargins(peering.FrameOffset, peering.FrameOverhead)
+	p := peering.New(peeringInstance{inst, from.table}, nil)
+	dialler, dialled := peering.NewConnectedPipeStacks()
+	const pipe = "pipe"
+	p.AddProtocol(pipe, dialler)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// The setup fails if the test closes the connection before the ack.
+		_, _ = p.PeerWith(&m.PeeringURL{Protocol: pipe}, netip.IPv4Unspecified())
+	}()
+	conn, err := dialled.(interface{ Accept() (net.Conn, error) }).Accept() //nolint:forcetypeassert // The pipe's stack.
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		<-done
+		err := p.Stop()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	return conn
+}
+
+// testLengthSize is the size of the length, itself counted, that starts a link
+// frame, which is not encrypted during the peering handshake.
+const testLengthSize = 4
+
+// writeTestLinkFrame writes the frame in a link frame that is not encrypted.
+func writeTestLinkFrame(t *testing.T, conn net.Conn, f frame.Frame) {
+	t.Helper()
+
+	data, err := f.FrameDataWithMargins(testLengthSize, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.PutUint32(data, uint32(len(data))) //nolint:gosec // A frame of a few hundred bytes.
+	_, err = conn.Write(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readTestLinkFrame reads a link frame that is not encrypted, and leaves room
+// for the length in front of its frame, which writeTestLinkFrame needs.
+func readTestLinkFrame(t *testing.T, conn net.Conn) frame.Frame {
+	t.Helper()
+
+	length := make([]byte, testLengthSize)
+	_, err := io.ReadFull(conn, length)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, m.GetUint32(length))
+	_, err = io.ReadFull(conn, data[testLengthSize:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := frame.NewFrameBuilder().ParseFrame(data[testLengthSize:], data, testLengthSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
 
 // TestHandlePingReturnsFrame checks that the frame of a ping of any type goes

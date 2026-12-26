@@ -721,11 +721,18 @@ func testSignedPing(t *testing.T, from *Router, dst netip.Addr) frame.Frame {
 func testSignedPingAt(t *testing.T, from *Router, dst netip.Addr, at time.Time) frame.Frame {
 	t.Helper()
 
+	return testSignedPingOfType(t, from, dst, helloPingType, at)
+}
+
+// testSignedPingOfType is testSignedPingAt with the ping type pingType.
+func testSignedPingOfType(t *testing.T, from *Router, dst netip.Addr, pingType string, at time.Time) frame.Frame {
+	t.Helper()
+
 	id := from.instance.Identity()
 	data, err := from.pingMessage(sendPingOpts{
 		msgType:  frame.RouterPing,
 		pingID:   newPingID(),
-		pingType: helloPingType,
+		pingType: pingType,
 		followUp: true,
 	})
 	if err != nil {

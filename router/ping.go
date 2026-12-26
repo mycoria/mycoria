@@ -349,7 +349,42 @@ var (
 	errPingToAllType = errors.New("ping to all routers is not a disconnect ping")
 )
 
+// parsePingMsg checks and opens the ping of the frame, adds its router to the
+// table if that is new, and returns the ping's header and body. Before it
+// changes anything, it refuses a signed frame that holds no ping, a hop ping
+// that is not an announcement, and another ping to all routers that is not a
+// disconnect ping.
 func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err error) {
+	// Check the header of a signed ping before its router gets into the table
+	// and Unseal records the signed time. The messages of the peering handshake
+	// are signed frames of the same type: any node that connects to a router
+	// gets its request, and by passing it messages of this router also the
+	// response and the ack that it signs for this one. As pings, they would
+	// otherwise make this router refuse those that the router dated before them
+	// and that are still on their way. The signature covers the header: until
+	// sessionFromPingHeader, for a new router, or Unseal verifies it, only
+	// refuse the ping for what the header says.
+	hopPing := f.MessageType() == frame.RouterHopPingDeprecated || f.MessageType() == frame.RouterHopPing
+	var dataOffset int
+	if !f.MessageType().IsEncrypted() {
+		hdr, dataOffset, err = parsePingHeader(f)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse ping header: %w", err)
+		}
+		// Take only announcements as hop pings: routers send no other pings as
+		// such, and a hop ping of another type would get past the replay check,
+		// which lets duplicates of hop pings through, and repeat its effect.
+		if hopPing && hdr.PingType != announcePingType {
+			return nil, nil, fmt.Errorf("%w: %s", errHopPingType, m.SafeString(hdr.PingType))
+		}
+		// Take only disconnect pings as other pings to all routers: routers send
+		// no others as such, and one that is answered, such as a hello, could
+		// have every router that gets it answer.
+		if !hopPing && f.DstIP() == m.RouterAddress && hdr.PingType != disconnectPingType {
+			return nil, nil, fmt.Errorf("%w: %s", errPingToAllType, m.SafeString(hdr.PingType))
+		}
+	}
+
 	// Get (or create) session.
 	session := r.instance.State().GetSession(f.SrcIP())
 	if session == nil {
@@ -360,14 +395,13 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 		if f.MessageType().IsEncrypted() {
 			return nil, nil, errSealedPingFromUnknownRouter
 		}
-		session, err = r.sessionFromPingHeader(f)
+		session, err = r.sessionFromPingHeader(f, hdr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("session from ping: %w", err)
 		}
 	}
 
 	// Unseal ping message.
-	hopPing := f.MessageType() == frame.RouterHopPingDeprecated || f.MessageType() == frame.RouterHopPing
 	if err := f.Unseal(session); err != nil {
 		// Hop pings may have immediate duplicate frames, as the pings hop and
 		// spread and we might receive variants of the same message from different
@@ -378,34 +412,20 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 		}
 	}
 
-	// Get header.
-	hdr, dataOffset, err := parsePingHeader(f)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse ping header: %w", err)
-	}
-	// Take only announcements as hop pings: routers send no other pings as
-	// such, and a hop ping of another type would get past the replay check,
-	// which lets duplicates of hop pings through, and repeat its effect.
-	if hopPing && hdr.PingType != announcePingType {
-		return nil, nil, fmt.Errorf("%w: %s", errHopPingType, m.SafeString(hdr.PingType))
-	}
-	// Take only disconnect pings as other pings to all routers: routers send no
-	// others as such, and one that is answered, such as a hello, could have
-	// every router that gets it answer.
-	if !hopPing && f.DstIP() == m.RouterAddress && hdr.PingType != disconnectPingType {
-		return nil, nil, fmt.Errorf("%w: %s", errPingToAllType, m.SafeString(hdr.PingType))
+	// Get the header of a sealed ping, which can be read only once it is open.
+	if f.MessageType().IsEncrypted() {
+		hdr, dataOffset, err = parsePingHeader(f)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse ping header: %w", err)
+		}
 	}
 
 	return hdr, f.MessageData()[dataOffset:], nil
 }
 
-func (r *Router) sessionFromPingHeader(f frame.Frame) (*state.Session, error) {
-	// Get header.
-	hdr, _, err := parsePingHeader(f)
-	if err != nil {
-		return nil, fmt.Errorf("parse ping header: %w", err)
-	}
-
+// sessionFromPingHeader adds the router of the signed ping with the header to
+// the table, if the ping comes from it, and returns its session.
+func (r *Router) sessionFromPingHeader(f frame.Frame, hdr *PingHeader) (*state.Session, error) {
 	// Create public address from header, verify and add it.
 	addr := &m.PublicAddress{
 		IP:        f.SrcIP(),
