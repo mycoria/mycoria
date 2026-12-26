@@ -274,6 +274,15 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 		if err != nil {
 			return fmt.Errorf("unmarshal: %w", err)
 		}
+		// Only the routers on the route to the destination see this
+		// router's frames to it, and so may say that it is unreachable: any
+		// other router could otherwise cut this router off from it by
+		// sending the error again and again. A router that forwards the
+		// frames by a route of its own is not on this router's route, so
+		// its errors are not taken; see onRouteTo.
+		if !h.r.onRouteTo(msg.Unreachable, f.SrcIP()) {
+			return fmt.Errorf("unreachable error about %s from a router not on the route to it", msg.Unreachable)
+		}
 		h.r.markRouterUnreachable(msg.Unreachable)
 		w.Debug(
 			"received unreachable error",

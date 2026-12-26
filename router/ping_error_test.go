@@ -187,6 +187,7 @@ func TestUnreachableErrorsMarkEveryDestination(t *testing.T) {
 	dsts := []netip.Addr{netip.MustParseAddr("fd00::2"), netip.MustParseAddr("fd00::3")}
 	conns := make([]*connStateEntry, 0, len(dsts))
 	for _, dst := range dsts {
+		addTestRoute(t, r, dst, reporter)
 		entry, _ := testConn(r, dst, 1000, connStatusAllowed)
 		conns = append(conns, entry)
 		data, err := cbor.Marshal(&unreachableMsg{Unreachable: dst})
@@ -203,6 +204,82 @@ func TestUnreachableErrorsMarkEveryDestination(t *testing.T) {
 		if got := connStatus(entry.status.Load()); got != connStatusUnreachable {
 			t.Errorf("connection to destination %d is %s, want unreachable", i+1, got.Name())
 		}
+	}
+}
+
+// addTestRoute adds a route from r to dst through hops, the first of which is
+// r's next hop, as an announcement from dst that the hops forwarded would.
+func addTestRoute(t *testing.T, r *Router, dst netip.Addr, hops ...netip.Addr) {
+	t.Helper()
+
+	path := m.SwitchPath{Hops: []m.SwitchHop{{Router: r.instance.Identity().IP}}}
+	for _, hop := range hops {
+		path.Hops = append(path.Hops, m.SwitchHop{Router: hop})
+	}
+	path.Hops = append(path.Hops, m.SwitchHop{Router: dst})
+	added, err := r.table.AddRoute(m.RoutingTableEntry{
+		DstIP:   dst,
+		NextHop: hops[0],
+		Path:    path,
+		Source:  m.RouteSourceGossip,
+		Expires: time.Now().Add(time.Hour),
+	})
+	if err != nil || !added {
+		t.Fatalf("add route to %s: added %v, err %v", dst, added, err)
+	}
+}
+
+// TestUnreachableErrorOnlyFromRoute checks that a router takes an
+// "unreachable" error about a destination only from a router on its route to
+// it, its next hop or a hop further on, as only those see its frames to the
+// destination: so that no other router can cut it off from the destination
+// with errors that it sends again and again. Without a route, no router may
+// send the error; with only a route to the nearest router, as when the
+// destination itself is not in the table, the hops of that route may.
+func TestUnreachableErrorOnlyFromRoute(t *testing.T) {
+	t.Parallel()
+
+	var (
+		dst     = netip.MustParseAddr("fd00::10")
+		nearDst = netip.MustParseAddr("fd00::11")
+		next    = netip.MustParseAddr("fd00::1")
+		further = netip.MustParseAddr("fd00::2")
+		other   = netip.MustParseAddr("fd00::3")
+	)
+	for _, test := range []struct {
+		name     string
+		route    bool
+		reporter netip.Addr
+		about    netip.Addr
+		taken    bool
+	}{
+		{"next hop", true, next, dst, true},
+		{"hop further on the route", true, further, dst, true},
+		{"router off the route", true, other, dst, false},
+		{"no route", false, next, dst, false},
+		{"hop on the route to the nearest router", true, further, nearDst, true},
+		{"router off the route to the nearest router", true, other, nearDst, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newTestRouter(t)
+			if test.route {
+				addTestRoute(t, r, dst, next, further)
+			}
+			entry, _ := testConn(r, test.about, 1000, connStatusAllowed)
+			data, err := cbor.Marshal(&unreachableMsg{Unreachable: test.about})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hdr := &PingHeader{PingType: errorPingType, PingCode: uint8(pingCodeErrorUnreachable)}
+
+			err = r.ErrorPing.Handle(testWorker(t), testPingFrame(t, test.reporter, r.instance.Identity().IP, data), hdr, data)
+			taken := connStatus(entry.status.Load()) == connStatusUnreachable
+			if taken != test.taken || (err == nil) != test.taken {
+				t.Errorf("took the error: %v (err: %v), want %v", taken, err, test.taken)
+			}
+		})
 	}
 }
 

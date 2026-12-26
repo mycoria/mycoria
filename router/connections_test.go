@@ -8,17 +8,18 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
-// TestUnreachableMarkExpires checks that an "unreachable" error, which any
-// router can send, marks the allowed connections to the router that it names
-// as unreachable only for errorStatusTime, after which they are allowed
-// again, also as the dashboard shows them, so that a made-up error cuts them
-// off only for as long; and that it leaves connections that are prohibited or
+// TestUnreachableMarkExpires checks that an "unreachable" error from a router
+// on the route marks the allowed connections to the router that it names as
+// unreachable only for errorStatusTime, after which they are allowed again,
+// also as the dashboard shows them, so that a router that is reachable again
+// is tried again; and that it leaves connections that are prohibited or
 // denied as they are, so that the mark's expiry cannot lift a refusal.
 func TestUnreachableMarkExpires(t *testing.T) {
 	t.Parallel()
 
 	r := newTestRouter(t)
-	dst := netip.MustParseAddr("fd00::1")
+	dst, reporter := netip.MustParseAddr("fd00::1"), netip.MustParseAddr("fd00::2")
+	addTestRoute(t, r, dst, reporter)
 	allowed, allowedKey := testConn(r, dst, 1000, connStatusAllowed)
 	prohibited, _ := testConn(r, dst, 1001, connStatusProhibited)
 	denied, _ := testConn(r, dst, 1002, connStatusDenied)
@@ -28,7 +29,7 @@ func TestUnreachableMarkExpires(t *testing.T) {
 	}
 
 	err = r.ErrorPing.Handle(testWorker(t),
-		testPingFrame(t, netip.MustParseAddr("fd00::2"), r.instance.Identity().IP, data),
+		testPingFrame(t, reporter, r.instance.Identity().IP, data),
 		&PingHeader{PingType: errorPingType, PingCode: uint8(pingCodeErrorUnreachable)}, data,
 	)
 	if err != nil {

@@ -3,6 +3,7 @@ package router
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/mycoria/mycoria/frame"
@@ -63,6 +64,32 @@ func (r *Router) RouteFrame(f frame.Frame) error {
 		return fmt.Errorf("forward: %w", err)
 	}
 	return nil
+}
+
+// onRouteTo returns whether hop is on this router's route to dst: its next
+// hop or a router further on the route's path, of the route to dst or, without
+// one, of the route to the router nearest to dst, which RouteFrame takes for
+// frames to dst. Routers forward by their own tables, so a frame to dst may
+// also pass routers that the path does not name: a known limit is that their
+// "unreachable" errors are not taken, and a connection to dst then waits for
+// its own timeout instead of failing at once.
+func (r *Router) onRouteTo(dst, hop netip.Addr) bool {
+	if hop == r.instance.Identity().IP {
+		return false
+	}
+	rte, _ := r.table.LookupNearestRoute(dst)
+	if rte == nil {
+		return false
+	}
+	if rte.NextHop == hop {
+		return true
+	}
+	for _, pathHop := range rte.Path.Hops {
+		if pathHop.Router == hop {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Router) cleanRoutingTableWorker(w *mgr.WorkerCtx) error {
