@@ -41,6 +41,8 @@ See [Install Guide](https://mycoria.org/install/).
 
 Keep the router's clock synchronized, as a time service such as NTP does: routers date the
 frames that they sign, and refuse signed frames dated more than 15 minutes from their own clock.
+They also refuse those dated before their own start, so that a router whose clock is a few
+minutes behind cannot reach one that restarted until that one has run for as many minutes.
 A router warns when most routers that it hears from are a minute or more off from its clock,
 and when it refuses a router's frames for their time.
 

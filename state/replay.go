@@ -288,6 +288,11 @@ func (s *Session) tooOld(seqTime, now time.Time) error {
 // a clock set back after the start does not refuse every frame until it
 // catches up, and a clock set forward does not let the frames of the last run
 // pass again. A zero start sets no floor.
+//
+// A known limit: a router whose clock is behind dates its frames before the
+// start until this router has run for longer than the clock is behind, at most
+// maxTimeSkew, and is refused until then. Its frames cannot be told from a
+// replay of those that this router took before it restarted.
 func (state *State) floor(now time.Time) time.Time {
 	if state.started.IsZero() {
 		return time.Time{}
