@@ -16,6 +16,7 @@ import (
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
 )
 
@@ -439,15 +440,17 @@ func TestAnnouncementChecksBeforeVerifying(t *testing.T) {
 	}
 }
 
-// testLink is a link from a peer, on which a frame is received.
+// testLink is a link to a peer, with a switch label, on which a frame is
+// received or an announcement sent.
 type testLink struct {
-	frame.LinkAccessor
+	peering.Link
 
-	peer netip.Addr
+	peer  netip.Addr
+	label m.SwitchLabel
 }
 
 func (l testLink) Peer() netip.Addr           { return l.peer }
-func (l testLink) SwitchLabel() m.SwitchLabel { return 1 }
+func (l testLink) SwitchLabel() m.SwitchLabel { return l.label }
 func (l testLink) Latency() uint16            { return 1 }
 
 // TestAnnouncementReplayFromPeer checks that a router handles an
@@ -483,12 +486,86 @@ func TestAnnouncementReplayFromPeer(t *testing.T) {
 		{"replay from the other peer", b, false},
 	} {
 		f := testForwarded(t, receiver, announcement, []*m.Address{step.via})
-		f.SetRecvLink(testLink{peer: step.via.IP})
+		f.SetRecvLink(testLink{peer: step.via.IP, label: 1})
 		err := receiver.AnnouncePing.Handle(testWorker(t), f, &PingHeader{}, body)
 		if handled := err == nil; handled != step.handled {
 			t.Errorf("%s: handled %v (%v), want %v", step.name, handled, err, step.handled)
 		}
 		f.ReturnToPool()
+	}
+}
+
+// TestAnnounceOnceToEachLink checks that an announcement cycle sends each
+// link's peer one announcement, to all routers, with that link's return
+// label, and all of them dated the same, so that the routers beyond the peers
+// take the copies through each peer as copies of one announcement, and none
+// can make them refuse the others as delayed; that a receiver takes the
+// cycle's announcements of both links, through both peers; and that a link
+// whose frame fails to send does not keep the other from its own.
+func TestAnnounceOnceToEachLink(t *testing.T) {
+	t.Parallel()
+
+	sender := newTestRouter(t)
+	receiver := newTestRouterWithConfig(t, &config.Config{Router: config.Router{Stub: true}})
+	peers := []*m.Address{newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519)}
+	links := []peering.Link{
+		testLink{peer: peers[0].IP, label: 11},
+		testLink{peer: peers[1].IP, label: 22},
+	}
+	type sent struct {
+		f    frame.Frame
+		peer netip.Addr
+	}
+	var sends []sent
+	sender.AnnouncePing.send = func(f frame.Frame, peer netip.Addr) error {
+		sends = append(sends, sent{f, peer})
+		if len(sends) == 1 {
+			return errors.New("link down")
+		}
+		return nil
+	}
+	// A cycle dated ahead of the clock, so that no frame dated as it is built
+	// can pass for one of the cycle.
+	cycle := time.Now().Add(time.Minute)
+	sender.AnnouncePing.Send(testWorker(t), links, true, cycle)
+
+	if len(sends) != len(links) {
+		t.Fatalf("sent %d announcements, want one to each of %d links", len(sends), len(links))
+	}
+	cycleTime := cycle.Round(state.DefaultPrecision).Add(-state.DefaultPrecision)
+	for i, s := range sends {
+		link := links[i]
+		if s.peer != link.Peer() || s.f.DstIP() != m.RouterAddress {
+			t.Errorf("announcement %d went to %s, addressed to %s; want %s, addressed to %s",
+				i, s.peer, s.f.DstIP(), link.Peer(), m.RouterAddress)
+		}
+		if !s.f.SequenceTime().Equal(cycleTime) {
+			t.Errorf("announcement %d dated %v, want the cycle's %v", i, s.f.SequenceTime(), cycleTime)
+		}
+		hdr, data, err := receiver.parsePingMsg(s.f)
+		if err != nil {
+			t.Fatalf("announcement %d refused: %v", i, err)
+		}
+		var msg AnnouncePingMsg
+		err = cbor.Unmarshal(data, &msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The message carries Expires in whole seconds.
+		if msg.Expires.Unix() != cycle.Add(announceInterval*2+10*time.Second).Unix() {
+			t.Errorf("announcement %d expires %v, not from the cycle's time", i, msg.Expires)
+		}
+		if msg.ReturnLabel != link.SwitchLabel() || !msg.Stub {
+			t.Errorf("announcement %d has return label %d, stub %v; want %d, stub", i, msg.ReturnLabel, msg.Stub, link.SwitchLabel())
+		}
+		forwarded := testForwarded(t, receiver, s.f, peers[i:i+1])
+		forwarded.SetRecvLink(link)
+		err = receiver.AnnouncePing.Handle(testWorker(t), forwarded, hdr, data)
+		if err != nil {
+			t.Errorf("announcement %d through %s not handled: %v", i, link.Peer(), err)
+		}
+		forwarded.ReturnToPool()
+		s.f.ReturnToPool()
 	}
 }
 

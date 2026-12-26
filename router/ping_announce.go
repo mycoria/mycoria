@@ -36,6 +36,9 @@ var errAnnouncementIsLooping = errors.New("announcement is looping")
 // AnnouncePingHandler handles announce pings.
 type AnnouncePingHandler struct {
 	r *Router
+
+	// send sends an announcement frame to a peer; a test can replace it.
+	send func(f frame.Frame, peer netip.Addr) error
 }
 
 var _ PingHandler = &AnnouncePingHandler{}
@@ -44,6 +47,9 @@ var _ PingHandler = &AnnouncePingHandler{}
 func NewAnnouncePingHandler(r *Router) *AnnouncePingHandler {
 	return &AnnouncePingHandler{
 		r: r,
+		send: func(f frame.Frame, peer netip.Addr) error {
+			return r.instance.Switch().ForwardByPeer(f, peer)
+		},
 	}
 }
 
@@ -82,38 +88,57 @@ type AnnouncePingAttachment struct {
 	NextAttachment []byte `cbor:"n,omitempty" json:"n,omitempty"`
 }
 
-// Send sends a hello message to the given destination.
-func (h *AnnouncePingHandler) Send(peer netip.Addr) error {
-	// Get link of peer where to send announcement to.
-	link := h.r.instance.Peering().GetLink(peer)
-	if link == nil {
-		return errors.New("peer link not found")
+// Send announces this router on each of the links, to the link's peer only,
+// with the link's return label: one announcement cycle, at now. The
+// announcements of a cycle are dated the same, so that the routers beyond the
+// peers take the copies that reach them through different peers as copies of
+// one announcement, which they forward, and no copy is dated later than
+// another to make them refuse the others as delayed. A link whose
+// announcement fails is logged, and the others still get theirs. stub is
+// whether this router is a dead end. Known limits: a signed frame of this
+// router dated after the cycle's announcements, which are set back by the
+// replay checks' precision, makes a router that it reaches before the cycle's
+// announcement refuse the announcement, every copy of it, as delayed until the
+// next cycle; any frame signed from about a millisecond before now on is dated
+// so, and after a burst, which dates frames ahead of the clock, frames signed
+// earlier too. The announcement goes to the link that peering lists for the
+// peer when it is sent, so that a peer that linked again in between gets the
+// return label of its old link until the next cycle; and a link whose queue
+// is full drops it without an error.
+func (h *AnnouncePingHandler) Send(w *mgr.WorkerCtx, links []peering.Link, stub bool, now time.Time) {
+	msg := AnnouncePingMsg{
+		Info:    h.r.instance.Config().GetRouterInfo(),
+		Stub:    stub,
+		Expires: now.Add(announceInterval*2 + 10*time.Second),
 	}
-
-	// Get info to announce and marshal.
-	msg := AnnouncePingMsg{}
-	msg.Info = h.r.instance.Config().GetRouterInfo()
 	msg.Info.Version = h.r.instance.Version()
-	msg.ReturnLabel = link.SwitchLabel()
-	msg.Expires = time.Now().Add(announceInterval*2 + 10*time.Second)
-	msg.Stub = h.r.instance.Config().Router.Stub || h.r.instance.Peering().IsStub()
-	data, err := cbor.Marshal(&msg)
+
+	for _, link := range links {
+		msg.ReturnLabel = link.SwitchLabel()
+		err := h.announce(&msg, link.Peer(), now)
+		if err != nil {
+			w.Warn("failed to announce to peer", "router", link.Peer(), "err", err)
+		}
+	}
+}
+
+// announce sends the announcement msg, to all routers, signed and dated now,
+// to the peer.
+func (h *AnnouncePingHandler) announce(msg *AnnouncePingMsg, peer netip.Addr, now time.Time) error {
+	data, err := cbor.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-
-	// Send announcement.
-	err = h.r.sendPingMsg(sendPingOpts{
+	f, err := h.r.pingFrame(sendPingOpts{
 		dst:      m.RouterAddress,
 		msgType:  frame.RouterHopPingDeprecated,
 		pingType: announcePingType,
 		pingData: data,
-	})
+	}, now)
 	if err != nil {
-		return fmt.Errorf("send ping: %w", err)
+		return err
 	}
-
-	return nil
+	return h.send(f, peer)
 }
 
 // Handle handles incoming ping frames.
@@ -495,14 +520,8 @@ func (r *Router) announceWorker(w *mgr.WorkerCtx) error {
 	}
 }
 
+// announceRouter runs one announcement cycle; see AnnouncePingHandler.Send.
 func (r *Router) announceRouter(w *mgr.WorkerCtx) {
-	for _, link := range r.instance.Peering().GetLinks() {
-		if err := r.AnnouncePing.Send(link.Peer()); err != nil {
-			w.Warn(
-				"failed to announce to peer",
-				"router", link.Peer(),
-				"err", err,
-			)
-		}
-	}
+	p := r.instance.Peering()
+	r.AnnouncePing.Send(w, p.GetLinks(), r.instance.Config().Router.Stub || p.IsStub(), time.Now())
 }

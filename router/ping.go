@@ -162,58 +162,9 @@ func (opts sendPingOpts) validate() error {
 }
 
 func (r *Router) sendPingMsg(opts sendPingOpts) error {
-	// Validate options.
-	if err := opts.validate(); err != nil {
-		return fmt.Errorf("internal error: invalid ping options: %w", err)
-	}
-
-	// Get ping ID, if not set.
-	if opts.pingID == 0 {
-		opts.pingID = newPingID()
-	}
-
-	// Build complete frame data.
-	frameData, err := r.pingMessage(opts)
+	f, err := r.pingFrame(opts, time.Now())
 	if err != nil {
 		return err
-	}
-
-	// Make frame.
-	dst := opts.dst
-	sendToPeer := false
-	if !dst.IsValid() {
-		dst = opts.peer
-		sendToPeer = true
-	}
-	f, err := r.instance.FrameBuilder().NewFrameV2(
-		r.instance.Identity().IP, dst, opts.msgType,
-		nil, frameData, nil,
-	)
-	if err != nil {
-		return fmt.Errorf("build frame: %w", err)
-	}
-
-	// Sign frame.
-	session := r.instance.State().GetSession(dst)
-	switch {
-	case session != nil:
-		// Sign or encrypt with the existing session.
-		if err := f.Seal(session); err != nil {
-			return fmt.Errorf("sign frame: %w", err)
-		}
-
-	case opts.msgType.IsEncrypted():
-		// If there is no session and the message type is encrypted,
-		// abort with error.
-		return errors.New("encryption is not set up")
-
-	default:
-		// Destination router is not known, sign raw.
-		f.SetSequenceTime(time.Now().Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
-		err := f.Sign(r.instance.Identity().KeyPair)
-		if err != nil {
-			return fmt.Errorf("sign frame: %w", err)
-		}
 	}
 
 	// Send frame on all links.
@@ -240,17 +191,81 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 
 	// Send frame.
 	// Send to peer.
-	if sendToPeer {
-		if err := r.instance.Switch().ForwardByPeer(f, opts.peer); err != nil {
+	if !opts.dst.IsValid() {
+		err = r.instance.Switch().ForwardByPeer(f, opts.peer)
+		if err != nil {
 			return fmt.Errorf("send ping frame to peer: %w", err)
 		}
 		return nil
 	}
 	// Route to destination.
-	if err := r.RouteFrame(f); err != nil {
+	err = r.RouteFrame(f)
+	if err != nil {
 		return fmt.Errorf("send ping frame: %w", err)
 	}
 	return nil
+}
+
+// pingFrame returns the frame of the ping of opts: sealed with the session of
+// its destination, or, if there is none, signed with this router's key and
+// dated now, rounded to the replay checks' precision and set back by one, so
+// that it is not dated after now. Pings that a cycle sends to several peers
+// pass one now, so that their frames are dated the same.
+func (r *Router) pingFrame(opts sendPingOpts, now time.Time) (frame.Frame, error) {
+	// Validate options.
+	err := opts.validate()
+	if err != nil {
+		return nil, fmt.Errorf("internal error: invalid ping options: %w", err)
+	}
+
+	// Get ping ID, if not set.
+	if opts.pingID == 0 {
+		opts.pingID = newPingID()
+	}
+
+	// Build complete frame data.
+	frameData, err := r.pingMessage(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Make frame.
+	dst := opts.dst
+	if !dst.IsValid() {
+		dst = opts.peer
+	}
+	f, err := r.instance.FrameBuilder().NewFrameV2(
+		r.instance.Identity().IP, dst, opts.msgType,
+		nil, frameData, nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("build frame: %w", err)
+	}
+
+	// Sign frame.
+	session := r.instance.State().GetSession(dst)
+	switch {
+	case session != nil:
+		// Sign or encrypt with the existing session.
+		err = f.Seal(session)
+		if err != nil {
+			return nil, fmt.Errorf("sign frame: %w", err)
+		}
+
+	case opts.msgType.IsEncrypted():
+		// If there is no session and the message type is encrypted,
+		// abort with error.
+		return nil, errors.New("encryption is not set up")
+
+	default:
+		// Destination router is not known, sign raw.
+		f.SetSequenceTime(now.Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
+		err = f.Sign(r.instance.Identity().KeyPair)
+		if err != nil {
+			return nil, fmt.Errorf("sign frame: %w", err)
+		}
+	}
+	return f, nil
 }
 
 // pingMessage returns the ping message of opts: its header, with this
