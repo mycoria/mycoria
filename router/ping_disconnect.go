@@ -33,6 +33,13 @@ const (
 	// ping may take: its header and maxDisconnected addresses of 17 bytes each,
 	// with room to spare.
 	maxDisconnectPingSize = pingFixedSize + maxPingHeaderSize + 2000
+
+	// linkLossDelay is how long a link has been down when this router tells
+	// the others, so that a link that comes back soon costs no routes, and
+	// the least time between two such reports. It is longer than
+	// disconnectForwardInterval, so that a report that takes a few seconds
+	// less to arrive than the one before is still forwarded.
+	linkLossDelay = disconnectForwardInterval + 5*time.Second
 )
 
 // DisconnectPingHandler handles disconnect pings.
@@ -233,22 +240,55 @@ func (h *DisconnectPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *Pin
 	return nil
 }
 
+// disconnectWorker tells the other routers about the links that this router
+// lost and did not get back within linkLossDelay, several in one ping. It
+// remembers at most maxDisconnected of them, so that routers that connect and
+// disconnect again and again do not fill its memory; the routes over a lost
+// link that it does not report stay with the other routers until they expire.
 func (r *Router) disconnectWorker(w *mgr.WorkerCtx) error {
 	// Subscribe to peering events.
-	sub := r.instance.Peering().PeeringEvents.Subscribe("send disconnect pings", 10)
+	sub := r.instance.Peering().PeeringEvents.Subscribe("send disconnect pings", 100)
 	defer sub.Cancel()
 
+	var (
+		lost       = make(map[netip.Addr]time.Time) // peer to when its link went down
+		reportedAt time.Time
+	)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case event := <-sub.Events():
-			if event.State == peering.EventStateDown {
-				if err := r.DisconnectPing.Send(false, []netip.Addr{event.Peer}); err != nil {
-					w.Warn(
-						"failed to send disconnect ping",
-						"err", err,
-					)
+			switch {
+			case event.State == peering.EventStateUp:
+				delete(lost, event.Peer)
+			case len(lost) < maxDisconnected:
+				lost[event.Peer] = time.Now()
+			}
+
+		case now := <-ticker.C:
+			if now.Sub(reportedAt) < linkLossDelay {
+				continue
+			}
+			var disconnected []netip.Addr
+			for peer, since := range lost {
+				if now.Sub(since) >= linkLossDelay {
+					disconnected = append(disconnected, peer)
+					delete(lost, peer)
 				}
 			}
+			if len(disconnected) == 0 {
+				continue
+			}
+			reportedAt = now
+			err := r.DisconnectPing.Send(false, disconnected)
+			if err != nil {
+				w.Warn(
+					"failed to send disconnect ping",
+					"err", err,
+				)
+			}
+
 		case <-w.Done():
 			return nil
 		}

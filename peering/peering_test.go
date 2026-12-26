@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -120,6 +121,39 @@ func TestAddLinkKeepsListedLink(t *testing.T) {
 	}
 	if !i.State().ReplayInfo(peer).Pinned {
 		t.Fatal("peer not pinned")
+	}
+}
+
+// TestPeeringEvents checks that a link that is listed and one that is removed
+// are reported with their peer, in order, and that a link that AddLink refused
+// is not, neither then nor when it is removed, as its peer is still linked:
+// other routers would otherwise be told that the link to the peer is lost.
+func TestPeeringEvents(t *testing.T) {
+	t.Parallel()
+
+	p := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+	sub := p.PeeringEvents.Subscribe("test", 10)
+	defer sub.Cancel()
+	peer := netip.MustParseAddr("fd00::1")
+	listed, refused := testLink(t, p, peer, false), testLink(t, p, peer, true)
+	err := p.AddLink(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.AddLink(refused)
+	if !errors.Is(err, ErrAlreadyLinked) {
+		t.Fatalf("got %v, want %v", err, ErrAlreadyLinked)
+	}
+	p.RemoveLink(refused)
+	p.RemoveLink(listed)
+
+	var got []EventPeering
+	for len(sub.Events()) > 0 {
+		got = append(got, *<-sub.Events())
+	}
+	want := []EventPeering{{Peer: peer, State: EventStateUp}, {Peer: peer, State: EventStateDown}}
+	if !slices.Equal(got, want) {
+		t.Errorf("got the events %v, want %v", got, want)
 	}
 }
 

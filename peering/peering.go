@@ -48,6 +48,8 @@ type Peering struct {
 	protocols     map[string]Protocol
 	protocolsLock sync.RWMutex
 
+	// PeeringEvents reports each link that is listed, by AddLink, and each
+	// listed link that is removed, by RemoveLink, in that order.
 	PeeringEvents *mgr.EventMgr[*EventPeering]
 }
 
@@ -79,6 +81,7 @@ func New(instance instance, frameHandler chan frame.Frame) *Peering {
 		listeners:      make(map[string]Listener),
 		protocols:      make(map[string]Protocol),
 	}
+	p.PeeringEvents = mgr.NewEventMgr[*EventPeering]("peering", p.mgr)
 
 	return p
 }
@@ -92,8 +95,6 @@ func (p *Peering) Manager() *mgr.Manager {
 // - Starts configured listeners.
 // - Connects to configured peers.
 func (p *Peering) Start() error {
-	p.PeeringEvents = mgr.NewEventMgr[*EventPeering]("peering", p.mgr)
-
 	p.mgr.Go("listen manager", p.listenMgr)
 	p.mgr.Go("connect manager", p.connectMgr)
 
@@ -198,6 +199,7 @@ func (p *Peering) AddLink(link *LinkBase) error {
 	p.links[link.Peer()] = link
 	p.linksByLabel[label] = link
 	p.instance.State().LinkUp(link.Peer())
+	p.PeeringEvents.Submit(&EventPeering{Peer: link.Peer(), State: EventStateUp})
 	return nil
 }
 
@@ -298,6 +300,7 @@ func (p *Peering) RemoveLink(link Link) {
 		// limits count, so that a source cannot get a new network for each
 		// setup.
 		p.instance.State().LinkDown(link.Peer(), sourcePrefix(link.RemoteAddr()))
+		p.PeeringEvents.Submit(&EventPeering{Peer: link.Peer(), State: EventStateDown})
 
 		// If we lost the last link, trigger peering, but only for a link that
 		// was up for minTriggerUptime. A link whose setup failed was never

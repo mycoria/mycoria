@@ -14,6 +14,7 @@ import (
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/mgr"
 	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/testutil"
 )
@@ -354,5 +355,100 @@ func TestDisconnectPingsSpread(t *testing.T) {
 			t.Fatal(err)
 		}
 		check("after going offline")
+	})
+}
+
+// TestDisconnectWorker checks that a router reports a lost link once it has
+// been down for linkLossDelay, and not one that came back before, whose routes
+// still work; that it reports the links that it lost by then in one ping, and
+// no more than a ping may name, as other routers would refuse it; that it never
+// says that the router goes offline, which would cost every route through it;
+// and that its
+// reports are more than disconnectForwardInterval apart, as other routers
+// would not forward a closer one. The steps run in order against one worker,
+// on the clock of the test's bubble.
+func TestDisconnectWorker(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestRouter(t)
+		p := peering.New(nil, nil)             // only for its events
+		r.instance.(*testInstance).peering = p //nolint:forcetypeassert // Set by newTestRouter.
+		r.DisconnectPing.links = func() []peering.Link { return []peering.Link{testLink{}} }
+		start := time.Now()
+		got := map[time.Duration][]byte{}
+		offline := 0
+		r.DisconnectPing.send = func(f frame.Frame, _ netip.Addr) error {
+			defer f.ReturnToPool()
+			_, offset, err := parsePingHeader(f)
+			if err != nil {
+				return err
+			}
+			var msg DisconnectPingMsg
+			err = cbor.Unmarshal(f.MessageData()[offset:], &msg)
+			if err != nil {
+				return err
+			}
+			if msg.GoingDown {
+				// The worker only logs an error, so count the ping.
+				offline++
+			}
+			var peers []byte
+			for _, peer := range msg.Disconnected {
+				peers = append(peers, testPeerNumber(peer))
+			}
+			slices.Sort(peers)
+			got[time.Since(start).Truncate(time.Second)] = peers
+			return nil
+		}
+		workers := mgr.New("test")
+		workers.Go("disconnect", r.disconnectWorker)
+
+		for _, step := range []struct {
+			at    time.Duration
+			peer  byte
+			state peering.EventState
+		}{
+			{1 * time.Second, 1, peering.EventStateDown},
+			{1 * time.Second, 2, peering.EventStateDown},
+			{1 * time.Second, 3, peering.EventStateDown},
+			{3 * time.Second, 2, peering.EventStateUp},
+			{5 * time.Second, 4, peering.EventStateDown},
+			{10 * time.Second, 3, peering.EventStateUp},
+			{12 * time.Second, 3, peering.EventStateDown},
+			{60 * time.Second, 5, peering.EventStateDown},
+		} {
+			time.Sleep(step.at - time.Since(start) + time.Millisecond)
+			p.PeeringEvents.Submit(&peering.EventPeering{Peer: testPeer(step.peer), State: step.state})
+			synctest.Wait()
+		}
+		// One lost link more than a ping may name, at 120 s.
+		time.Sleep(120*time.Second - time.Since(start) + time.Millisecond)
+		for i := range maxDisconnected + 1 {
+			p.PeeringEvents.Submit(&peering.EventPeering{Peer: testPeer(byte(i)), State: peering.EventStateDown})
+			synctest.Wait()
+		}
+		time.Sleep(5 * time.Minute)
+		workers.Cancel()
+		synctest.Wait()
+
+		if offline != 0 {
+			t.Errorf("worker told %d times that the router goes offline, which only Stop does", offline)
+		}
+		if n := len(got[136*time.Second]); n != maxDisconnected {
+			t.Errorf("a ping names %d lost links, want %d", n, maxDisconnected)
+		}
+		delete(got, 136*time.Second)
+
+		// The worker looks once a second, and so reports in the second after
+		// a link has been down for linkLossDelay.
+		want := map[time.Duration][]byte{
+			17 * time.Second: {1},
+			32 * time.Second: {3, 4},
+			76 * time.Second: {5},
+		}
+		if !maps.EqualFunc(got, want, slices.Equal) {
+			t.Errorf("reported %v, want %v", got, want)
+		}
 	})
 }

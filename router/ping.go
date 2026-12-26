@@ -177,15 +177,6 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 		return err
 	}
 
-	// Send frame on all links.
-	if f.DstIP() == m.RouterAddress {
-		err = sendToEach(f, r.instance.Peering().GetLinks(), nil, r.instance.Switch().ForwardByPeer)
-		if err != nil {
-			return fmt.Errorf("send ping frame: %w", err)
-		}
-		return nil
-	}
-
 	// Send to peer, or route to destination. On an error, the frame is still
 	// this router's.
 	if !opts.dst.IsValid() {

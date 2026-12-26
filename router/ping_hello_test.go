@@ -319,6 +319,7 @@ type testInstance struct {
 	frameBuilder *frame.Builder
 	state        *state.State
 	tunDevice    *tun.Device
+	peering      *peering.Peering
 }
 
 var _ instance = &testInstance{}
@@ -332,7 +333,7 @@ func (i *testInstance) NetStack() *netstack.NetStack { return nil }
 func (i *testInstance) API() *httpapi.API            { return nil }
 func (i *testInstance) TunDevice() *tun.Device       { return i.tunDevice }
 func (i *testInstance) Switch() *switchr.Switch      { return nil }
-func (i *testInstance) Peering() *peering.Peering    { return nil }
+func (i *testInstance) Peering() *peering.Peering    { return i.peering }
 
 // TestHelloFastResponse checks that a hello whose response arrives before
 // Send returns completes, as Send saves the hello's state before it sends the

@@ -1185,5 +1185,8 @@ func TestForwardAnnouncementAfterHeldBackOne(t *testing.T) {
 	}
 }
 
-// testPeer returns the address of the n-th peer of a test.
+// testPeer returns the address of the n-th peer of a test, and testPeerNumber
+// the number of such a peer.
 func testPeer(n byte) netip.Addr { return netip.AddrFrom16([16]byte{0xfd, 15: n}) }
+
+func testPeerNumber(peer netip.Addr) byte { return peer.As16()[15] }
