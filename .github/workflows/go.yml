@@ -247,15 +247,43 @@ jobs:
           path: cmd/mycoria/dist/
           if-no-files-found: error
 
+  # Runs on Windows the tests of the packages whose code for Windows has
+  # tests: the PID file of cmd/mycoria and the key file checks of
+  # config/storage, with the CLI and config code around them, which handle
+  # paths and file modes; their tests skip what only Unix file modes can show.
+  # The Windows code of tun needs a device, and the other packages build the
+  # same for both platforms, which go vet checks for Windows in the lint job.
+  windows:
+    name: Test on Windows
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # No cache, as in the build job: the tests build from modules that
+          # were downloaded and checked against go.sum in this job.
+          cache: false
+
+      - name: Run the tests of the packages with Windows code
+        run: go test ./cmd/... ./config/...
+
   # Publishes the release files of a version tag with
-  # scripts/publish-release.sh, once the lint, supply chain and build jobs have
-  # passed. It is the only job that may write to the repository, so it only
-  # builds and uploads. Two runs for one tag, such as a re-run while the first
+  # scripts/publish-release.sh, once the lint, supply chain, Windows test and
+  # build jobs have passed. It is the only job that may write to the
+  # repository, so it only builds and uploads. Two runs for one tag, such as a re-run while the first
   # still runs, take turns, as both could find no release and create one.
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [golangci, supply-chain, build]
+    needs: [golangci, supply-chain, windows, build]
     runs-on: ubuntu-latest
     concurrency:
       group: release-${{ github.ref }}

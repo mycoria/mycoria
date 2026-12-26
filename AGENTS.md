@@ -51,7 +51,7 @@ too, all but `publish-release.sh` and `image-tags.sh`: only the release jobs run
 
 | Command | What it does |
 |---|---|
-| `just check` | Everything CI runs but the container image check: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release script tests, release build |
+| `just check` | Everything CI runs but the container image check and the tests on Windows: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release script tests, release build |
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
 | `just lint` | golangci-lint, in the version pinned in `tools/go.mod`, on the code changed since `new-from-rev` |
