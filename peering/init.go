@@ -163,20 +163,31 @@ func refusalReason(data []byte) string {
 	return cleanReason(r.Err)
 }
 
-// unseal verifies the peering frame in, which answers a frame of this router.
-// If that fails and in is an error reply with a reason, it returns an error
+// verify verifies the signature of the peering frame in, which answers a frame
+// of this router. It does not record the frame's signed time: anyone who
+// connects to two routers can relay a frame that the one signed elsewhere to
+// the other, whose recorded time would make this router refuse the frames of
+// the router dated before it, as those on their way. Once the frame shows that
+// it belongs to this handshake, the caller records it with
+// state.Session.CheckSignedTime, which refuses a replay.
+//
+// If verify fails and in is an error reply with a reason, it returns an error
 // that wraps ErrRemoteDeniedPeering with the reason, cleaned with cleanReason:
 // error replies are not signed, so neither the reason nor that the remote sent
 // it is verified, but the reason says more than the failed signature check.
-func (state *peeringRequestState) unseal(in frame.Frame) error {
-	err := in.Unseal(state.session)
+func (state *peeringRequestState) verify(in frame.Frame) error {
+	key, err := state.session.Signing().RemoteKey()
+	if err != nil {
+		return err
+	}
+	err = in.Verify(key)
 	if err == nil {
 		return nil
 	}
 	if reason := refusalReason(in.MessageData()); reason != "" {
 		return fmt.Errorf("%w (unverified): %s", ErrRemoteDeniedPeering, reason)
 	}
-	return fmt.Errorf("unseal: %w", err)
+	return fmt.Errorf("integrity violated: %w", err)
 }
 
 func (p *Peering) createPeeringRequest(client bool) (*peeringRequestState, frame.Frame, error) {
@@ -306,9 +317,8 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	}
 
 	// Refuse a second handshake with the router before checking the
-	// request's signature, so that the refused request leaves the replay
-	// state alone: its time could make the next frames of the handshake in
-	// progress look delayed. The router is reserved at step 2.
+	// request's signature, which costs much for post-quantum identities.
+	// The router is reserved at step 2.
 	if state.peering.HandshakeInProgress(r.Address.IP) {
 		return nil, ErrHandshakeInProgress
 	}
@@ -322,8 +332,8 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 		// not come from the router, which any node can make up from the
 		// router's public address, and a replay of an old request of the
 		// router change no state. The time is checked again below, with the
-		// session, against the router's latest one; the signature is not, as
-		// the session's key is the address's.
+		// session; the signature is not, as the session's key is the
+		// address's.
 		err = in.Verify(remoteKey)
 		if err != nil {
 			return nil, fmt.Errorf("integrity violated: %w", err)
@@ -349,13 +359,25 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	state.session = session
 
 	// Check the signature, and the signed time against the router's latest
-	// one. Verify a new router's signature once, as it costs much for
+	// one, without recording it: anyone can relay a request that the router
+	// sent elsewhere, whose time would otherwise make this router refuse the
+	// router's frames dated before it, as those on their way. The response
+	// at step 2, which the router signs for this handshake, records its
+	// time. A replay of the request passes this step again, which costs this
+	// router a signature, as a fresh request does: the setup limits bound
+	// both. Verify a new router's signature once, as it costs much for
 	// post-quantum identities.
-	if verified {
-		err = session.CheckSignedTime(in.SequenceTime())
-	} else {
-		err = in.Unseal(session)
+	if !verified {
+		key, err := session.Signing().RemoteKey()
+		if err != nil {
+			return nil, fmt.Errorf("integrity violated: %w", err)
+		}
+		err = in.Verify(key)
+		if err != nil {
+			return nil, fmt.Errorf("integrity violated: verify: %w", err)
+		}
 	}
+	err = session.PeekSignedTime(in.SequenceTime())
 	if err != nil {
 		return nil, fmt.Errorf("integrity violated: %w", err)
 	}
@@ -454,12 +476,12 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	}
 
 	// Verify integrity and check IPs.
-	err := state.unseal(in)
-	if err != nil {
-		return nil, err
-	}
 	if in.MessageType() != frame.RouterPing {
 		return nil, fmt.Errorf("unexpected frame type: %s", in.MessageType())
+	}
+	err := state.verify(in)
+	if err != nil {
+		return nil, err
 	}
 	if in.SrcIP() != state.remoteIP {
 		return nil, errors.New("peering response src IP does not match session")
@@ -502,11 +524,21 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 		}
 	}
 
-	// A server needs the client's key exchange. Check it before reserving
-	// the router, so that a response that the router sent as server, which
-	// an attacker that dialled both routers relays, reserves nothing.
+	// Only a client offers key exchanges. Refuse the response of a router that
+	// is on the same side as this one before recording its time and reserving
+	// the router: an attacker that dialled both routers, or that both dialled,
+	// can relay one, which echoes this handshake's challenge.
 	if !state.client && len(r.KeyExchanges) == 0 {
 		return nil, errors.New("key exchange missing")
+	}
+	if state.client && len(r.KeyExchanges) > 0 {
+		return nil, errors.New("got a client's response as client")
+	}
+
+	// Check and record the signed time, as the response is for this handshake.
+	err = state.session.CheckSignedTime(in.SequenceTime())
+	if err != nil {
+		return nil, fmt.Errorf("integrity violated: %w", err)
 	}
 
 	// Reserve the router for this handshake, or refuse it if another one
@@ -558,12 +590,12 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) error {
 	}
 
 	// Verify integrity and check IPs.
-	err := state.unseal(in)
-	if err != nil {
-		return err
-	}
 	if in.MessageType() != frame.RouterPing {
 		return fmt.Errorf("unexpected frame type: %s", in.MessageType())
+	}
+	err := state.verify(in)
+	if err != nil {
+		return err
 	}
 	if in.SrcIP() != state.remoteIP {
 		return errors.New("peering response src IP does not match session")
@@ -584,11 +616,18 @@ func (state *peeringRequestState) handlePeeringAck(in frame.Frame) error {
 		return fmt.Errorf("%w: %s", ErrRemoteDeniedPeering, cleanReason(r.Err))
 	}
 
+	if state.client && (len(r.KeyExchange) == 0 || r.KeyExchangeType == "") {
+		return errors.New("key exchange missing")
+	}
+
+	// Check and record the signed time, as the frame is an ack for this router.
+	err = state.session.CheckSignedTime(in.SequenceTime())
+	if err != nil {
+		return fmt.Errorf("integrity violated: %w", err)
+	}
+
 	// Complete key exchange, if on client.
 	if state.client {
-		if len(r.KeyExchange) == 0 || r.KeyExchangeType == "" {
-			return errors.New("key exchange missing")
-		}
 		state.kxCompleting = true
 		if err := state.session.Encryption().InitKeyClientComplete(r.KeyExchange, r.KeyExchangeType); err != nil {
 			return fmt.Errorf("complete key exchange: %w", err)

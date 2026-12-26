@@ -44,6 +44,12 @@ var ErrFrameBeforeStart = errors.New("frame dated before this router started")
 // the router's latest accepted frame is dated less than maxTimeSkew before
 // now; see tooOld.
 func (s *Session) checkSignedTime(seqTime, now time.Time) error {
+	return s.checkSignedTimeAndRecord(seqTime, now, true)
+}
+
+// checkSignedTimeAndRecord is checkSignedTime, which records an accepted time
+// only if record is true.
+func (s *Session) checkSignedTimeAndRecord(seqTime, now time.Time, record bool) error {
 	switch {
 	case seqTime.Before(now.Add(-maxTimeSkew)):
 		return s.tooOld(seqTime, now)
@@ -65,6 +71,8 @@ func (s *Session) checkSignedTime(seqTime, now time.Time) error {
 		return ErrImmediateDuplicateFrame
 	case seqTime.Before(s.latest):
 		return ErrDelayedFrame
+	case !record:
+		return nil
 	}
 	s.latest = seqTime
 	s.holdForReplay(seqTime.Add(maxTimeSkew + replayMargin))

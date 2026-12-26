@@ -336,9 +336,55 @@ func TestSignedFrameHoldsRouter(t *testing.T) {
 // testSession returns a session of a state that started at started, or that
 // sets no floor if it is zero.
 func testSession(started time.Time) *Session {
-	st := &State{started: started}
+	st := &State{started: started, clockSkew: newClockSkew()}
 	st.sinceStart = func(now time.Time) time.Duration { return now.Sub(started) }
 	return &Session{id: testIP(0), state: st}
+}
+
+// TestPeekSignedTime checks that PeekSignedTime refuses what checkSignedTime
+// refuses, but records no time that it accepts, so that a peering request that
+// anyone may relay cannot make this router refuse the router's frames dated
+// before it; and that it observes how far a refused frame is dated, so that a
+// clock that is off is found also from peering requests, but not an accepted
+// one, which a replay could repeat. The steps run in order on one session.
+func TestPeekSignedTime(t *testing.T) {
+	t.Parallel()
+
+	s := testSession(time.Time{})
+	now := time.Now()
+	for _, step := range []struct {
+		name string
+		peek bool
+		time time.Time
+		want error
+	}{
+		{"accept", false, now.Add(-3 * time.Second), nil},
+		{"peek a newer time", true, now.Add(-time.Second), nil},
+		{"accept a time before the peeked one", false, now.Add(-2 * time.Second), nil},
+		{"peek the latest time", true, now.Add(-2 * time.Second), ErrImmediateDuplicateFrame},
+		{"peek an older time", true, now.Add(-3 * time.Second), ErrDelayedFrame},
+		{"peek a time too new", true, now.Add(maxTimeSkew + time.Minute), ErrTooNewFrame},
+	} {
+		var err error
+		if step.peek {
+			err = s.PeekSignedTime(step.time)
+		} else {
+			err = s.checkSignedTime(step.time, time.Now())
+		}
+		if !errors.Is(err, step.want) {
+			t.Fatalf("%s: got %v, want %v", step.name, err, step.want)
+		}
+	}
+	if sample := s.state.clockSkew.routers[s.id]; sample == nil || sample.offset > -maxTimeSkew {
+		t.Fatalf("got sample %+v, want the offset of the frame dated too new", sample)
+	}
+	err := s.PeekSignedTime(now.Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample := s.state.clockSkew.routers[s.id]; sample.offset > -maxTimeSkew {
+		t.Fatalf("got sample %+v from an accepted peek, want the refused frame's", sample)
+	}
 }
 
 // TestForwardHop checks that a router's hop frame is forwarded only if it is

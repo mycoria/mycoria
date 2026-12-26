@@ -231,6 +231,23 @@ func (s *Session) CheckSignedTime(seqTime time.Time) error {
 	return err
 }
 
+// PeekSignedTime checks the sequence time of a signed frame from the router
+// whose signature verified, as CheckSignedTime does, but records no time: for
+// a frame that anyone may have relayed from elsewhere, such as a peering
+// request, so that it cannot make this router refuse the router's frames
+// dated before it. It observes how far a refused frame is dated from this
+// router's clock, as CheckNewRouterTime does, but not an accepted one, which
+// a replay could repeat with an ever older time; see State.observeClock. It
+// is safe for concurrent use.
+func (s *Session) PeekSignedTime(seqTime time.Time) error {
+	now := time.Now()
+	err := s.checkSignedTimeAndRecord(seqTime, now, false)
+	if err != nil {
+		s.state.observeClock(s.id, seqTime, now, err)
+	}
+	return err
+}
+
 // RecordKeysUsed records that the keys sealed a frame to the router or
 // opened one from it: the first use in each minute holds the router for
 // keepKeys and keeps the keys from being dropped as unused. It is safe for

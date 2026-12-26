@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -122,6 +123,30 @@ func TestPeeringInit(t *testing.T) {
 			}
 		}
 	}
+}
+
+// introducedTestInstances returns the instances of two routers that know each
+// other and have matching end-to-end keys, as a hello sets them up.
+func introducedTestInstances(t *testing.T) (iA, iB instance) {
+	t.Helper()
+
+	iA = getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	iB = getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	routerA, routerB := iA.Identity().IP, iB.Identity().IP
+	err := iA.State().AddRouter(&iB.Identity().PublicAddress, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = iB.State().AddRouter(&iA.Identity().PublicAddress, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, server := testKeyExchange(t, routerA, routerB, m.DefaultSuite)
+	client.InitCleanup()
+	server.InitCleanup()
+	iA.State().GetSession(routerB).SetEncryptionSession(client)
+	iB.State().GetSession(routerA).SetEncryptionSession(server)
+	return iA, iB
 }
 
 // TestRefusalReason checks that the reason of an error reply is read and
@@ -450,6 +475,266 @@ func TestPeeringRequestHoldsRouter(t *testing.T) {
 	}
 	if receiver.instance.State().GetSession(sender.instance.Identity().IP) == nil {
 		t.Fatal("evicted the router of the setup in progress")
+	}
+}
+
+// TestPeeringRequestRecordsNoTime checks that step 1 of the handshake takes a
+// peering request without recording its signed time as the router's latest,
+// for a router that the receiver knows and for a new one: anyone can relay a
+// router's request that it sent elsewhere, which would otherwise make the
+// receiver refuse the router's frames dated before it, as those that are on
+// their way. The response at step 2, which the router signs for this
+// handshake, records its time.
+func TestPeeringRequestRecordsNoTime(t *testing.T) {
+	t.Parallel()
+
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprintf("known %v", known), func(t *testing.T) {
+			t.Parallel()
+
+			sender := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+			receiver := New(getTestInstance(t, config.MakeTestConfig(config.Store{})), nil)
+			senderIP := sender.instance.Identity().IP
+			if known {
+				err := receiver.instance.State().AddRouter(&sender.instance.Identity().PublicAddress, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, request, err := sender.createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateR, _, err := receiver.createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// handle turns the request into the response.
+			requestTime := request.SequenceTime()
+			_, err = stateR.handle(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if latest := receiver.instance.State().ReplayInfo(senderIP).Latest; !latest.Before(requestTime) {
+				t.Errorf("step 1 recorded %v as the router's latest time, request dated %v", latest, requestTime)
+			}
+		})
+	}
+}
+
+// TestHandshakeRecordsTime checks that the server records the signed time of
+// the client's response and of its ack as the router's latest, so that it
+// refuses a replay of either. The steps run in order on one handshake.
+func TestHandshakeRecordsTime(t *testing.T) {
+	t.Parallel()
+
+	iClient, iServer := introducedTestInstances(t)
+	client, requestClient, err := New(iClient, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, requestServer, err := New(iServer, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.handle(requestServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseServer, err := server.handle(requestClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRecorded := func(name string, signed time.Time) {
+		t.Helper()
+		if latest := iServer.State().ReplayInfo(iClient.Identity().IP).Latest; !latest.Equal(signed) {
+			t.Errorf("latest time of the client after its %s is %v, want %v", name, latest, signed)
+		}
+	}
+
+	signed := response.SequenceTime()
+	_, err = server.handle(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRecorded("response", signed)
+
+	ack, err := client.handle(responseServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed = ack.SequenceTime()
+	_, err = server.handle(ack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRecorded("ack", signed)
+}
+
+// TestForeignPeeringFramesRecordNoTime checks that steps 2 and 3 of the
+// handshake refuse a frame that the other router signed for another router,
+// without recording its signed time as the router's latest: anyone who dials
+// both routers can relay one, which would otherwise make this router refuse
+// the other's frames dated before it, as those on their way.
+func TestForeignPeeringFramesRecordNoTime(t *testing.T) {
+	t.Parallel()
+
+	for _, step := range []int{2, 3} {
+		t.Run(fmt.Sprintf("step %d", step), func(t *testing.T) {
+			t.Parallel()
+
+			iA, iB := introducedTestInstances(t)
+			third := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+			a, _, err := New(iA, nil).createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, requestB, err := New(iB, nil).createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			responseA, err := a.handle(requestB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, requestA, err := New(iA, nil).createPeeringRequest(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = b.handle(requestA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step == 3 {
+				_, err = b.handle(responseA)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// A answers a request of the third router, which hands on the
+			// response. Frames to each router are dated on their own, so wait
+			// for a later date.
+			time.Sleep(5 * time.Millisecond)
+			other, _, err := New(iA, nil).createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, request, err := New(third, nil).createPeeringRequest(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foreign, err := other.handle(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foreignTime := foreign.SequenceTime()
+			_, err = b.handle(foreign)
+			if err == nil {
+				t.Fatal("took a frame for another router")
+			}
+			if latest := iB.State().ReplayInfo(iA.Identity().IP).Latest; !latest.Before(foreignTime) {
+				t.Errorf("recorded %v as the router's latest time from a frame for another router, dated %v", latest, foreignTime)
+			}
+		})
+	}
+}
+
+// TestResponseOfSameSideChangesNothing checks that a router refuses the response
+// of a router that is on the same side of the handshake, both servers or both
+// clients, without recording its signed time as the router's latest or
+// reserving the router, although the response echoes this router's challenge: a
+// node that dialled both routers, or that both dialled, can relay one, which
+// would otherwise make this router refuse the other's frames on their way.
+func TestResponseOfSameSideChangesNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, client := range map[string]bool{"servers": false, "clients": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			iA, iB := introducedTestInstances(t)
+			a, requestA, err := New(iA, nil).createPeeringRequest(client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, requestB, err := New(iB, nil).createPeeringRequest(client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = b.handle(requestA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			responseA, err := a.handle(requestB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed := responseA.SequenceTime()
+			_, err = b.handle(responseA)
+			if err == nil {
+				t.Fatal("took the response of a router on the same side")
+			}
+			if latest := iB.State().ReplayInfo(iA.Identity().IP).Latest; !latest.Before(signed) {
+				t.Errorf("recorded %v as the router's latest time from a refused response dated %v", latest, signed)
+			}
+			if b.reserved.IsValid() {
+				t.Error("reserved the router for a refused response")
+			}
+		})
+	}
+}
+
+// TestClientRecordsNoTimeOfResponseAsAck checks that the client of a handshake
+// refuses a response that the server signed for it in another handshake when it
+// waits for the server's ack, without recording its signed time as the router's
+// latest: anyone who dials the server and relays a request of the client gets
+// one, which would otherwise make the client refuse the ack on its way.
+func TestClientRecordsNoTimeOfResponseAsAck(t *testing.T) {
+	t.Parallel()
+
+	iClient, iServer := introducedTestInstances(t)
+	client, requestClient, err := New(iClient, nil).createPeeringRequest(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, requestServer, err := New(iServer, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.handle(requestServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.handle(requestClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.handle(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other, _, err := New(iServer, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, relayed, err := New(iClient, nil).createPeeringRequest(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passedOff, err := other.handle(relayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := passedOff.SequenceTime()
+	_, err = client.handle(passedOff)
+	if err == nil {
+		t.Fatal("client took a response as the server's ack")
+	}
+	if latest := iClient.State().ReplayInfo(iServer.Identity().IP).Latest; !latest.Before(signed) {
+		t.Errorf("recorded %v as the router's latest time from a response dated %v", latest, signed)
 	}
 }
 

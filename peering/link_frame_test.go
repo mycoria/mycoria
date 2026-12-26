@@ -23,26 +23,36 @@ var (
 	testRouterB = netip.MustParseAddr("fd00::b")
 )
 
+// testKeyExchange runs a key exchange of the given suite between the routers
+// clientIP, the client, and serverIP, and returns the encryption sessions of
+// both ends, with the exchange keys still there.
+func testKeyExchange(tb testing.TB, clientIP, serverIP netip.Addr, suite string) (client, server *state.EncryptionSession) {
+	tb.Helper()
+
+	client = state.NewEncryptionSession(clientIP, serverIP)
+	server = state.NewEncryptionSession(serverIP, clientIP)
+	offers, err := client.InitKeyClientStart([]string{suite})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	kxKey, kxType, err := server.InitKeyServer(offers, []string{suite})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	err = client.InitKeyClientComplete(kxKey, kxType)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return client, server
+}
+
 // newTestLinkSessions runs a key exchange of the given suite between router A,
 // the client, and router B, and returns the link sessions of both ends.
 func newTestLinkSessions(tb testing.TB, suite string) (client, server *state.EncryptionSession) {
 	tb.Helper()
 
-	c := state.NewEncryptionSession(testRouterA, testRouterB)
-	s := state.NewEncryptionSession(testRouterB, testRouterA)
-	offers, err := c.InitKeyClientStart([]string{suite})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	kxKey, kxType, err := s.InitKeyServer(offers, []string{suite})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	err = c.InitKeyClientComplete(kxKey, kxType)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	client, err = c.DeriveSessionFromKX(linkFramesPurpose)
+	c, s := testKeyExchange(tb, testRouterA, testRouterB, suite)
+	client, err := c.DeriveSessionFromKX(linkFramesPurpose)
 	if err != nil {
 		tb.Fatal(err)
 	}
