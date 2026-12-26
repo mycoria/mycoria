@@ -31,8 +31,8 @@ github.com/mitchellh/reflectwalk v1.0.2 h1:G2LzWKi524PWgd3mLHV8Y5k7s6XUvT0Gef6zx
 github.com/mitchellh/reflectwalk v1.0.2/go.mod h1:mSTlrgnPZtwu0c4WaC2kGObEpuNDbx0jmZXqmk4esnw=
 github.com/mr-tron/base58 v1.3.1 h1:hAtebvPOZW2ogM8DHhBYelUF3wB8KuZSzOpMgsQaLG8=
 github.com/mr-tron/base58 v1.3.1/go.mod h1:2BuubE67DCSWwVfx37JWNG8emOC0sHEU4/HpcYgCLX8=
-github.com/mycoria/crop v0.5.0 h1:jbBemLHUrC3TO6UOQun9Wsw1kiMN94Ikt2ydeRZIlNE=
-github.com/mycoria/crop v0.5.0/go.mod h1:wIA2mJzLsX8vV5yht+YPCooDccPUIphDySNouzn5XQs=
+github.com/mycoria/crop v0.5.1 h1:ZHJ/2D0SXj43c511lNU7a0ZjD34ugOna4ef1q71Qkxw=
+github.com/mycoria/crop v0.5.1/go.mod h1:8zIu25gY3lbsHwKBNEAqZf5uBZsOG2Cwi+2SQWLDVRw=
 github.com/pierrec/lz4/v4 v4.1.35 h1:gb6cKNrUwWd1R9W3Vo5o+ahQ61JgPMQmNJQqPkmrW7I=
 github.com/pierrec/lz4/v4 v4.1.35/go.mod h1:R7aiqKav9M7+k1JW19D7y7rcavDvw9Te/YTdFJyNXBs=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=

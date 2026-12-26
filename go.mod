@@ -12,7 +12,7 @@ require (
 	github.com/mdlayher/ndp v1.1.0
 	github.com/miekg/dns v1.1.74
 	github.com/mitchellh/copystructure v1.2.0
-	github.com/mycoria/crop v0.5.0
+	github.com/mycoria/crop v0.5.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	github.com/tevino/abool v1.2.0
