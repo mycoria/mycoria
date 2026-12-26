@@ -265,7 +265,7 @@ func (state *State) RoutersWithAckDue(now time.Time) []netip.Addr {
 
 	due := make([]netip.Addr, 0, 8)
 	for _, s := range sessions {
-		if s.Encryption().AckDue(now) {
+		if s.currentEncryption().AckDue(now) {
 			due = append(due, s.id)
 		}
 	}

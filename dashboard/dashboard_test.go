@@ -3,11 +3,19 @@ package dashboard
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/mgr"
+	"github.com/mycoria/mycoria/state"
 )
 
 // TestNewGivesManager checks that New gives the dashboard a manager, so that
@@ -37,4 +45,62 @@ func TestNewGivesManager(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept", acceptHTML)
 	d.render(httptest.NewRecorder(), req, "missing", nil)
+}
+
+// TestOverviewShowsRouters checks that the overview page shows the round trip
+// and the loss of the frames to each router, as HTML and as text, and a dash
+// for a round trip that was not measured, which would read as an immediate
+// answer otherwise.
+func TestOverviewShowsRouters(t *testing.T) {
+	t.Parallel()
+
+	identity, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Dashboard{
+		mgr:      mgr.New("dashboard"),
+		instance: &testInstance{config: config.MakeTestConfig(config.Store{}), identity: identity},
+	}
+	err = d.loadTemplates(templateFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	measured, unmeasured := netip.MustParseAddr("fd00::1"), netip.MustParseAddr("fd00::2")
+	data := overviewData{
+		RequestToken: &RequestToken{},
+		MemStats:     new(runtime.MemStats),
+		Routers: []state.RouterQuality{
+			{Router: measured, Loss: 25, RoundTrip: 23456 * time.Microsecond},
+			{Router: unmeasured},
+		},
+	}
+	for accept, want := range map[string][]string{
+		acceptHTML:   {measured.StringExpanded(), "23.5ms", "25%", unmeasured.StringExpanded(), "-", "0%"},
+		"text/plain": {measured.StringExpanded() + " 23.5ms round trip, 25% loss\n", unmeasured.StringExpanded() + " - round trip, 0% loss\n"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		d.render(rec, req, "overview", data)
+		_, page, ok := strings.Cut(rec.Body.String(), "Encrypted Traffic")
+		if !ok {
+			t.Fatalf("%s: no section of the routers", accept)
+		}
+		if accept == acceptHTML {
+			// Compare the texts of the cells.
+			page, _, _ = strings.Cut(page, "</table>")
+			_, page, _ = strings.Cut(page, "<tbody>")
+			page = regexp.MustCompile(`<[^>]*>`).ReplaceAllString(page, "")
+			if got := strings.Fields(page); !slices.Equal(got, want) {
+				t.Errorf("%s: got the cells %q, want %q", accept, got, want)
+			}
+			continue
+		}
+		for _, line := range want {
+			if !strings.Contains(page, line) {
+				t.Errorf("%s: %q not on the page:\n%s", accept, line, page)
+			}
+		}
+	}
 }

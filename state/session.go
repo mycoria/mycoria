@@ -193,6 +193,16 @@ func (s *Session) DropEncryptionSession(encSession *EncryptionSession) bool {
 	return dropped
 }
 
+// currentEncryption returns the encryption session, or nil if there is none. It
+// makes none, as Encryption does, so that going through all routers does not
+// make one for each of them.
+func (s *Session) currentEncryption() *EncryptionSession {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	return s.encryption
+}
+
 // Encryption returns the encryption session.
 func (s *Session) Encryption() *EncryptionSession {
 	s.lock.Lock()

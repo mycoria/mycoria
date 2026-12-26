@@ -848,11 +848,11 @@ func TestOpenAcked(t *testing.T) {
 					t.Fatal(err)
 				}
 				// A forged message records no ack, which would hide the lag.
-				_, behind, err := client.OpenAcked(tt.prio, nil, sealed[:len(sealed)-1], testAdditionalData, ^uint64(0))
+				_, behind, err := client.OpenAcked(tt.prio, nil, sealed[:len(sealed)-1], testAdditionalData, ^uint64(0), 100)
 				if err == nil || behind {
 					t.Fatalf("%s: forged message opened: %v, behind %v", tt.name, err, behind)
 				}
-				_, got, err = client.OpenAcked(tt.prio, nil, sealed, testAdditionalData, ack)
+				_, got, err = client.OpenAcked(tt.prio, nil, sealed, testAdditionalData, ack, 100)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -862,7 +862,7 @@ func TestOpenAcked(t *testing.T) {
 			}
 		})
 	}
-	_, behind, err := sessionOfA().OpenAcked(false, nil, []byte("sealed"), nil, 0)
+	_, behind, err := sessionOfA().OpenAcked(false, nil, []byte("sealed"), nil, 0, 100)
 	if !errors.Is(err, ErrEncryptionNotSetUp) || behind {
 		t.Errorf("a session without keys: %v, behind %v", err, behind)
 	}

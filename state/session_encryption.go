@@ -61,6 +61,9 @@ type sessionClass struct {
 	// traffic, which the router acknowledges also when it sends nothing
 	// back; see ackAfter.
 	traffic bool
+	// quality measures how the frames of the class get to the router, only
+	// if traffic is set.
+	quality sendQuality
 }
 
 // Sealer seals the frames of a class with its session cipher: see
@@ -91,6 +94,11 @@ func (c *sessionClass) Seal(dst, plaintext, additionalData []byte) ([]byte, uint
 	c.keys.unansweredTraffic.Store(0)
 	if c.traffic {
 		startClock(&c.keys.unansweredSeal)
+		// Time only the highest frame: the router may have acknowledged a
+		// later one than a frame whose Seal returned late already.
+		if seq == c.sealed.Load() {
+			c.quality.frameSealed(seq)
+		}
 	}
 	return sealed, seq, nil
 }
@@ -635,7 +643,8 @@ func (s *EncryptionSession) Open(prio bool, dst, sealed, additionalData []byte) 
 }
 
 // OpenAcked is Open for a message that carries the router's acknowledgement
-// of the class's frames, ack. Once the message opened, it records the ack and
+// of the class's frames, ack, and its receive rate, recvRate, which must be
+// authenticated with the message, as part of additionalData. Once the message opened, it records the ack and
 // returns whether the highest one lags more than ackLagLimit, half a crop key
 // period, behind the highest sequence number sealed in the class: close to
 // where the router can no longer open them, as a receiver that missed a whole
@@ -645,14 +654,18 @@ func (s *EncryptionSession) Open(prio bool, dst, sealed, additionalData []byte) 
 // opened, so that no one but the router can make the session give up its keys
 // through an ack, and records it with the cipher that opened the message, so
 // that an ack never counts for the keys of a key exchange that replaced them
-// meanwhile, whose numbers start again.
-func (s *EncryptionSession) OpenAcked(prio bool, dst, sealed, additionalData []byte, ack uint64) (plaintext []byte, ackBehind bool, err error) {
+// meanwhile, whose numbers start again. The highest ack of the regular frames
+// and the receive rate with it make up the session's Quality.
+func (s *EncryptionSession) OpenAcked(prio bool, dst, sealed, additionalData []byte, ack uint64, recvRate uint8) (plaintext []byte, ackBehind bool, err error) {
 	plaintext, class, err := s.open(prio, dst, sealed, additionalData)
 	if err != nil {
 		return nil, false, err
 	}
 	raiseTo(&class.acked, ack)
 	acked, sealedSeq := class.acked.Load(), class.sealed.Load()
+	if class.traffic && ack != 0 && ack == acked {
+		class.quality.frameAcked(ack, recvRate)
+	}
 	return plaintext, sealedSeq > acked && sealedSeq-acked > ackLagLimit, nil
 }
 

@@ -120,6 +120,39 @@
 
 <div class="card bg-body-tertiary border-0 text-body-emphasis m-3 overflow-hidden">
   <div class="card-header bg-body-secondary text-body-emphasis">
+    <strong>Encrypted Traffic</strong>
+  </div>
+  <div class="card-body p-0">
+
+    <table class="table table-hover mb-0 fw-light font-monospace">
+      <thead>
+        <tr>
+          <th scope="col" class="bg-body-tertiary">Router</th>
+          <th scope="col" class="bg-body-tertiary" title="Shortest of the latest round trips. Longer than the way there and back while the router sends little.">Round Trip</th>
+          <th scope="col" class="bg-body-tertiary" title="Of the latest 64 frames sent to the router">Loss</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{ range .Page.Routers }}
+        <tr>
+          <td class="bg-body-tertiary">
+            {{ .Router.StringExpanded }}
+          </td>
+          <td class="bg-body-tertiary">
+            {{ if .RoundTrip }}{{ .RoundTrip.Round 100000 }}{{ else }}-{{ end }}
+          </td>
+          <td class="bg-body-tertiary">
+            {{ .Loss }}%
+          </td>
+        </tr>
+        {{ end }}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card bg-body-tertiary border-0 text-body-emphasis m-3 overflow-hidden">
+  <div class="card-header bg-body-secondary text-body-emphasis">
     <strong>Connections</strong>
   </div>
   <div class="card-body p-0">
