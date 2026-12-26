@@ -16,6 +16,7 @@ import (
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
+	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
 )
 
@@ -65,6 +66,9 @@ type PingHeader struct {
 // PingHandler handles ping messages of a type.
 type PingHandler interface {
 	Type() string
+	// Handle handles the ping of the frame. It leaves the frame to the
+	// caller, which returns it to the pool, also when it succeeds: it keeps
+	// neither the frame nor any of its data, and sends only copies of it.
 	Handle(w *mgr.WorkerCtx, f frame.Frame, pingHdr *PingHeader, pingData []byte) error
 	Clean(w *mgr.WorkerCtx) error
 }
@@ -116,8 +120,14 @@ func (r *Router) handlePing(w *mgr.WorkerCtx, f frame.Frame) error {
 		return fmt.Errorf("unknown ping type %s", hdr.PingType)
 	}
 
-	// Handle ping.
-	return handler.Handle(w, f, hdr, data)
+	// Handle ping. The frame handler returns the frame to the pool when this
+	// returns an error.
+	err = handler.Handle(w, f, hdr, data)
+	if err != nil {
+		return err
+	}
+	f.ReturnToPool()
+	return nil
 }
 
 type sendPingOpts struct { //nolint:maligned
@@ -169,41 +179,54 @@ func (r *Router) sendPingMsg(opts sendPingOpts) error {
 
 	// Send frame on all links.
 	if f.DstIP() == m.RouterAddress {
-		links := r.instance.Peering().GetLinks()
-		for i, link := range links {
-			// Clone frame for all but last link.
-			var sendFrame frame.Frame
-			if i < len(links)-1 {
-				sendFrame = f.Clone()
-			} else {
-				sendFrame = f
-			}
-
-			// Forward to link.
-			err := r.instance.Switch().ForwardByPeer(sendFrame, link.Peer())
-			if err != nil {
-				// TODO: Continue sending if one fails.
-				return fmt.Errorf("send ping frame to %s: %w", link.Peer(), err)
-			}
+		err = sendToEach(f, r.instance.Peering().GetLinks(), nil, r.instance.Switch().ForwardByPeer)
+		if err != nil {
+			return fmt.Errorf("send ping frame: %w", err)
 		}
 		return nil
 	}
 
-	// Send frame.
-	// Send to peer.
+	// Send to peer, or route to destination. On an error, the frame is still
+	// this router's.
 	if !opts.dst.IsValid() {
 		err = r.instance.Switch().ForwardByPeer(f, opts.peer)
 		if err != nil {
+			f.ReturnToPool()
 			return fmt.Errorf("send ping frame to peer: %w", err)
 		}
 		return nil
 	}
-	// Route to destination.
 	err = r.RouteFrame(f)
 	if err != nil {
+		f.ReturnToPool()
 		return fmt.Errorf("send ping frame: %w", err)
 	}
 	return nil
+}
+
+// sendToEach sends a copy of f to the peer of each of the links that skip,
+// which may be nil, does not skip, through send, and then returns f to the
+// pool, so that no frame is left over, also without links. A copy whose send
+// fails goes back to the pool, and the other links still get theirs; it
+// returns the first such error. The caller must not use f after.
+func sendToEach(f frame.Frame, links []peering.Link, skip func(peering.Link) bool, send func(frame.Frame, netip.Addr) error) error {
+	defer f.ReturnToPool()
+
+	var firstErr error
+	for _, link := range links {
+		if skip != nil && skip(link) {
+			continue
+		}
+		c := f.Clone()
+		err := send(c, link.Peer())
+		if err != nil {
+			c.ReturnToPool()
+			if firstErr == nil {
+				firstErr = fmt.Errorf("send to %s: %w", link.Peer(), err)
+			}
+		}
+	}
+	return firstErr
 }
 
 // pingFrame returns the frame of the ping of opts: sealed with the session of
@@ -249,12 +272,14 @@ func (r *Router) pingFrame(opts sendPingOpts, now time.Time) (frame.Frame, error
 		// Sign or encrypt with the existing session.
 		err = f.Seal(session)
 		if err != nil {
+			f.ReturnToPool()
 			return nil, fmt.Errorf("sign frame: %w", err)
 		}
 
 	case opts.msgType.IsEncrypted():
 		// If there is no session and the message type is encrypted,
 		// abort with error.
+		f.ReturnToPool()
 		return nil, errors.New("encryption is not set up")
 
 	default:
@@ -262,6 +287,7 @@ func (r *Router) pingFrame(opts sendPingOpts, now time.Time) (frame.Frame, error
 		f.SetSequenceTime(now.Round(state.DefaultPrecision).Add(-state.DefaultPrecision))
 		err = f.Sign(r.instance.Identity().KeyPair)
 		if err != nil {
+			f.ReturnToPool()
 			return nil, fmt.Errorf("sign frame: %w", err)
 		}
 	}

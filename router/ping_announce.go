@@ -37,8 +37,11 @@ var errAnnouncementIsLooping = errors.New("announcement is looping")
 type AnnouncePingHandler struct {
 	r *Router
 
-	// send sends an announcement frame to a peer; a test can replace it.
-	send func(f frame.Frame, peer netip.Addr) error
+	// send sends an announcement frame to a peer, and links returns the
+	// links to forward announcements on; a test can replace them. On an
+	// error, send leaves the frame to the caller.
+	send  func(f frame.Frame, peer netip.Addr) error
+	links func() []peering.Link
 }
 
 var _ PingHandler = &AnnouncePingHandler{}
@@ -49,6 +52,9 @@ func NewAnnouncePingHandler(r *Router) *AnnouncePingHandler {
 		r: r,
 		send: func(f frame.Frame, peer netip.Addr) error {
 			return r.instance.Switch().ForwardByPeer(f, peer)
+		},
+		links: func() []peering.Link {
+			return r.instance.Peering().GetLinks()
 		},
 	}
 }
@@ -138,11 +144,17 @@ func (h *AnnouncePingHandler) announce(msg *AnnouncePingMsg, peer netip.Addr, no
 	if err != nil {
 		return err
 	}
-	return h.send(f, peer)
+	err = h.send(f, peer)
+	if err != nil {
+		f.ReturnToPool()
+		return err
+	}
+	return nil
 }
 
-// Handle handles incoming ping frames.
-func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHeader, data []byte) error {
+// Handle handles incoming ping frames. What it keeps of the announcement, and
+// the frames that it forwards, are copies.
+func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, _ *PingHeader, data []byte) error {
 	// Get recv link.
 	recvLink := f.RecvLink()
 	if recvLink == nil {
@@ -258,7 +270,7 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingH
 	var forwardTo []peering.Link
 	if f.DstIP() == m.RouterAddress {
 		// If announcement is destined for all routers, forward to all links.
-		forwardTo = h.r.instance.Peering().GetLinks()
+		forwardTo = h.links()
 	} else {
 		// Otherwise, only forward to best next hop.
 		rte, _ := h.r.table.LookupNearestRoute(f.DstIP())
@@ -334,8 +346,9 @@ forwardToPeers:
 			)
 			continue forwardToPeers
 		}
-		err = h.r.instance.Switch().ForwardByPeer(fwd, sendLink.Peer())
+		err = h.send(fwd, sendLink.Peer())
 		if err != nil {
+			fwd.ReturnToPool()
 			w.Warn(
 				"failed to route forwarded announce ping",
 				"src", f.SrcIP(),

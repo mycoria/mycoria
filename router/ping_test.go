@@ -17,7 +17,10 @@ import (
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/mgr"
+	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 )
 
 // TestPingMessageKnownAnswers pins the encoding of ping messages: a signed
@@ -379,6 +382,123 @@ func TestHopPingsAreAnnouncements(t *testing.T) {
 			_, _, err = receiver.parsePingMsg(f)
 			if !errors.Is(err, test.again) {
 				t.Errorf("second copy: got %v, want %v", err, test.again)
+			}
+		})
+	}
+}
+
+// TestHandlePingReturnsFrame checks that the frame of a ping of any type goes
+// back to the pool once its handler took the ping, as each frame costs a new
+// slice otherwise, at a rate that any router can drive, and stays with the
+// caller, which returns it, if the handler fails: a second return would panic.
+func TestHandlePingReturnsFrame(t *testing.T) {
+	t.Parallel()
+
+	for _, handlerErr := range []error{nil, errors.New("refused")} {
+		t.Run(fmt.Sprintf("handler returns %v", handlerErr), func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			err := receiver.RegisterPingHandler(testPingHandler{handlerErr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := sender.instance.Identity()
+			data, err := sender.pingMessage(sendPingOpts{
+				msgType:  frame.RouterPing,
+				pingID:   newPingID(),
+				pingType: testPingHandler{}.Type(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := frame.NewFrameBuilder().NewFrameV2(id.IP, receiver.instance.Identity().IP, frame.RouterPing, nil, data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.SetSequenceTime(time.Now())
+			err = f.Sign(id.KeyPair)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = receiver.handlePing(testWorker(t), f)
+			if !errors.Is(err, handlerErr) {
+				t.Fatalf("got %v, want %v", err, handlerErr)
+			}
+			if returned := testutil.ReturnedToPool(f); returned != (handlerErr == nil) {
+				t.Errorf("frame returned to the pool: %v, want %v", returned, handlerErr == nil)
+			}
+		})
+	}
+}
+
+// testPingHandler handles pings of the type "test" by returning err.
+type testPingHandler struct{ err error }
+
+func (h testPingHandler) Type() string               { return "test" }
+func (h testPingHandler) Clean(*mgr.WorkerCtx) error { return nil }
+func (h testPingHandler) Handle(*mgr.WorkerCtx, frame.Frame, *PingHeader, []byte) error {
+	return h.err
+}
+
+// TestSendToEachReturnsFrames checks that sendToEach sends a copy of the
+// frame to each link that it does not skip, in order, also after a send
+// failed, and returns every frame to the pool once: the copies whose send
+// failed and the frame itself, also without links, so that a frame sent to
+// all routers is not lost, and none is returned twice, which panics.
+func TestSendToEachReturnsFrames(t *testing.T) {
+	t.Parallel()
+
+	links := []peering.Link{
+		testLink{peer: netip.MustParseAddr("fd00::1")},
+		testLink{peer: netip.MustParseAddr("fd00::2")},
+		testLink{peer: netip.MustParseAddr("fd00::3")},
+	}
+	for _, test := range []struct {
+		name    string
+		links   []peering.Link
+		skip    func(peering.Link) bool
+		failing int // 0-based index of the send that fails; -1 for none
+		want    []netip.Addr
+	}{
+		{"no links", nil, nil, -1, nil},
+		{"all sent", links, nil, -1, []netip.Addr{links[0].Peer(), links[1].Peer(), links[2].Peer()}},
+		{"first fails", links, nil, 0, []netip.Addr{links[0].Peer(), links[1].Peer(), links[2].Peer()}},
+		{"one skipped", links, func(l peering.Link) bool { return l.Peer() == links[1].Peer() }, 1, []netip.Addr{links[0].Peer(), links[2].Peer()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			f, err := frame.NewFrameBuilder().NewFrameV2(netip.MustParseAddr("fd00::9"), m.RouterAddress, frame.RouterPing, nil, []byte("ping"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []netip.Addr
+			frames := []frame.Frame{f}
+			err = sendToEach(f, test.links, test.skip, func(c frame.Frame, peer netip.Addr) error {
+				if c == f {
+					t.Error("sent the frame itself, not a copy")
+				}
+				frames = append(frames, c)
+				got = append(got, peer)
+				if len(got)-1 == test.failing {
+					return errors.New("link down")
+				}
+				// A link returns the frame that it took.
+				c.ReturnToPool()
+				return nil
+			})
+			if (err != nil) != (test.failing >= 0) {
+				t.Errorf("error %v, want one: %v", err, test.failing >= 0)
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("sent to %v, want %v", got, test.want)
+			}
+			for i, fr := range frames {
+				if !slices.Contains(frames[:i], fr) && !testutil.ReturnedToPool(fr) {
+					t.Errorf("frame %d not returned to the pool", i)
+				}
 			}
 		})
 	}

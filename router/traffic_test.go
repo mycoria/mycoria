@@ -13,6 +13,7 @@ import (
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 	"github.com/mycoria/mycoria/tun"
 )
 
@@ -639,7 +640,8 @@ func TestBadPacketReturnsFrameOnce(t *testing.T) {
 // TestRejectsOnlyValidPackets checks that a router that does not handle
 // traffic rejects a packet only once it passed the integrity check, with an
 // error that names this router as the destination, as receivers require, and
-// that an invalid packet gets no error.
+// returns the frame of the rejected packet to the pool; and that an invalid
+// packet gets no error.
 func TestRejectsOnlyValidPackets(t *testing.T) {
 	t.Parallel()
 
@@ -693,6 +695,9 @@ func TestRejectsOnlyValidPackets(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !testutil.ReturnedToPool(f) {
+				t.Error("rejected packet's frame not returned to the pool")
 			}
 			if len(sent) != 1 || sent[0].dst != senderIP || errCode(sent[0].pingCode) != pingCodeErrorRejected {
 				t.Fatalf("sent %+v, want one \"rejected\" error to the sender", sent)

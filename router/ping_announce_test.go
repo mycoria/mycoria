@@ -18,6 +18,7 @@ import (
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 )
 
 // TODO: Unit test announce ping. Requires quite some setup to do.
@@ -457,7 +458,8 @@ func (l testLink) Latency() uint16            { return 1 }
 // announcement once per peer that delivers it, so that a peer cannot make it
 // verify, sign and forward the origin's latest announcement again by
 // replaying it, while the copies that other peers deliver are still handled.
-// The steps run in order on one receiving router.
+// The handler leaves the frame of every copy to its caller, which returns it to
+// the pool: a second return would panic. The steps run in order on one receiving router.
 func TestAnnouncementReplayFromPeer(t *testing.T) {
 	t.Parallel()
 
@@ -491,7 +493,9 @@ func TestAnnouncementReplayFromPeer(t *testing.T) {
 		if handled := err == nil; handled != step.handled {
 			t.Errorf("%s: handled %v (%v), want %v", step.name, handled, err, step.handled)
 		}
-		f.ReturnToPool()
+		if testutil.ReturnedToPool(f) {
+			t.Errorf("%s: frame not left to the caller", step.name)
+		}
 	}
 }
 
@@ -501,7 +505,8 @@ func TestAnnouncementReplayFromPeer(t *testing.T) {
 // take the copies through each peer as copies of one announcement, and none
 // can make them refuse the others as delayed; that a receiver takes the
 // cycle's announcements of both links, through both peers; and that a link
-// whose frame fails to send does not keep the other from its own.
+// whose frame fails to send does not keep the other from its own, and its
+// frame goes back to the pool.
 func TestAnnounceOnceToEachLink(t *testing.T) {
 	t.Parallel()
 
@@ -517,11 +522,16 @@ func TestAnnounceOnceToEachLink(t *testing.T) {
 		peer netip.Addr
 	}
 	var sends []sent
+	var taken []frame.Frame
 	sender.AnnouncePing.send = func(f frame.Frame, peer netip.Addr) error {
-		sends = append(sends, sent{f, peer})
+		// Keep a copy, as the frame goes back to the pool: a link returns
+		// the frame that it took, and the caller one that failed.
+		sends = append(sends, sent{f.Clone(), peer})
+		taken = append(taken, f)
 		if len(sends) == 1 {
 			return errors.New("link down")
 		}
+		f.ReturnToPool()
 		return nil
 	}
 	// A cycle dated ahead of the clock, so that no frame dated as it is built
@@ -531,6 +541,14 @@ func TestAnnounceOnceToEachLink(t *testing.T) {
 
 	if len(sends) != len(links) {
 		t.Fatalf("sent %d announcements, want one to each of %d links", len(sends), len(links))
+	}
+	for i, f := range taken {
+		// A frame that the pool handed out again, for a later announcement or
+		// for the copy of one, went back before.
+		reused := slices.Contains(taken[:i], f) || slices.ContainsFunc(sends, func(s sent) bool { return s.f == f })
+		if !reused && !testutil.ReturnedToPool(f) {
+			t.Errorf("announcement frame %d not returned to the pool", i)
+		}
 	}
 	cycleTime := cycle.Round(state.DefaultPrecision).Add(-state.DefaultPrecision)
 	for i, s := range sends {
@@ -564,7 +582,6 @@ func TestAnnounceOnceToEachLink(t *testing.T) {
 		if err != nil {
 			t.Errorf("announcement %d through %s not handled: %v", i, link.Peer(), err)
 		}
-		forwarded.ReturnToPool()
 		s.f.ReturnToPool()
 	}
 }

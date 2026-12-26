@@ -274,9 +274,12 @@ func (r *Router) handleUnsolicitedFrame(f frame.Frame) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrWouldLoop):
-		if err := r.ErrorPing.SendUnreachable(f.SrcIP(), f.DstIP()); err != nil {
+		err = r.ErrorPing.SendUnreachable(f.SrcIP(), f.DstIP())
+		if err != nil {
 			return fmt.Errorf("send unreachable ping: %w", err)
 		}
+		// A handler that returns nil is done with the frame.
+		f.ReturnToPool()
 		return nil
 	default:
 		return err

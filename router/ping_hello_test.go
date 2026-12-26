@@ -24,6 +24,7 @@ import (
 	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/switchr"
+	"github.com/mycoria/mycoria/testutil"
 	"github.com/mycoria/mycoria/tun"
 )
 
@@ -412,7 +413,8 @@ func TestHelloFastResponse(t *testing.T) {
 // that it has no keys for with "no encryption keys" while its hello to their
 // sender waits for the response or handles it: the sender already set up the
 // keys of the hello and would drop them. Without a hello, or after the
-// response, it does answer.
+// response, it does answer. Either way it returns the frame, which it drops,
+// to the pool.
 func TestTrafficWhileHelloPending(t *testing.T) {
 	t.Parallel()
 
@@ -488,6 +490,9 @@ func TestTrafficWhileHelloPending(t *testing.T) {
 			err = client.handleIncomingTraffic(w, f)
 			if test.pending && err != nil {
 				t.Fatal(err)
+			}
+			if err == nil && !testutil.ReturnedToPool(f) {
+				t.Error("dropped frame not returned to the pool")
 			}
 			sentNoKeys := sentErrors(serverIP, pingCodeErrorNoEncryptionKeys) > 0
 			if sentNoKeys == test.pending {

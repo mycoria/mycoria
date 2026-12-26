@@ -31,7 +31,9 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 			if err != nil {
 				return err
 			}
-			return nil // TODO: Do we need to return the frame to pool here?
+			// A handler that returns nil is done with the frame.
+			f.ReturnToPool()
+			return nil
 		}
 		return fmt.Errorf("unseal: %w", err)
 	}
@@ -75,6 +77,7 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		if err != nil {
 			return fmt.Errorf("send rejected ping: %w", err)
 		}
+		f.ReturnToPool()
 		return nil
 	}
 	// Check policy.

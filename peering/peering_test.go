@@ -20,6 +20,7 @@ import (
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 )
 
 // testLink returns a link to peer over one end of a pipe, so that Close can
@@ -1150,6 +1151,37 @@ func TestLinkSetupWithIdentityTypes(t *testing.T) {
 						t.Fatalf("peer not in the table with key pair type %s", kpType)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestSendReturnsDroppedFrame checks that a link whose send queue is full
+// returns the frame that it drops to the pool, for priority and regular
+// frames, so that frames dropped under load do not each cost a new slice.
+func TestSendReturnsDroppedFrame(t *testing.T) {
+	t.Parallel()
+
+	for _, prio := range []bool{true, false} {
+		t.Run(fmt.Sprintf("priority %v", prio), func(t *testing.T) {
+			t.Parallel()
+
+			// Unbuffered queues that no one reads are full.
+			link := &LinkBase{sendQueuePrio: make(chan frame.Frame), sendQueueRegl: make(chan frame.Frame)}
+			f, err := frame.NewFrameBuilder().NewFrameV2(netip.MustParseAddr("fd00::1"), netip.MustParseAddr("fd00::2"), frame.RouterPing, nil, []byte("ping"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := link.Send
+			if prio {
+				send = link.SendPriority
+			}
+			err = send(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !testutil.ReturnedToPool(f) {
+				t.Error("dropped frame not returned to the pool")
 			}
 		})
 	}

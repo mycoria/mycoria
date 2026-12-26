@@ -15,17 +15,29 @@ import (
 
 const disconnectPingType = "disconnect"
 
-// DisconnectPingHandler handles announce pings.
+// DisconnectPingHandler handles disconnect pings.
 type DisconnectPingHandler struct {
 	r *Router
+
+	// links returns the links to forward disconnect pings on, and send sends
+	// a frame to a peer; a test can replace them. On an error, send leaves
+	// the frame to the caller.
+	links func() []peering.Link
+	send  func(f frame.Frame, peer netip.Addr) error
 }
 
 var _ PingHandler = &DisconnectPingHandler{}
 
-// NewDisconnectPingHandler returns a new announce ping handler.
+// NewDisconnectPingHandler returns a new disconnect ping handler.
 func NewDisconnectPingHandler(r *Router) *DisconnectPingHandler {
 	return &DisconnectPingHandler{
 		r: r,
+		links: func() []peering.Link {
+			return r.instance.Peering().GetLinks()
+		},
+		send: func(f frame.Frame, peer netip.Addr) error {
+			return r.instance.Switch().ForwardByPeer(f, peer)
+		},
 	}
 }
 
@@ -136,49 +148,21 @@ func (h *DisconnectPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *Pin
 		return errors.New("disconnect ping requires recv link for handling")
 	}
 
-	// Forward to peers.
-	links := h.r.instance.Peering().GetLinks()
-forwardToPeers:
-	for i, forwardLink := range links {
-		// Check if the announcement should be forwarded to this link.
-		switch {
-		case forwardLink == nil:
-			// Check if link is valid.
-			continue forwardToPeers
-
-		case forwardLink.Lite() &&
-			!h.r.instance.Config().Router.Lite:
-			// Do not send announcement to lite mode routers.
-			// Except, when this router is in lite mode too.
-			continue forwardToPeers
-
-		case forwardLink.Peer() == f.SrcIP():
-			// Do not send to announcing router.
-			continue forwardToPeers
-
-		case forwardLink.Peer() == recvLink.Peer():
-			// Do not send back to link where it came from.
-			continue forwardToPeers
-		}
-
-		// Clone frame for all but last link.
-		var sendFrame frame.Frame
-		if i < len(links)-1 {
-			sendFrame = f.Clone()
-		} else {
-			sendFrame = f
-		}
-
-		// Forward to link.
-		err := h.r.instance.Switch().ForwardByPeer(sendFrame, forwardLink.Peer())
-		if err != nil {
-			w.Warn(
-				"failed to forward disconnect ping",
-				"err", err,
-			)
-		}
+	// Forward to every peer but the origin and the peer that delivered it,
+	// and to lite routers only from a lite router.
+	lite := h.r.instance.Config().Router.Lite
+	err = sendToEach(f.Clone(), h.links(), func(link peering.Link) bool {
+		return link == nil ||
+			(link.Lite() && !lite) ||
+			link.Peer() == f.SrcIP() ||
+			link.Peer() == recvLink.Peer()
+	}, h.send)
+	if err != nil {
+		w.Warn(
+			"failed to forward disconnect ping",
+			"err", err,
+		)
 	}
-
 	return nil
 }
 

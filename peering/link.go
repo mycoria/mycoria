@@ -45,10 +45,12 @@ type Link interface {
 	// Lite returns whether the connected router is in lite mode.
 	Lite() bool
 
-	// SendPriority sends a priority frame to the peer.
+	// SendPriority queues a priority frame to the peer. It takes the frame,
+	// also when it drops it on a full queue, and returns it to the pool when
+	// done with it.
 	SendPriority(f frame.Frame) error
 
-	// Send sends a frame to the peer.
+	// Send queues a frame to the peer; see SendPriority.
 	Send(f frame.Frame) error
 
 	// LocalAddr returns the underlying local net.Addr of the connection.
@@ -221,20 +223,23 @@ func (link *LinkBase) Uptime() time.Duration {
 	return time.Since(link.started)
 }
 
-// SendPriority sends a priority frame to the peer.
+// SendPriority queues a priority frame to the peer. It takes the frame: on a
+// full queue, it drops it and returns it to the pool.
 func (link *LinkBase) SendPriority(f frame.Frame) error {
 	select {
 	case link.sendQueuePrio <- f:
 	default:
+		f.ReturnToPool()
 	}
 	return nil
 }
 
-// Send sends a frame to the peer.
+// Send queues a frame to the peer; see SendPriority.
 func (link *LinkBase) Send(f frame.Frame) error {
 	select {
 	case link.sendQueueRegl <- f:
 	default:
+		f.ReturnToPool()
 	}
 	return nil
 }

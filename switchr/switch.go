@@ -70,22 +70,31 @@ func (s *Switch) handler(w *mgr.WorkerCtx) error {
 	for {
 		select {
 		case f := <-s.input:
-			if err := s.handleFrame(f); err != nil {
-				w.Debug(
-					"failed to handle frame",
-					"router", f.SrcIP(),
-					"err", err,
-				)
-			}
+			s.handle(w, f)
 		case <-w.Done():
 			return nil
 		}
 	}
 }
 
+// handle switches the frame, and returns it to the pool if that fails: every
+// error comes before a link or the router took the frame.
+func (s *Switch) handle(w *mgr.WorkerCtx, f frame.Frame) {
+	err := s.handleFrame(f)
+	if err != nil {
+		w.Debug(
+			"failed to handle frame",
+			"router", f.SrcIP(),
+			"err", err,
+		)
+		f.ReturnToPool()
+	}
+}
+
 func (s *Switch) handleFrame(f frame.Frame) error {
-	// Ignore packets coming from myself.
+	// Drop frames from this router: a peer sent one back.
 	if f.SrcIP() == s.instance.Identity().IP {
+		f.ReturnToPool()
 		return nil
 	}
 
@@ -116,17 +125,21 @@ func (s *Switch) handleFrame(f frame.Frame) error {
 	return s.ForwardByLabel(f, nextHopLabel)
 }
 
+// escalateFrame hands the frame to the router. It takes the frame: on a full
+// router input, it drops it and returns it to the pool.
 func (s *Switch) escalateFrame(f frame.Frame) error {
 	select {
 	case s.routerInput <- f:
 	default:
+		f.ReturnToPool()
 	}
 	return nil
 }
 
 // ForwardByLabel forwards a frame by the given switch label. It refuses a
 // frame larger than frame.MaxForwardedFrameSize with
-// frame.ErrTooLargeToForward.
+// frame.ErrTooLargeToForward. On nil, the link took the frame; on an error,
+// the caller still has it, and returns it to the pool if it drops it.
 func (s *Switch) ForwardByLabel(f frame.Frame, nextHopLabel m.SwitchLabel) error {
 	if f.Size() > frame.MaxForwardedFrameSize {
 		return fmt.Errorf("%w: %d bytes", frame.ErrTooLargeToForward, f.Size())
@@ -141,7 +154,8 @@ func (s *Switch) ForwardByLabel(f frame.Frame, nextHopLabel m.SwitchLabel) error
 	return s.forwardToLink(f, link)
 }
 
-// ForwardByPeer forwards a frame by the given peer IP.
+// ForwardByPeer forwards a frame by the given peer IP; see ForwardByLabel for
+// who has the frame after it.
 func (s *Switch) ForwardByPeer(f frame.Frame, peerIP netip.Addr) error {
 	// Get link by switch label.
 	link := s.instance.Peering().GetLink(peerIP)
