@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -18,6 +19,7 @@ import (
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/mgr"
 	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/testutil"
@@ -1080,7 +1082,6 @@ func TestForwardNamesEachLink(t *testing.T) {
 	// The announcement as the peer delivers it, which the frame handler
 	// opened.
 	announcement, body := testAnnouncement(t, forwarder, origin, []*m.Address{peer})
-	defer announcement.ReturnToPool()
 	err = announcement.Unseal(forwarder.instance.State().GetSession(origin.IP))
 	if err != nil {
 		t.Fatal(err)
@@ -1125,8 +1126,9 @@ func TestForwardNamesEachLink(t *testing.T) {
 
 // TestForwardAnnouncementAfterHeldBackOne checks that a router forwards the
 // next announcement of a router also right after it forwarded one that a peer
-// held back: a peer that has an announcement that no other router got could
-// otherwise keep the next one from spreading by handing that on just before it. One dated
+// held back: a router announces itself on a new link alone, so that its peer
+// there has an announcement that no other router got, and could otherwise keep
+// each regular one from spreading by handing that on just before it. One dated
 // too soon after the last is not forwarded. The steps run in order on one
 // forwarding router.
 func TestForwardAnnouncementAfterHeldBackOne(t *testing.T) {
@@ -1163,8 +1165,8 @@ func TestForwardAnnouncementAfterHeldBackOne(t *testing.T) {
 		forwarded bool
 	}{
 		{"held back", held, testPath(forwarder, holder), fromHolder, true},
-		{"next", held.Add(announceForwardInterval), nil, fromOrigin, true},
-		{"too soon after", held.Add(announceForwardInterval + time.Second), nil, fromOrigin, false},
+		{"next", held.Add(announceSpacing), nil, fromOrigin, true},
+		{"too soon after", held.Add(announceSpacing + time.Second), nil, fromOrigin, false},
 	} {
 		announcement, body := testOriginAt(t, forwarder, origin, &AnnouncePingMsg{Expires: time.Now().Add(time.Hour)}, step.date)
 		f := testHops(t, forwarder, announcement, step.hops)
@@ -1190,3 +1192,144 @@ func TestForwardAnnouncementAfterHeldBackOne(t *testing.T) {
 func testPeer(n byte) netip.Addr { return netip.AddrFrom16([16]byte{0xfd, 15: n}) }
 
 func testPeerNumber(peer netip.Addr) byte { return peer.As16()[15] }
+
+// TestAnnounceWorker checks that a router announces itself on all its links
+// announceDelay after it started and every announceInterval, dated the same;
+// on a link that comes up in between at once, and on that one only; that it
+// announces itself at least announceSpacing apart, and so more than
+// announceForwardInterval, within which other routers would not forward it;
+// and that a router without a link announces itself as soon as it has one. The
+// steps run in order against one worker, on the clock of the test's bubble.
+func TestAnnounceWorker(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestRouter(t)
+		p := peering.New(nil, nil)             // only for its events
+		r.instance.(*testInstance).peering = p //nolint:forcetypeassert // Set by newTestRouter.
+		var links []peering.Link
+		r.AnnouncePing.links = func() []peering.Link { return slices.Clone(links) }
+		start := time.Now()
+		got := map[time.Duration][]byte{}
+		dates := map[time.Time]struct{}{}
+		r.AnnouncePing.send = func(f frame.Frame, peer netip.Addr) error {
+			defer f.ReturnToPool()
+			at := time.Since(start).Truncate(time.Second)
+			got[at] = append(got[at], testPeerNumber(peer))
+			dates[f.SequenceTime()] = struct{}{}
+			return nil
+		}
+		workers := mgr.New("test")
+		workers.Go("announce", r.announceWorker)
+
+		for _, step := range []struct {
+			at   time.Duration
+			peer byte
+			up   bool
+		}{
+			{20 * time.Second, 1, true},
+			{20 * time.Second, 2, true},
+			{25 * time.Second, 3, true},
+			{26 * time.Second, 4, true},
+			{27 * time.Second, 4, false},
+			{100 * time.Second, 5, true},
+			{319 * time.Second, 6, true},
+		} {
+			time.Sleep(step.at - time.Since(start) + time.Millisecond)
+			synctest.Wait() // for the worker's last look at the links
+			link := testLink{peer: testPeer(step.peer)}
+			event := peering.EventPeering{Peer: link.peer, State: peering.EventStateUp}
+			if step.up {
+				links = append(links, link)
+			} else {
+				event.State = peering.EventStateDown
+				links = slices.DeleteFunc(links, func(l peering.Link) bool { return l == peering.Link(link) })
+			}
+			p.PeeringEvents.Submit(&event)
+			synctest.Wait()
+		}
+		time.Sleep(5 * time.Minute)
+		workers.Cancel()
+		synctest.Wait()
+
+		// The worker looks once a second, announceOffset into it. The first
+		// cycle waits for a link, and the second one, due 300 s later, for
+		// announceSpacing after the link that came up right before.
+		want := map[time.Duration][]byte{
+			20 * time.Second:  {1, 2},
+			35 * time.Second:  {3},
+			100 * time.Second: {5},
+			319 * time.Second: {6},
+			334 * time.Second: {1, 2, 3, 5, 6},
+		}
+		if !maps.EqualFunc(got, want, slices.Equal) {
+			t.Errorf("announced %v, want %v", got, want)
+		}
+		if len(dates) != len(want) {
+			t.Errorf("announcements have %d dates, want one for each of %d cycles", len(dates), len(want))
+		}
+	})
+}
+
+// TestAnnouncementsApartFromReports checks that a router dates no
+// announcement close to a report of lost links, also after an interruption
+// that sets both off for the same second, when some links come back at once,
+// some a little later and some not: a router that gets the later-dated of the
+// two first refuses the other, so that it would miss the new link or keep the
+// routes over the lost one. Both workers start together, as in a router.
+func TestAnnouncementsApartFromReports(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestRouter(t)
+		p := peering.New(nil, nil)             // only for its events
+		r.instance.(*testInstance).peering = p //nolint:forcetypeassert // Set by newTestRouter.
+		links := func() []peering.Link {
+			return []peering.Link{testLink{peer: testPeer(1)}, testLink{peer: testPeer(2)}}
+		}
+		// Each worker writes one of the lists, and the test reads them once
+		// both ended.
+		var announced, reported []time.Time
+		record := func(dates *[]time.Time) func(frame.Frame, netip.Addr) error {
+			return func(f frame.Frame, _ netip.Addr) error {
+				*dates = append(*dates, f.SequenceTime())
+				f.ReturnToPool()
+				return nil
+			}
+		}
+		r.AnnouncePing.links, r.AnnouncePing.send = links, record(&announced)
+		r.DisconnectPing.links, r.DisconnectPing.send = links, record(&reported)
+		workers := mgr.New("test")
+		workers.Go("announce", r.announceWorker)
+		workers.Go("disconnect", r.disconnectWorker)
+
+		submit := func(peer byte, state peering.EventState) {
+			p.PeeringEvents.Submit(&peering.EventPeering{Peer: testPeer(peer), State: state})
+		}
+		time.Sleep(20*time.Second + 300*time.Millisecond)
+		for peer := range byte(3) {
+			submit(peer+1, peering.EventStateDown)
+		}
+		time.Sleep(100 * time.Millisecond)
+		submit(1, peering.EventStateUp)
+		time.Sleep(5 * time.Second)
+		submit(2, peering.EventStateUp)
+		time.Sleep(time.Minute)
+		workers.Cancel()
+		synctest.Wait()
+
+		// A cycle at the start, and one announcement for each link that came
+		// back, the second within the second of the report.
+		if len(announced) != 4 || len(reported) != 2 {
+			t.Fatalf("sent %d announcements and %d reports, want 4 and 2", len(announced), len(reported))
+		}
+		for _, a := range announced {
+			if apart := a.Sub(reported[0]).Abs(); apart < 400*time.Millisecond {
+				t.Errorf("announcement dated %v from a report", apart)
+			}
+		}
+		if apart := announced[3].Sub(reported[0]).Abs(); apart > time.Second {
+			t.Errorf("last announcement dated %v from the report, want them in the same second", apart)
+		}
+	})
+}

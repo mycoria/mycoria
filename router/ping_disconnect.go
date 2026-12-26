@@ -39,6 +39,11 @@ const (
 	// the least time between two such reports. It is longer than
 	// disconnectForwardInterval, so that a report that takes a few seconds
 	// less to arrive than the one before is still forwarded.
+	//
+	// A known limit: a link that was down for longer brings back at once only
+	// the routes to the two routers that it links, which announce themselves on
+	// it. The routes to the routers beyond it, which the report removed, come
+	// back with the next announcement of each, up to announceInterval later.
 	linkLossDelay = disconnectForwardInterval + 5*time.Second
 )
 

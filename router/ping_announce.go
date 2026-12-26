@@ -21,6 +21,25 @@ const (
 	announcePingType = "announce"
 	announceInterval = 5 * time.Minute
 
+	// announceDelay is how long after its start a router announces itself
+	// first, so that its first links are up by then.
+	announceDelay = 5 * time.Second
+
+	// announceSpacing is the least time between two announcements of this
+	// router, those of one cycle aside. It is longer than
+	// announceForwardInterval, so that other routers forward each of them.
+	announceSpacing = announceForwardInterval + 5*time.Second
+
+	// announceOffset is how long after a second that this router has run for
+	// it announces itself. The workers that report lost links and that keep
+	// the peers alive start together with the one that announces, and also
+	// send once a second: without the offset, their signed frames would be
+	// dated within a few milliseconds of an announcement, and a router that
+	// gets the later-dated one first refuses the other. A refused announcement
+	// is missing until the next cycle, and the routes of a refused report stay
+	// until they expire.
+	announceOffset = 500 * time.Millisecond
+
 	// maxAnnounceHops is the most routers that forward an announcement, each
 	// adding a hop attachment: it bounds the signatures that a router checks
 	// per announcement, and keeps an announcement of routers with
@@ -33,11 +52,11 @@ const (
 
 	// announceForwardInterval is how much later than the announcement of a router
 	// that this router forwarded last another must be dated for this router to
-	// forward it; see state.Session.ForwardHop. Routers announce themselves every
-	// announceInterval, and 5 s after they start, so it holds back only the first
-	// announcement of a router that restarted within 5 s of its last one: the
-	// routers beyond its peers then learn of it only from its next announcement,
-	// announceInterval later. The copies
+	// forward it; see state.Session.ForwardHop. Routers announce themselves at
+	// least announceSpacing apart, and announceDelay after they start, so it
+	// holds back only the first announcement of a router that restarted within a
+	// few seconds of its last one: the routers beyond its peers then learn of it
+	// only from its next announcement, up to announceInterval later. The copies
 	// of an announcement cycle that this router takes, see announceCopiesPerPeer,
 	// and that add a route are all forwarded, as a router dates the cycle's
 	// announcements the same; see AnnouncePingHandler.Send. A router of v0.6.0
@@ -142,9 +161,9 @@ type AnnouncePingAttachment struct {
 
 // Send announces this router on each of the links, to the link's peer only,
 // with the link's return label and naming the peer as the router it is sent
-// to: one announcement cycle, at now. The
-// announcements of a cycle are dated the same, so that the routers beyond the
-// peers take the copies that reach them through different peers as copies of
+// to: one announcement cycle, at now, on all links of the router or on those
+// that came up since the last one. The announcements of a cycle are dated the
+// same, so that the routers beyond the peers take the copies that reach them through different peers as copies of
 // one announcement, which they forward, and no copy is dated later than
 // another to make them refuse the others as delayed. A link whose
 // announcement fails is logged, and the others still get theirs. stub is
@@ -154,10 +173,11 @@ type AnnouncePingAttachment struct {
 // announcement refuse the announcement, every copy of it, as delayed until the
 // next cycle; any frame signed from about a millisecond before now on is dated
 // so, and after a burst, which dates frames ahead of the clock, frames signed
-// earlier too. The announcement goes to the link that peering lists for the
-// peer when it is sent, so that a peer that linked again in between gets the
-// return label of its old link until the next cycle; and a link whose queue
-// is full drops it without an error.
+// earlier too. The frames that this router signs once a second are kept off
+// it, see announceOffset. The announcement goes to the link that peering lists
+// for the peer when it is sent, so that a peer that linked again in between
+// gets the return label of its old link until the next cycle; and a link whose
+// queue is full drops it without an error.
 func (h *AnnouncePingHandler) Send(w *mgr.WorkerCtx, links []peering.Link, stub bool, now time.Time) {
 	msg := AnnouncePingMsg{
 		Info:    h.r.instance.Config().GetRouterInfo(),
@@ -642,24 +662,68 @@ func (h *AnnouncePingHandler) checkAnnouncePingAttachment(a *AnnouncePingAttachm
 	return nil
 }
 
+// announceWorker announces this router: on all its links, announceDelay after
+// it started and then every announceInterval, or as soon as it has a link; and
+// on each link that comes up in between, so that the routers behind it learn
+// of the way through the link at once, also when the link was lost and they
+// removed their routes over it. The routes to other routers over a new link
+// come only with the next announcements of those. Announcements are at least
+// announceSpacing apart: links that come up in between wait for the next one,
+// so that routers that connect again and again do not make this router
+// announce itself more often.
 func (r *Router) announceWorker(w *mgr.WorkerCtx) error {
-	// Try to announce first time 5 seconds after start.
-	time.Sleep(5 * time.Second)
-	r.announceRouter(w)
+	// Subscribe to peering events.
+	sub := r.instance.Peering().PeeringEvents.Subscribe("announce on new links", 100)
+	defer sub.Cancel()
 
-	ticker := time.NewTicker(announceInterval)
+	var (
+		// newLinks holds the peers of the links that came up since the last
+		// announcement, also of those that went down again.
+		newLinks  = make(map[netip.Addr]struct{})
+		nextCycle = time.Now().Add(announceDelay)
+		next      = nextCycle
+	)
+	// Look for something to announce announceOffset after the other workers
+	// look for something to send.
+	select {
+	case <-time.After(announceOffset):
+	case <-w.Done():
+		return nil
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
+		case event := <-sub.Events():
+			if event.State == peering.EventStateUp {
+				newLinks[event.Peer] = struct{}{}
+			}
+
+		case now := <-ticker.C:
+			cycle := !now.Before(nextCycle)
+			if now.Before(next) || (!cycle && len(newLinks) == 0) {
+				continue
+			}
+			links := r.AnnouncePing.links()
+			if !cycle {
+				links = slices.DeleteFunc(links, func(link peering.Link) bool {
+					_, isNew := newLinks[link.Peer()]
+					return !isNew
+				})
+			}
+			clear(newLinks)
+			if len(links) == 0 {
+				continue
+			}
+			if cycle {
+				nextCycle = now.Add(announceInterval)
+			}
+			next = now.Add(announceSpacing)
+			stub := r.instance.Config().Router.Stub || r.instance.Peering().IsStub()
+			r.AnnouncePing.Send(w, links, stub, now)
+
 		case <-w.Done():
 			return nil
-		case <-ticker.C:
-			r.announceRouter(w)
 		}
 	}
-}
-
-// announceRouter runs one announcement cycle; see AnnouncePingHandler.Send.
-func (r *Router) announceRouter(w *mgr.WorkerCtx) {
-	p := r.instance.Peering()
-	r.AnnouncePing.Send(w, p.GetLinks(), r.instance.Config().Router.Stub || p.IsStub(), time.Now())
 }
