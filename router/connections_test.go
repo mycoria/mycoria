@@ -182,6 +182,92 @@ func TestConnStatesIndex(t *testing.T) {
 	check("removed")
 }
 
+// TestDeniedConnsBounded checks that the list of denied connections keeps at
+// most maxDeniedConns records, one per connection, each with the bytes of all
+// its packets, the time of its first and of its last packet, and that a new
+// connection overwrites the one that came first, so that a router that sends
+// packets to ever new ports cannot grow it. The steps run in order on one
+// list.
+func TestDeniedConnsBounded(t *testing.T) {
+	t.Parallel()
+
+	var d deniedConns
+	start := time.Unix(1_000_000, 0)
+	key := func(port int) connStateKey {
+		return connStateKey{
+			localIP:   netip.MustParseAddr("fd00::1"),
+			remoteIP:  netip.MustParseAddr("fd00::2"),
+			protocol:  6,
+			localPort: uint16(port), //nolint:gosec // The test's ports fit.
+		}
+	}
+	for port := range maxDeniedConns + 10 {
+		d.record(key(port), 10, start.Add(time.Duration(port)*time.Second))
+	}
+	d.record(key(20), 5, start.Add(time.Hour))
+
+	records := map[uint16]ExportedConnection{}
+	for _, conn := range d.export(0) {
+		records[conn.LocalPort] = conn
+	}
+	if len(records) != maxDeniedConns || len(d.index) != maxDeniedConns {
+		t.Fatalf("kept %d records, %d in the index; want %d", len(records), len(d.index), maxDeniedConns)
+	}
+	for port := range 10 {
+		if _, ok := records[uint16(port)]; ok { //nolint:gosec // The test's ports fit.
+			t.Errorf("connection %d of the first ten kept", port)
+		}
+	}
+	got := records[20]
+	want := ExportedConnection{
+		LocalIP:     key(20).localIP,
+		RemoteIP:    key(20).remoteIP,
+		Protocol:    6,
+		LocalPort:   20,
+		Inbound:     true,
+		StatusName:  connStatusDenied.Name(),
+		StatusColor: connStatusDenied.ColorName(),
+		FirstSeen:   start.Add(20 * time.Second),
+		LastSeen:    start.Add(time.Hour),
+		DataIn:      15,
+	}
+	if got != want {
+		t.Errorf("record of a connection with two packets is %+v, want %+v", got, want)
+	}
+	if n := len(d.export(start.Add(time.Hour).Unix())); n != 1 {
+		t.Errorf("exported %d records seen since the last packet, want 1", n)
+	}
+}
+
+// TestDeniedConnsInExport checks that an inbound connection that the policy
+// denies shows in the exported connections as denied and inbound, with the
+// bytes of its packets, and still gets no connection entry, so that the
+// dashboard shows what the policy refused without a router filling the
+// entries.
+func TestDeniedConnsInExport(t *testing.T) {
+	t.Parallel()
+
+	r := newTestRouter(t)
+	w := testWorker(t)
+	key := testConnKey(r, "fd00::1", 22, 1000)
+	for range 2 {
+		r.checkPolicy(w, true, key, 100)
+	}
+
+	conns := r.ExportConnections(time.Minute)
+	if len(conns) != 1 {
+		t.Fatalf("exported %d connections, want the denied one", len(conns))
+	}
+	conn := conns[0]
+	if conn.RemoteIP != key.remoteIP || conn.LocalPort != 22 || !conn.Inbound ||
+		conn.StatusName != connStatusDenied.Name() || conn.DataIn != 200 {
+		t.Errorf("exported %+v, want the denied inbound connection with 200 bytes", conn)
+	}
+	if _, ok := r.getConnState(key); ok {
+		t.Error("kept an entry for a denied inbound connection")
+	}
+}
+
 // recordedLog is a log line that recordingHandler recorded.
 type recordedLog struct {
 	level slog.Level

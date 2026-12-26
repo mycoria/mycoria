@@ -85,7 +85,7 @@ const (
 	connStatusAllowed
 	connStatusUnreachable // No route to dst.
 	connStatusProhibited  // Denied locally.
-	connStatusDenied      // Denied by remote.
+	connStatusDenied      // Denied by the receiving router's policy.
 	connStatusRejected    // Technical or operational issue.
 )
 
@@ -169,16 +169,16 @@ func (r *Router) removeConnState(key connStateKey, entry *connStateEntry) {
 // the status changes, nil for an inbound packet that the policy denies and one
 // that never reports for a connection that gets no entry, and whether this
 // router opened the connection. It keeps
-// no entry for an inbound packet that the policy denies, so that a router
-// cannot fill the entries with packets to ports without a service, and none
-// for a new connection that the inbound policy lets the other router open
-// while maxOpenableConnStates such entries are kept, or maxConnStatesToOpen
-// entries of that router: their packets are decided one by one. A connection
-// that the other router may open on a service's port is allowed in both
-// directions, also under isolation, and no connection that the other router may
-// open counts as opened here; see connStateEntry.openedHere. A packet that the
-// inbound policy lets the other router send lifts a prohibition of its
-// connection.
+// no entry for an inbound packet that the policy denies, only a record in the
+// bounded deniedConns, so that a router cannot fill the entries with packets
+// to ports without a service, and none for a new connection that the inbound
+// policy lets the other router open while maxOpenableConnStates such entries
+// are kept, or maxConnStatesToOpen entries of that router: their packets are
+// decided one by one. A connection that the other router may open on a
+// service's port is allowed in both directions, also under isolation, and no
+// connection that the other router may open counts as opened here; see
+// connStateEntry.openedHere. A packet that the inbound policy lets the other
+// router send lifts a prohibition of its connection.
 func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKey, dataLength int) (status connStatus, statusUpdate chan connStatus, openedHere bool) {
 	// Check if we have seen this connection before.
 	connState, ok := r.getConnState(connKey)
@@ -215,9 +215,11 @@ func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKe
 
 	// If not, decide it by the policy. Keep no entry for an inbound packet
 	// that the policy denies, see above, and build none: every packet of the
-	// connection comes here. Log at Debug for the same reason.
+	// connection comes here. Log at Debug for the same reason, and record it
+	// in the bounded list of denied connections instead.
 	openable := r.instance.Config().CheckInboundTrafficPolicy(connKey.protocol, connKey.localPort, connKey.remoteIP)
 	if inbound && !openable {
+		r.deniedConns.record(connKey, dataLength, time.Now())
 		w.Debug(
 			"incoming connection denied",
 			"router", connKey.remoteIP,
@@ -451,10 +453,12 @@ type ExportedConnection struct {
 	DataOut uint64
 }
 
-// ExportConnections returns an exported version of the connections.
+// ExportConnections returns the connections last seen within maxAge, with
+// the inbound connections that the policy recently denied, newest first.
 func (r *Router) ExportConnections(maxAge time.Duration) []ExportedConnection {
 	// Export connections.
 	export := r.exportConnsRaw(maxAge)
+	export = append(export, r.deniedConns.export(time.Now().Add(-maxAge).Unix())...)
 
 	// Sort.
 	slices.SortFunc[[]ExportedConnection, ExportedConnection](export, func(a, b ExportedConnection) int {

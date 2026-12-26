@@ -43,6 +43,9 @@ type Router struct {
 	// maxOpenableConnStates. connStatesLock guards the three.
 	openableConnStates int
 	connStatesLock     sync.RWMutex
+	// deniedConns holds the recent inbound connections that the policy
+	// denied, which get no entry in connStates.
+	deniedConns deniedConns
 
 	HelloPing      *HelloPingHandler
 	PingPong       *PingPongHandler
