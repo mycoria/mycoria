@@ -308,6 +308,9 @@ func (r *Router) answerPingWithoutKeys(w *mgr.WorkerCtx, f frame.Frame, err erro
 	return nil
 }
 
+// errHopPingType is returned for a hop ping that is not an announcement.
+var errHopPingType = errors.New("hop ping is not an announcement")
+
 func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err error) {
 	// Get (or create) session.
 	session := r.instance.State().GetSession(f.SrcIP())
@@ -326,17 +329,13 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 	}
 
 	// Unseal ping message.
+	hopPing := f.MessageType() == frame.RouterHopPingDeprecated || f.MessageType() == frame.RouterHopPing
 	if err := f.Unseal(session); err != nil {
-		switch {
-		case f.MessageType() == frame.RouterHopPingDeprecated &&
-			errors.Is(err, state.ErrImmediateDuplicateFrame):
-			fallthrough
-		case f.MessageType() == frame.RouterHopPing &&
-			errors.Is(err, state.ErrImmediateDuplicateFrame):
-			// Hop pings may have immediate duplicate frames, as the pings hop and
-			// spread and we might receive variants of the same message from different
-			// peers - eg. router announcements.
-		default:
+		// Hop pings may have immediate duplicate frames, as the pings hop and
+		// spread and we might receive variants of the same message from different
+		// peers. The handler of announcements, the only hop pings, takes one
+		// copy from each peer; see state.Session.FirstHopDelivery.
+		if !hopPing || !errors.Is(err, state.ErrImmediateDuplicateFrame) {
 			return nil, nil, fmt.Errorf("unseal: %w", err)
 		}
 	}
@@ -345,6 +344,12 @@ func (r *Router) parsePingMsg(f frame.Frame) (hdr *PingHeader, body []byte, err 
 	hdr, dataOffset, err := parsePingHeader(f)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse ping header: %w", err)
+	}
+	// Take only announcements as hop pings: routers send no other pings as
+	// such, and a hop ping of another type would get past the replay check,
+	// which lets duplicates of hop pings through, and repeat its effect.
+	if hopPing && hdr.PingType != announcePingType {
+		return nil, nil, fmt.Errorf("%w: %s", errHopPingType, m.SafeString(hdr.PingType))
 	}
 
 	return hdr, f.MessageData()[dataOffset:], nil

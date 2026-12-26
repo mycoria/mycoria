@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -322,5 +323,63 @@ func TestPingFromPostQuantumIdentity(t *testing.T) {
 	err = f.Verify(key)
 	if err != nil {
 		t.Fatalf("session does not verify the router's frames: %v", err)
+	}
+}
+
+// TestHopPingsAreAnnouncements checks that a router takes a hop ping, of
+// either message type, only if it is an announcement, and then also a second
+// copy of it, which comes through each peer that forwards it: a hop ping of
+// another type, which routers do not send, is refused at once, as the replay
+// check lets duplicates of hop pings through, so that its effect could be
+// repeated. An ordinary ping of any type is taken once.
+func TestHopPingsAreAnnouncements(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		msgType  frame.MessageType
+		pingType string
+		err      error // of the first copy
+		again    error // of the second copy
+	}{
+		{frame.RouterHopPing, announcePingType, nil, nil},
+		{frame.RouterHopPingDeprecated, announcePingType, nil, nil},
+		{frame.RouterHopPing, errorPingType, errHopPingType, errHopPingType},
+		{frame.RouterHopPing, helloPingType, errHopPingType, errHopPingType},
+		{frame.RouterHopPingDeprecated, disconnectPingType, errHopPingType, errHopPingType},
+		{frame.RouterPing, disconnectPingType, nil, state.ErrImmediateDuplicateFrame},
+	} {
+		t.Run(fmt.Sprintf("%s type %d", test.pingType, test.msgType), func(t *testing.T) {
+			t.Parallel()
+
+			sender, receiver := newTestRouter(t), newTestRouter(t)
+			id := sender.instance.Identity()
+			data, err := sender.pingMessage(sendPingOpts{
+				msgType:  test.msgType,
+				pingID:   newPingID(),
+				pingType: test.pingType,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := frame.NewFrameBuilder().NewFrameV2(id.IP, m.RouterAddress, test.msgType, nil, data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.ReturnToPool()
+			f.SetSequenceTime(time.Now())
+			err = f.Sign(id.KeyPair)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, err = receiver.parsePingMsg(f)
+			if !errors.Is(err, test.err) {
+				t.Errorf("first copy: got %v, want %v", err, test.err)
+			}
+			_, _, err = receiver.parsePingMsg(f)
+			if !errors.Is(err, test.again) {
+				t.Errorf("second copy: got %v, want %v", err, test.again)
+			}
+		})
 	}
 }
