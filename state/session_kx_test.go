@@ -429,10 +429,10 @@ func TestKeyExchangeSwitchSuites(t *testing.T) {
 
 // TestCrossedKeyExchange checks that a key exchange that a client started
 // completes with keys that match its server's, when a server key exchange with
-// another client, of any suite, and its InitCleanup come in between, as when
-// two routers start a key exchange with each other at the same time: the
-// started key exchange keeps its own key, which the server key exchange does
-// not touch.
+// another client, of any suite, and its InitCleanup come in between, as when a
+// router serves a hello of the router that it dials: the started key exchange
+// keeps its own key, which the server key exchange does not touch, unlike a
+// deferred one; see TestInitKeyServerDeferred.
 func TestCrossedKeyExchange(t *testing.T) {
 	t.Parallel()
 
@@ -506,7 +506,8 @@ func TestInitCleanupServer(t *testing.T) {
 // until InitKeyServerInstall makes the ciphers from it; and that install fails
 // once InitCleanup dropped the exchange, once a hello's key exchange replaced
 // it, and without one, leaving the ciphers that both routers have, so that a
-// handshake that the client gave up leaves the routers on matching keys.
+// handshake that the client gave up leaves the routers on matching keys. It also
+// checks that it drops an exchange that the server started as client itself.
 func TestInitKeyServerDeferred(t *testing.T) {
 	t.Parallel()
 
@@ -587,6 +588,32 @@ func TestInitKeyServerDeferred(t *testing.T) {
 			t.Fatal("installed a key exchange that a hello replaced")
 		}
 		checkSessionCiphers(t, hello, server)
+	})
+
+	t.Run("own exchange as client", func(t *testing.T) {
+		t.Parallel()
+
+		client, server := newSessionPair()
+		own, err := server.InitKeyClientStart([]string{m.DefaultSuite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, replyType, err := client.InitKeyServer(own, m.DefaultEncryptionSuites())
+		if err != nil {
+			t.Fatal(err)
+		}
+		offers, err := client.InitKeyClientStart([]string{m.DefaultSuite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = server.InitKeyServerDeferred(offers, m.DefaultEncryptionSuites())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = server.InitKeyClientComplete(reply, replyType)
+		if err == nil {
+			t.Fatal("completed an exchange as client that a deferred one as server crossed")
+		}
 	})
 
 	t.Run("none deferred", func(t *testing.T) {

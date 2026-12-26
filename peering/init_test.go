@@ -488,6 +488,71 @@ func testRelayedHandshakes(t *testing.T, iClient, iServer instance, choice relay
 	checkFramesOpen(t, iClient, iServer)
 }
 
+// TestRelayCannotMixCrossedHandshakes checks that of two routers that both dial
+// a relay, which dials both in turn, neither completes the handshake that it
+// dialled once it served the other's: the relay runs both handshakes up to the
+// server's ack, closes the server's side of each, and passes the acks on. Each
+// ack names the handshake that it belongs to, but completing both would leave
+// each router with the keys of another handshake, as each would give up those
+// that it shares with the other as server.
+func TestRelayCannotMixCrossedHandshakes(t *testing.T) {
+	t.Parallel()
+
+	iA, iB := introducedTestInstances(t)
+	pA, pB := New(iA, nil), New(iB, nil)
+	start := func(p *Peering, client bool) (*peeringRequestState, frame.Frame) {
+		handshake, request, err := p.createPeeringRequest(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handshake, request
+	}
+	handle := func(handshake *peeringRequestState, in frame.Frame) frame.Frame {
+		answer, err := handshake.handle(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return answer
+	}
+
+	// The two sides of the handshake that A dials, and of the one that B dials.
+	// Each router signs its response as client first, so that the other takes
+	// both of its responses in the order below.
+	clientA, requestClientA := start(pA, true)
+	serverB, requestServerB := start(pB, false)
+	clientB, requestClientB := start(pB, true)
+	serverA, requestServerA := start(pA, false)
+	responseClientA := handle(clientA, requestServerB)
+	responseClientB := handle(clientB, requestServerA)
+	responseServerA := handle(serverA, requestClientB)
+	responseServerB := handle(serverB, requestClientA)
+
+	// Both servers send their acks, and then lose their connections.
+	ackB := handle(serverB, responseClientA)
+	ackA := handle(serverA, responseClientB)
+	for _, server := range []*peeringRequestState{serverA, serverB} {
+		server.cancelKeyExchange()
+		server.endHandshake()
+	}
+
+	// Both clients go on, up to the ack.
+	handle(clientA, responseServerB)
+	handle(clientB, responseServerA)
+	_, err := clientA.handle(ackB)
+	if err == nil {
+		t.Error("router A completed the handshake that it dialled")
+	}
+	_, err = clientB.handle(ackA)
+	if err == nil {
+		t.Error("router B completed the handshake that it dialled")
+	}
+	for _, client := range []*peeringRequestState{clientA, clientB} {
+		client.cancelKeyExchange()
+		client.endHandshake()
+	}
+	checkFramesOpen(t, iA, iB)
+}
+
 // TestServerTakesEarlyAck checks that a handshake with a client of v0.6.0, which
 // sends its ack before the server's ack arrives, ends with keys that both
 // routers share, so that routers of both releases link. TODO(peering): drop

@@ -31,7 +31,7 @@ type EncryptionSession struct {
 
 	// Key exchange.
 	suite      string                      // Suite whose key exchange set up the session.
-	kx         map[string]crop.KeyExchange // Key exchanges of a client by suite, until the server replies.
+	kx         map[string]crop.KeyExchange // Key exchanges of a client by suite, until the server replies or dropClientKeyExchange.
 	kxKeyMaker crop.KeyMaker               // Completed key exchange, until InitCleanup.
 	// kxDeferred holds the ciphers of the completed key exchange, if a server
 	// deferred it and InitKeyServerInstall was not called yet; see
@@ -298,7 +298,7 @@ type KeyShare struct {
 // exchanges that the client started before. The started key exchanges are
 // kept apart from the keys of completed ones, so that a server key exchange
 // with the same peer, which crosses them, does not change what the client
-// completes with.
+// completes with; InitKeyServerDeferred drops them instead.
 func (s *EncryptionSession) InitKeyClientStart(suites []string) ([]KeyShare, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -378,7 +378,8 @@ func (s *EncryptionSession) dropClientKeyExchange() {
 // may offer them. The offers are only as authentic as the message that
 // carries them, which must be signed, so that no one can strip the preferred
 // suites from them. It already uses the exchange to finalize the encryption
-// keys. It does not touch a key exchange that this router started as client.
+// keys. It does not touch a key exchange that this router started as client,
+// unlike InitKeyServerDeferred.
 // Call InitCleanup() when done with key setup.
 func (s *EncryptionSession) InitKeyServer(offers []KeyShare, preference []string) (returnKxKey []byte, returnKxType string, err error) {
 	return s.initKeyServer(offers, preference, true)
@@ -391,10 +392,20 @@ func (s *EncryptionSession) InitKeyServer(offers []KeyShare, preference []string
 // opens under them. Until then it opens frames under either. So the two
 // routers share keys whether the client completes the exchange or gives it up,
 // also when the server never learns which, as when the handshake fails at its
-// last message. A key exchange that completes in between, as a hello's,
-// replaces the new ciphers, so that InitKeyServerInstall fails. A known limit:
-// so does a second deferred one, whose client may still have the keys of the
-// first; keys that do not open are then replaced as any others.
+// last message.
+//
+// It drops the key exchanges that this router started as client, so that they
+// fail to complete: completing one would burn the new ciphers, which the client
+// may have by then. If the client of this one did the same with an exchange that
+// it completed as server, as a relay between two routers that both dial it can
+// arrange, each router would have the keys of another exchange.
+//
+// A key exchange that completes in between, as a hello's, replaces the new
+// ciphers, so that InitKeyServerInstall fails. A known limit: so does a second
+// deferred one, whose client may still have the keys of the first, as when a
+// relay that the client dials twice drops the client's ack of the first dial and
+// the server's ack of the second; keys that do not open are then replaced as any
+// others.
 func (s *EncryptionSession) InitKeyServerDeferred(offers []KeyShare, preference []string) (returnKxKey []byte, returnKxType string, err error) {
 	return s.initKeyServer(offers, preference, false)
 }
@@ -460,6 +471,7 @@ func (s *EncryptionSession) initKeyServer(offers []KeyShare, preference []string
 		return nil, "", fmt.Errorf("finalize keys: %w", err)
 	}
 	if !install {
+		s.dropClientKeyExchange()
 		s.unconfirmed.burn()
 		s.unconfirmed, s.kxDeferred = keys, keys
 		return reply, suite, nil
@@ -668,9 +680,9 @@ func (s *EncryptionSession) burnCiphers() {
 // InitCleanup cleans up the exchange keys of the completed key exchange after
 // the initial setup, so that no more sessions can be derived from them. The
 // ciphers of a deferred one stay for the client to confirm; see
-// InitKeyServerDeferred. It does not touch a key exchange that the client started and did not complete
-// yet: a server key exchange with the same peer, which crossed it, must not
-// cancel it; InitKeyClientCancel does.
+// InitKeyServerDeferred. It does not touch a key exchange that the client
+// started and did not complete yet: a server key exchange with the same peer,
+// which crossed it, must not cancel it here; InitKeyClientCancel does.
 func (s *EncryptionSession) InitCleanup() {
 	s.lock.Lock()
 	defer s.lock.Unlock()

@@ -446,10 +446,11 @@ func (state *peeringRequestState) handlePeeringRequest(in frame.Frame) (frame.Fr
 	// Offer a key exchange of every suite that this router sets up
 	// encryption with; the peer picks one. It comes before the router is
 	// reserved at step 2 and replaces exchanges that this router started with
-	// it before, which the session keeps apart from server exchanges. That is
-	// safe because this router dials one router at a time, as the connect
-	// manager does: two dials to one router at once would replace each
-	// other's exchanges.
+	// it before, which the session keeps apart from that of a hello that this
+	// router serves. That is safe because this router dials one router at a
+	// time, as the connect manager does: two dials to one router at once would
+	// replace each other's exchanges. A handshake that the other router dialled
+	// drops them when this router serves it; see handlePeeringResponse.
 	if state.client {
 		offers, err := state.session.Encryption().InitKeyClientStart(state.peering.instance.Config().EncryptionSuites())
 		if err != nil {
@@ -603,6 +604,13 @@ func (state *peeringRequestState) handlePeeringResponse(in frame.Frame) (frame.F
 	// the server's ack to it. If either of the two runs v0.6.0, both handshakes
 	// then succeed with keys that differ, until those that do not open are
 	// replaced; otherwise, the client refuses the ack; see handlePeeringAck.
+	//
+	// The key exchange here also drops the one of a handshake that this router
+	// dialled to the same router, so that it fails at its step 3 if it gets
+	// there, as after this one failed: completing it would burn the keys that
+	// the client may get from this one. A relay that both routers dial could
+	// otherwise have each complete the handshake that it dialled itself, with
+	// keys that differ.
 	state.kxCompleting = true
 	kxKey, kxType, err := state.session.Encryption().InitKeyServerDeferred(r.KeyExchanges, state.peering.instance.Config().EncryptionSuites())
 	if err != nil {
