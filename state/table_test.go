@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mycoria/crop"
@@ -736,4 +737,56 @@ func TestIdentitySuites(t *testing.T) {
 			t.Errorf("%s: table lacks a router of an accepted suite", name)
 		}
 	}
+}
+
+// TestNearestRoutersOffline checks that a router that said that it goes offline
+// is not among the nearest routers, which this router dials, until it announces
+// itself again, but no longer than offlineTime after its last announcement: a
+// router that restarted and dials nobody has no link to announce itself on, and
+// would otherwise stay cut off.
+func TestNearestRoutersOffline(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		st := newTestTable(t, 10, netip.Addr{})
+		router := testAddress(t, crop.KeyPairTypeEd25519)
+		err := st.AddRouter(router, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		announce := func() {
+			err := st.AddPublicRouterInfo(router.IP, &m.RouterInfo{IANA: []string{"192.0.2.1"}, Listeners: []string{"tcp:47369"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(when string, want int) {
+			t.Helper()
+			nearest, err := st.QueryNearestRouters(router.IP, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(nearest) != want {
+				t.Errorf("%s: %d nearest routers, want %d", when, len(nearest), want)
+			}
+		}
+
+		announce()
+		check("announced", 1)
+		err = st.MarkRouterOffline(router.IP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("offline", 0)
+		announce()
+		check("announced again", 1)
+		err = st.MarkRouterOffline(router.IP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(offlineTime - time.Second)
+		check("offline for almost offlineTime", 0)
+		time.Sleep(time.Second)
+		check("offline for offlineTime", 1)
+	})
 }

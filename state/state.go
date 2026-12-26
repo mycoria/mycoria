@@ -120,11 +120,20 @@ func (state *State) QueryRouters(q *storage.RouterQuery) error {
 	return nil
 }
 
-// QueryNearestRouters queries the nearest routers to the given IP.
+// offlineTime is how long after its last announcement a router that said that
+// it goes offline is left out of the nearest routers. It is longer than the time
+// between two announcements, 5 minutes, so that a router that stays offline is
+// left out at first, and short, as a router that restarted may have no link to
+// announce itself on before another router dials it.
+const offlineTime = 15 * time.Minute
+
+// QueryNearestRouters returns up to max routers of the router table that this
+// router can dial, those nearest to the given IP first: they announced
+// addresses, are in its universe, and are not offline; see offlineTime.
 func (state *State) QueryNearestRouters(ip netip.Addr, max int) ([]*storage.StoredRouter, error) {
 	q := storage.NewRouterQuery(
 		func(a *storage.StoredRouter) bool {
-			return !a.Offline &&
+			return (!a.Offline || time.Since(a.UpdatedAt) >= offlineTime) &&
 				a.PublicInfo != nil &&
 				len(a.PublicInfo.IANA) > 0 &&
 				len(a.PublicInfo.Listeners) > 0 &&
