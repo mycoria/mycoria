@@ -421,22 +421,12 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 
 	var (
 		f                 frame.Frame
+		prio              bool
 		consecutiveErrors int
 	)
 	for {
 		// Get next frame to write.
-		select {
-		case f = <-link.sendQueuePrio:
-		default:
-			select {
-			case f = <-link.sendQueuePrio:
-			case f = <-link.sendQueueRegl:
-			case <-link.closed:
-				return nil
-			case <-w.Done():
-				return nil
-			}
-		}
+		f, prio = link.nextFrame(w.Done(), prio)
 		if f == nil {
 			return nil
 		}
@@ -495,6 +485,39 @@ func (link *LinkBase) writer(w *mgr.WorkerCtx) error {
 			"address", link.RemoteAddr(),
 			"err", err,
 		)
+	}
+}
+
+// nextFrame returns the next frame to write, and whether it is a priority
+// frame: a priority frame first, but after one, afterPrio, a waiting regular
+// frame, so that priority frames take at most every other frame while regular
+// frames wait. Hops take a frame's queue from its message type, which they
+// cannot authenticate, so that frames of a priority type that a node routes
+// over the link would otherwise keep its regular frames, such as network
+// traffic, from going out. It waits for a frame, and returns nil once the
+// link closes or done is closed.
+func (link *LinkBase) nextFrame(done <-chan struct{}, afterPrio bool) (f frame.Frame, prio bool) {
+	if afterPrio {
+		select {
+		case f = <-link.sendQueueRegl:
+			return f, false
+		default:
+		}
+	}
+	select {
+	case f = <-link.sendQueuePrio:
+		return f, true
+	default:
+	}
+	select {
+	case f = <-link.sendQueuePrio:
+		return f, true
+	case f = <-link.sendQueueRegl:
+		return f, false
+	case <-link.closed:
+		return nil, false
+	case <-done:
+		return nil, false
 	}
 }
 

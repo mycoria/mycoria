@@ -513,3 +513,63 @@ func TestLinkClosesWhenKeysNeedRenewal(t *testing.T) {
 		})
 	}
 }
+
+// TestLinkWriterServesRegularFrames checks that the link writer takes a
+// waiting regular frame after each priority frame, so that priority frames
+// take at most every other frame while regular frames wait: hops take a
+// frame's queue from its message type, which they cannot authenticate, and
+// frames of a priority type that a node routes over the link would otherwise
+// keep its regular frames, such as network traffic, from going out.
+func TestLinkWriterServesRegularFrames(t *testing.T) {
+	t.Parallel()
+
+	inst := getTestInstance(t, config.MakeTestConfig(config.Store{}))
+	p := New(inst, nil)
+	c1, c2 := net.Pipe()
+	link := newLinkBase(c1, nil, true, p)
+	reader := newLinkBase(c2, nil, false, p)
+	t.Cleanup(func() {
+		link.Close(nil)
+		reader.Close(nil)
+	})
+	// Frames that say which queue they took: the writer does not look at
+	// their type.
+	const queued = 4
+	for range queued {
+		for _, prio := range []bool{true, false} {
+			f, err := inst.FrameBuilder().NewFrameV2(testRouterA, testRouterB, frame.RouterPing, nil, []byte{testPrioByte(prio)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prio {
+				err = link.SendPriority(f)
+			} else {
+				err = link.Send(f)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p.mgr.Go("link writer", link.writer)
+
+	for i := range 2 * queued {
+		f, err := reader.readFrame(inst.FrameBuilder())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := f.MessageData()[0], testPrioByte(i%2 == 0); got != want {
+			t.Fatalf("frame %d is from the priority queue: %v, want %v", i+1, got == testPrioByte(true), want == testPrioByte(true))
+		}
+		f.ReturnToPool()
+	}
+}
+
+// testPrioByte returns the message of a frame that the test queues as a
+// priority frame or not.
+func testPrioByte(prio bool) byte {
+	if prio {
+		return 'p'
+	}
+	return 'r'
+}
