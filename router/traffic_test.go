@@ -355,8 +355,10 @@ func TestConnStatesBounded(t *testing.T) {
 // keeps its entry while the entries of openable connections are full; and that
 // ICMPv6, which the policy lets every router send but any local program can
 // send too, is allowed to such a router only while an entry of that router's
-// own ICMPv6 lasts, and, as a known limit, not while the entries are full. The steps run in order on
-// one router.
+// own ICMPv6 lasts, and, as a known limit, not while the entries are full;
+// and that such a router's ICMPv6 lifts the prohibition that a local
+// program's ICMPv6 to it got, so that a local ping does not make this router
+// refuse that router's pings. The steps run in order on one router.
 func TestIsolationAllowsOpenable(t *testing.T) {
 	t.Parallel()
 
@@ -385,6 +387,8 @@ func TestIsolationAllowsOpenable(t *testing.T) {
 	check("first packet of the service", false, key("fd00::2", 1001, 1000), connStatusAllowed, true)
 	check("connection to a router that is not a friend", false, key("fd00::2", 1000, 443), connStatusProhibited, true)
 	check("ICMPv6 to a router that is not a friend", false, icmp("fd00::2"), connStatusProhibited, true)
+	check("ICMPv6 from the router that ICMPv6 was refused to", true, icmp("fd00::2"), connStatusAllowed, true)
+	check("ICMPv6 to that router after", false, icmp("fd00::2"), connStatusAllowed, true)
 	check("ICMPv6 from a router that is not a friend", true, icmp("fd00::4"), connStatusAllowed, true)
 	check("ICMPv6 reply to a router that is not a friend", false, icmp("fd00::4"), connStatusAllowed, true)
 

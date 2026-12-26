@@ -44,8 +44,9 @@ type Router struct { //nolint:maligned
 	// that the services' policy lets the other router open. Known limits for
 	// a service of a protocol without ports, such as ICMPv6, that routers
 	// that are not friends may use: once such a router sent a packet of the
-	// protocol, local programs can send it to that router for as long as
-	// packets flow in either direction; and while the router keeps as many
+	// protocol, also after a local program's packet to it was refused, local
+	// programs can send it to that router for as long as packets flow in
+	// either direction; and while the router keeps as many
 	// entries of connections that other routers may open as it allows, it
 	// drops its replies to such packets.
 	Isolate bool `json:"isolate,omitempty" yaml:"isolate,omitempty"`

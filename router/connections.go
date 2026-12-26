@@ -176,7 +176,9 @@ func (r *Router) removeConnState(key connStateKey, entry *connStateEntry) {
 // entries of that router: their packets are decided one by one. A connection
 // that the other router may open on a service's port is allowed in both
 // directions, also under isolation, and no connection that the other router may
-// open counts as opened here; see connStateEntry.openedHere.
+// open counts as opened here; see connStateEntry.openedHere. A packet that the
+// inbound policy lets the other router send lifts a prohibition of its
+// connection.
 func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKey, dataLength int) (status connStatus, statusUpdate chan connStatus, openedHere bool) {
 	// Check if we have seen this connection before.
 	connState, ok := r.getConnState(connKey)
@@ -188,6 +190,24 @@ func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKe
 			connState.dataIn.Add(uint64(dataLength))
 		} else {
 			connState.dataOut.Add(uint64(dataLength))
+		}
+		// A packet that the inbound policy lets the other router send lifts
+		// a prohibition that a local program's packet got under isolation,
+		// as the connection would be allowed had this packet come first:
+		// otherwise a local program's ping to a router that is not a friend
+		// would make this router refuse that router's pings for as long as
+		// they keep the entry. A known limit: a denial or rejection by the
+		// other router is not lifted, so that a local program's ping that it
+		// refused makes this router refuse its pings in turn, for as long as
+		// packets in either direction keep the entry: ICMPv6 has no ports,
+		// so that both have the same one.
+		if inbound && connState.openable &&
+			connState.status.CompareAndSwap(uint32(connStatusProhibited), uint32(connStatusAllowed)) {
+			w.Debug(
+				"prohibited connection allowed by incoming packet",
+				"router", connKey.remoteIP,
+				"protocol", connKey.protocol,
+			)
 		}
 		// Return status and status update channel.
 		return connState.currentStatus(time.Now()), connState.notify, connState.openedHere()
@@ -251,9 +271,9 @@ func (r *Router) checkPolicy(w *mgr.WorkerCtx, inbound bool, connKey connStateKe
 		// maxOpenableConnStates entries are kept, or maxConnStatesToOpen of
 		// the router, this router then drops its
 		// replies to such packets of routers that are not friends; and once
-		// such a router sent such a packet that got an entry, local programs
-		// can send that protocol to it for as long as packets keep the entry,
-		// in either direction.
+		// such a router sent such a packet that got an entry, or that lifted
+		// the prohibition of one, local programs can send that protocol to it
+		// for as long as packets keep the entry, in either direction.
 		servicePort := connState.openable && connKey.localPort != 0
 		if servicePort || r.outboundAllowedTo(connKey.remoteIP) {
 			connState.status.Store(uint32(connStatusAllowed))

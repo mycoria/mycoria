@@ -203,8 +203,9 @@ func (h recordingHandler) Handle(_ context.Context, r slog.Record) error {
 
 // TestConnPolicyLogLevels checks the levels at which the connection policy
 // logs: at Debug what any router can cause once per packet, the denied
-// inbound packets and the prohibited packets that get no entry, so that a
-// router cannot fill the log at the default level; and at Warn a prohibited connection when its entry is saved, once per
+// inbound packets, the prohibited packets that get no entry and the lifted
+// prohibitions, so that a router cannot fill the log at the default level;
+// and at Warn a prohibited connection when its entry is saved, once per
 // entry. It changes the default logger, which a manager takes when it is
 // made, and with it the output of the log package, so it does not run in
 // parallel, and it restores both. The steps run in order on one router.
@@ -246,6 +247,10 @@ func TestConnPolicyLogLevels(t *testing.T) {
 		{
 			"ICMPv6 to a router that is not a friend", false, false, icmp("fd00::3"),
 			[]recordedLog{{slog.LevelWarn, prohibited}},
+		},
+		{
+			"ICMPv6 from that router", false, true, icmp("fd00::3"),
+			[]recordedLog{{slog.LevelDebug, "prohibited connection allowed by incoming packet"}},
 		},
 		{
 			"ICMPv6 to a router that is not a friend over the limit", true, false, icmp("fd00::4"),
