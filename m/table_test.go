@@ -339,6 +339,83 @@ func makeRandomSwitchPath(peer netip.Addr, minHops, maxHops int) SwitchPath {
 	return sp
 }
 
+// TestLookupPossiblePaths checks that the possible paths to a destination
+// start with its best route, also when it is the only one, and that the
+// filters and limits apply to that route as to the others, so that a caller
+// that looks for alternatives neither misses the best route nor gets one that
+// it asked to avoid.
+func TestLookupPossiblePaths(t *testing.T) {
+	t.Parallel()
+
+	self := netip.MustParseAddr("fd1f::1")
+	dst := netip.MustParseAddr("fd1f::10")
+	near, far := netip.MustParseAddr("fd1f::11"), netip.MustParseAddr("fd2f::1")
+	a, b, c := netip.MustParseAddr("fd1f::a"), netip.MustParseAddr("fd1f::b"), netip.MustParseAddr("fd1f::c")
+	paths := [][]netip.Addr{
+		{a, dst},
+		{a, c, dst},
+		{b, c, c, dst},
+		{b, near},
+		{b, far},
+	}
+
+	for _, test := range []struct {
+		name        string
+		paths       [][]netip.Addr // in the table, each from the next hop to the destination
+		maxMatches  int
+		maxDistance AddrDistance
+		distinct    bool
+		avoid       []netip.Addr
+		want        [][]netip.Addr
+	}{
+		{name: "empty table", maxMatches: 10},
+		{name: "only route", paths: paths[:1], maxMatches: 10, want: paths[:1]},
+		{name: "best first", paths: paths, maxMatches: 10, want: paths},
+		{name: "best only", paths: paths, maxMatches: 1, want: paths[:1]},
+		{name: "distinct next hops", paths: paths, maxMatches: 10, distinct: true, want: [][]netip.Addr{paths[0], paths[2]}},
+		{name: "avoid the best", paths: paths, maxMatches: 10, avoid: []netip.Addr{a}, want: paths[2:]},
+		{name: "within a distance", paths: paths, maxMatches: 10, maxDistance: IPDistance(dst, near), want: paths[:4]},
+		{name: "none within a distance", paths: paths[4:], maxMatches: 10, maxDistance: IPDistance(dst, near)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			tbl := NewRoutingTable(RoutingTableConfig{
+				RoutablePrefixes: GetRoutablePrefixesFor(self, netip.PrefixFrom(self, RegionPrefixBits)),
+				RouterIP:         self,
+			})
+			for _, path := range test.paths {
+				hops := []SwitchHop{{Router: self}}
+				for _, router := range path {
+					hops = append(hops, SwitchHop{Router: router})
+				}
+				added, err := tbl.AddRoute(RoutingTableEntry{
+					DstIP:   path[len(path)-1],
+					NextHop: path[0],
+					Path:    SwitchPath{Hops: hops},
+					Source:  RouteSourceGossip,
+					Expires: time.Now().Add(time.Hour),
+				})
+				if err != nil || !added {
+					t.Fatalf("add %v: %v, %v", path, added, err)
+				}
+			}
+
+			var got [][]netip.Addr
+			for _, rte := range tbl.LookupPossiblePaths(dst, test.maxMatches, test.maxDistance, test.distinct, test.avoid) {
+				var path []netip.Addr
+				for _, hop := range rte.Path.Hops[1:] {
+					path = append(path, hop.Router)
+				}
+				got = append(got, path)
+			}
+			if !slices.EqualFunc(got, test.want, slices.Equal) {
+				t.Errorf("got %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func BenchmarkTableLookup(b *testing.B) {
 	tbl := NewRoutingTable(RoutingTableConfig{
 		RoutablePrefixes: GetRoutablePrefixesFor(myIP, myPrefix),
