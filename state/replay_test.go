@@ -279,3 +279,36 @@ func testSession(started time.Time) *Session {
 	st.sinceStart = func(now time.Time) time.Duration { return now.Sub(started) }
 	return &Session{id: testIP(0), state: st}
 }
+
+// TestForwardHop checks that a router's hop frame is forwarded only if it is
+// the one forwarded last, as a copy that another peer delivers, or if it is
+// dated at least the given interval after that one: so that a router that
+// dates a new announcement every millisecond does not make every router
+// verify, sign and forward each of them, and a peer that holds one back until
+// just before the next cannot keep that from being forwarded. The steps run in
+// order on one session.
+func TestForwardHop(t *testing.T) {
+	t.Parallel()
+
+	const interval = 30 * time.Second
+	now := time.Now()
+	s := testSession(time.Time{})
+	steps := []struct {
+		name string
+		time time.Time
+		want bool
+	}{
+		{"first frame", now, true},
+		{"copy of the first", now, true},
+		{"frame dated within the interval", now.Add(interval - time.Millisecond), false},
+		{"its copy", now.Add(interval - time.Millisecond), false},
+		{"frame dated after the interval", now.Add(interval), true},
+		{"its copy", now.Add(interval), true},
+		{"frame dated within the interval after it", now.Add(2*interval - time.Millisecond), false},
+	}
+	for _, step := range steps {
+		if got := s.ForwardHop(step.time, interval); got != step.want {
+			t.Fatalf("%s: got %v, want %v", step.name, got, step.want)
+		}
+	}
+}

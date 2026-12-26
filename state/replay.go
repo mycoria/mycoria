@@ -98,6 +98,35 @@ func (s *Session) FirstHopDelivery(seqTime time.Time, peer netip.Addr) bool {
 	return true
 }
 
+// ForwardHop reports whether this router forwards the router's hop frame dated
+// seqTime, such as an announcement, and records it if so: a copy of the frame
+// that it forwarded last, as each peer that delivers one adds a path, and a
+// frame dated otherwise only if it is dated at least minInterval after that
+// one. Each router that forwards a new announcement verifies, signs and
+// forwards it again on all its links, so that a router that dates one every
+// millisecond would otherwise make every router in the network do so; this
+// router still takes the routes of the frames that it does not forward.
+//
+// It compares the dates, which the router signed, not when the frames arrive,
+// so that a peer cannot keep the router's next frame from being forwarded by
+// holding back one that only it got until just before that. A known limit: a
+// router can date frames from maxTimeSkew before now to maxTimeSkew after it,
+// and so have as many forwarded at once as fit into that time, but on average
+// no more than one per minInterval. It is safe for concurrent use.
+func (s *Session) ForwardHop(seqTime time.Time, minInterval time.Duration) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	switch {
+	case seqTime.Equal(s.forwardedHop):
+		return true
+	case seqTime.Sub(s.forwardedHop) < minInterval:
+		return false
+	}
+	s.forwardedHop = seqTime
+	return true
+}
+
 // CheckNewRouterTime checks the sequence time of a signed frame from the
 // router, which is not in the table yet and whose signature verified, before
 // the router is added: it refuses a frame dated more than maxTimeSkew from now

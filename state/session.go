@@ -59,6 +59,9 @@ type Session struct {
 	// in hopPeers delivered; see FirstHopDelivery.
 	hopTime  time.Time
 	hopPeers []netip.Addr
+	// forwardedHop is the sequence time of the router's hop frame that this
+	// router forwarded last; see ForwardHop.
+	forwardedHop time.Time
 	// evicted is whether the session was evicted from the router table; see
 	// evict.
 	evicted bool

@@ -29,6 +29,22 @@ const (
 	// announceHopContext labels the signing context of hop attachments, so
 	// that their signatures never verify as signatures of other messages.
 	announceHopContext = "mycoria announce hop v2"
+
+	// announceForwardInterval is how much later than the announcement of a router
+	// that this router forwarded last another must be dated for this router to
+	// forward it; see state.Session.ForwardHop. Routers announce themselves every
+	// announceInterval, and 5 s after they start, so it holds back only the first
+	// announcement of a router that restarted within 5 s of its last one: the
+	// routers beyond its peers then learn of it only from its next announcement,
+	// announceInterval later. The copies of an announcement cycle are all
+	// forwarded, as a router dates the cycle's announcements the same; see
+	// AnnouncePingHandler.Send. A router of v0.6.0
+	// dates each of them on its own, so that only the copies of its first-dated
+	// one are forwarded, and a peer of it that forwards a later-dated one can
+	// make the routers beyond refuse the other copies as delayed, and route to
+	// the router through that peer. TODO(router): drop the note on routers of
+	// v0.6.0 — waits on them being gone from the network.
+	announceForwardInterval = 10 * time.Second
 )
 
 var errAnnouncementIsLooping = errors.New("announcement is looping")
@@ -169,7 +185,7 @@ func (h *AnnouncePingHandler) announce(msg *AnnouncePingMsg, peer netip.Addr, no
 
 // Handle handles incoming ping frames. What it keeps of the announcement, and
 // the frames that it forwards, are copies.
-func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, _ *PingHeader, data []byte) error {
+func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, _ *PingHeader, data []byte) error { //nolint:maintidx // Function has sections.
 	// Get recv link.
 	recvLink := f.RecvLink()
 	if recvLink == nil {
@@ -278,6 +294,14 @@ func (h *AnnouncePingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, _ *PingHea
 	// Never forward an announcement that the next router would refuse, as
 	// this router's attachment takes it over maxAnnounceHops.
 	if len(hops) >= maxAnnounceHops {
+		return nil
+	}
+
+	// Forward a router's announcements at most once per
+	// announceForwardInterval, and the copies of the one forwarded last, so
+	// that a router that dates a new one every millisecond cannot make every
+	// router verify, sign and forward each of them.
+	if !session.ForwardHop(f.SequenceTime(), announceForwardInterval) {
 		return nil
 	}
 

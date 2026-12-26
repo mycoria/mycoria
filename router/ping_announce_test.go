@@ -174,6 +174,13 @@ func testAnnouncement(t *testing.T, receiver *Router, origin *m.Address, forward
 func testOrigin(t *testing.T, receiver *Router, origin *m.Address, msg *AnnouncePingMsg) (frame.Frame, []byte) {
 	t.Helper()
 
+	return testOriginAt(t, receiver, origin, msg, time.Now())
+}
+
+// testOriginAt is testOrigin with the announcement dated date.
+func testOriginAt(t *testing.T, receiver *Router, origin *m.Address, msg *AnnouncePingMsg, date time.Time) (frame.Frame, []byte) {
+	t.Helper()
+
 	body, err := cbor.Marshal(msg)
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +189,7 @@ func testOrigin(t *testing.T, receiver *Router, origin *m.Address, msg *Announce
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.SetSequenceTime(time.Now())
+	f.SetSequenceTime(date)
 	err = f.Sign(origin.KeyPair)
 	if err != nil {
 		t.Fatal(err)
@@ -1038,6 +1045,68 @@ func TestForwardNamesEachLink(t *testing.T) {
 		_, _, err := test.receiver.AnnouncePing.parseAnnouncePing(test.f, body, forwarder.instance.Identity().IP)
 		if test.broken != errors.Is(err, errAnnounceChainBroken) || (!test.broken && err != nil) {
 			t.Errorf("%s: got %v; want a broken chain: %v", test.name, err, test.broken)
+		}
+	}
+}
+
+// TestForwardAnnouncementAfterHeldBackOne checks that a router forwards the
+// next announcement of a router also right after it forwarded one that a peer
+// held back: a peer that has an announcement that no other router got could
+// otherwise keep the next one from spreading by handing that on just before it. One dated
+// too soon after the last is not forwarded. The steps run in order on one
+// forwarding router.
+func TestForwardAnnouncementAfterHeldBackOne(t *testing.T) {
+	t.Parallel()
+
+	forwarder := newTestRouter(t)
+	origin, _, err := m.GenerateRoutableAddressOfType(t.Context(), crop.KeyPairTypeEd25519, []netip.Prefix{m.RoutingAddressPrefix}, nil, 0xFFFF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = forwarder.instance.State().AddRouter(&origin.PublicAddress, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, next := newTestIdentity(t, crop.KeyPairTypeEd25519), newTestIdentity(t, crop.KeyPairTypeEd25519)
+	fromOrigin, fromHolder := testLink{peer: origin.IP, label: 1}, testLink{peer: holder.IP, label: 2}
+	forwarder.AnnouncePing.links = func() []peering.Link {
+		return []peering.Link{fromOrigin, fromHolder, testLink{peer: next.IP, label: 3}}
+	}
+	var sent []netip.Addr
+	forwarder.AnnouncePing.send = func(f frame.Frame, peer netip.Addr) error {
+		sent = append(sent, peer)
+		// A link returns the frame that it took.
+		f.ReturnToPool()
+		return nil
+	}
+
+	held := time.Now()
+	for _, step := range []struct {
+		name      string
+		date      time.Time
+		hops      []testHop
+		link      peering.Link
+		forwarded bool
+	}{
+		{"held back", held, []testHop{{id: holder, to: forwarder.instance.Identity().IP}}, fromHolder, true},
+		{"next", held.Add(announceForwardInterval), nil, fromOrigin, true},
+		{"too soon after", held.Add(announceForwardInterval + time.Second), nil, fromOrigin, false},
+	} {
+		announcement, body := testOriginAt(t, forwarder, origin, &AnnouncePingMsg{Expires: time.Now().Add(time.Hour)}, step.date)
+		f := testHops(t, forwarder, announcement, step.hops)
+		announcement.ReturnToPool()
+		err := f.Unseal(forwarder.instance.State().GetSession(origin.IP))
+		if err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		f.SetRecvLink(step.link)
+		sent = nil
+		err = forwarder.AnnouncePing.Handle(testWorker(t), f, &PingHeader{}, body)
+		if err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if forwarded := slices.Contains(sent, next.IP); forwarded != step.forwarded {
+			t.Errorf("%s: forwarded %v, want %v", step.name, forwarded, step.forwarded)
 		}
 	}
 }
