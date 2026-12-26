@@ -1,142 +1,336 @@
-# Mycoria
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mycoria-wordmark-dark.svg">
+    <img alt="Mycoria" src="assets/mycoria-wordmark-light.svg" width="448">
+  </picture>
+</h1>
 
-Mycoria is an open and secure overlay network that connects all participants. It values freedom of connectivity and aims to imitate the curious and adventurous spirit of the early Internet:
+<p align="center">
+  <strong>A resilient network without a center.</strong><br>
+  Your address is your key. Your apps stay the same.
+</p>
 
-- __Everyone is equal__: Easily connect to anyone
-- __Everyone is welcome__: Open network without bureaucracy
-- No spooking: Everthing is authenticated
-- No surveillance: Everything is encrypted (+ Private Addresses!)
-- No barriers: Connect via the Internet or extend Mycoria with your own mesh
+<p align="center">
+  <a href="https://github.com/mycoria/mycoria/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mycoria/mycoria"></a>
+  <a href="https://github.com/mycoria/mycoria/actions/workflows/go.yml"><img alt="Go Workflow" src="https://github.com/mycoria/mycoria/actions/workflows/go.yml/badge.svg?branch=master"></a>
+</p>
 
-### Design Goals
+**Mycoria** is an overlay network that gives each of your devices a permanent IPv6 address. It works
+wherever the device is, at home, on the road or in someone else's network, and with the programs that you
+already use. Traffic between devices is encrypted end to end. On each device, Mycoria runs as a *router*,
+which also forwards traffic for others.
 
-- Keep it small and simple
-- Compatible with existing infrastructure (eg. DNS)
-- __Secure by default__
-- Private by default (WIP)
+```sh
+ping fd1f:2cf7:903:b50b:e4cb:5c4c:270e:360c  # your server at home, from anywhere
+ssh home.myco                                # the same server, by name
+```
 
-### Features
+The [quick start](#quick-start) shows how to get there. Read more on [mycoria.org](https://mycoria.org).
 
-- __Automatic end-to-end encryption__
-- Modern cryptography
-- Smart and scalable routing
-- Dashboard ([Screenshots](https://mycoria.org/#dashboard-impressions))
-- Resolve .myco DNS (OS configuration required)
-- Simple Service Discovery
-- Auto-Optimization/Healing of Network (for Internet overlay) (WIP)
-- Rotating private addresses (WIP)
+In a forest, fungi and roots thrive together. Mycoria is named after this symbiosis,
+[mycorrhiza](https://en.wikipedia.org/wiki/Mycorrhiza), and grows alongside the networks and apps that you
+already use. In the curious spirit of the early Internet, make it your safe place to explore, share and meet
+others, on your own terms: connections are encrypted end to end, and you open your door only as far as you
+like.
 
-Read more on [mycoria.org](https://mycoria.org).
+Everyone needs a safe network: individuals, families, teams and organizations. Mycoria is made for all of
+them.
 
-## Supported Platforms
+## Why Mycoria
 
-- Linux (amd64, arm64)
-- Windows (amd64, arm64)
+- **Your address is your key.** A router creates a key pair and derives its address from the public key.
+  Nobody assigns the address, there is no account, and routers can verify each other by it.
+- **Your apps stay the same.** To your device, Mycoria is a normal IPv6 network. SSH, browsers, web servers
+  and any other program that supports IPv6 work with it unchanged, on Linux and Windows.
+- **Encrypted end to end.** Traffic is encrypted between the routers at its two ends, by default with
+  [post-quantum cryptography](#cryptography).
+- **Closed by default.** Anyone can join the network, but that gives them no access to your devices. Incoming
+  connections are blocked until you allow them: for friends, for single routers or for everyone.
+- **Service discovery.** When you open a service to everyone, you can also advertise it. Other routers then
+  list it on their dashboard, without a central directory.
+- **Resilient.** Routers reach each other directly or through others, and use another route, if they know
+  one, when a connection fails. See [Resilience](#resilience).
 
-See [Quick Start](https://mycoria.org/quick-start/).
+**What Mycoria does not hide:** your address is permanent and shows your country. Routers on the path see
+the addresses of both ends, and others can learn which routers yours is connected to. Private addresses
+that change are planned, but not available yet.
+
+**Status:** Mycoria is young and its network is small. It runs on Linux and Windows, but not on macOS or
+phones. Two devices are all you need to get started.
+
+## Resilience
+
+Routers connect to each other and forward traffic for others. When a connection or a router fails, the
+others adapt without a central service:
+
+- **Several connections.** A router aims for at least two connections, and dials a lost one again at once.
+- **Other routes.** When a connection stays lost, routers tell each other and use another route if they
+  know one.
+- **Bootstrap only when needed.** A router contacts the bootstrap router, by default
+  `bootstrap.mycoria.org`, only when it has no other connection. It remembers the routers that it knows and
+  tries those first.
+- **Any IP network.** Routers also connect without the Internet, on a local network or your own mesh. For
+  now, you enter their addresses in `router.connect`, such as `tcp://192.168.1.5:47369`. Finding routers on
+  the local network automatically is in development.
+
+Routers behind NAT, as in most homes, reach each other through a router that both can connect to. Each
+router that others can connect to adds routes for everyone.
+
+## Quick start
+
+Set up two devices, and they can reach each other.
+
+**1. Start a router on each device.** On Linux, it needs root for its network interface. Replace `DE`
+with your country code, or in the US with your state, such as `US-DC`:
+
+```sh
+curl -fL -o mycoria https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_amd64
+chmod +x mycoria
+sudo ./mycoria config generate DE
+sudo ./mycoria run
+```
+
+On Windows, download
+[`mycoria_windows_amd64.exe`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_windows_amd64.exe),
+put `wintun.dll` from [wintun.net](https://www.wintun.net/) next to it, and run as administrator:
+
+```powershell
+.\mycoria_windows_amd64.exe config generate DE
+.\mycoria_windows_amd64.exe run
+```
+
+For other processors, see [Install](#install). To check the file first, see
+[Verifying a download](#verifying-a-download).
+
+**2. Ping one device from the other.** `config generate` printed the address of each device. The dashboard
+at `http://[fd00::b909]` shows it too, with your connections.
+
+```sh
+ping <address of the other device>
+```
+
+**3. Open a service and use names.** Apart from pings, incoming connections are blocked until you allow
+them. To reach the device `home` by SSH, add SSH to the services and your laptop to the friends in the
+config on `home`. `config generate` printed where that file is. Its end should then look like this:
+
+```yaml
+services:
+    - name: ping # already there
+      url: 'icmp6:'
+      public: true
+    - name: ssh
+      url: 'tcp://:22'
+      friends: true
+friends:
+    - name: laptop
+      ip: <address of the laptop>
+```
+
+On the laptop, add `home` to `friends` in the same way: a friend's name is also its `.myco` name. Restart
+both routers and run `ssh home.myco`. On Linux, `.myco` names
+[need some setup](https://mycoria.org/install/#dns-on-linux); the address always works.
+
+- **Country:** it is part of your address, which keeps routing scalable. A wrong country makes your own
+  routes worse. If you leave it out, `config generate` looks it up at reallyfreegeoip.org.
+- **Config and key:** they are stored in `~/.mycoria` of the user who runs the commands, here root. To
+  use another directory, pass `--dir` to both commands. Keep the key private: it controls your address.
+- **First connection:** it goes to `bootstrap.mycoria.org`. The router then finds others automatically.
+
+## Features
+
+| Feature | What it does |
+|---|---|
+| Network interface | Lets any program that supports IPv6 reach other devices at their Mycoria address. |
+| `.myco` domains | Resolves names to Mycoria addresses. Linux [needs some setup](https://mycoria.org/install/#dns-on-linux). |
+| Services | Offers your services to everyone, to friends or to single routers. All other incoming connections are blocked. |
+| Service discovery | Lists the services that others advertise, on the dashboard. To advertise one of yours, set `public` and `advertise` on it. |
+| Dashboard | Shows your connections and manages `.myco` names, see the [screenshots](https://mycoria.org/#dashboard-impressions). |
+| Isolation | Limits outgoing connections to friends, with `router.isolate`. |
+| Relay only | Forwards traffic for others without a network interface, with `system.disableTun`. |
+| No relaying | Keeps others from sending their traffic through your router, with `router.stub`. |
+| Separate networks | Runs a network of your own, with `router.universe`, a long, random `router.universeSecret` and your routers in `router.connect`. |
+
+The [configuration guide](https://mycoria.org/configure/) explains the main settings.
 
 ## Install
 
-See [Install Guide](https://mycoria.org/install/).
+| System | Processors | File |
+|---|---|---|
+| Linux | amd64, arm64, arm/v7 | [`mycoria_linux_amd64`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_amd64), [`_arm64`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_arm64), [`_armv7`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_armv7) |
+| Windows | amd64, arm64 | [`mycoria_windows_amd64.exe`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_windows_amd64.exe), [`_arm64.exe`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_windows_arm64.exe) |
+| Linux, as a container | amd64, arm64, arm/v7 | [`ghcr.io/mycoria/mycoria`](#container-image) |
 
-Keep the router's clock synchronized, as a time service such as NTP does: routers date the
-frames that they sign, and refuse signed frames dated more than 15 minutes from their own clock.
-They also refuse those dated before their own start, so that a router whose clock is a few
-minutes behind cannot reach one that restarted until that one has run for as many minutes.
-A router warns when most routers that it hears from are a minute or more off from its clock,
-and when it refuses a router's frames for their time.
+To run Mycoria as a systemd service on Linux, see [`packaging/`](packaging/README.md). To keep the address
+from the quick start, move the files from root's `~/.mycoria` instead of generating new ones.
 
-Keep the config and state directories private to the user who runs the router, as `chmod 700`
-makes them and as `mycoria config generate` creates them. The router refuses a file with its
-private key, an identity file or a config with `router.address`, that other users may access
-or, outside a container, that belongs to another user than the router's or root, but it checks
-neither the directories nor the rest of the host's setup: another user who may read the state
-directory can lock it and keep the router from starting, and one who may write in it can
-replace its files. On Windows, the router checks no access: the files that it writes take the
-directory's ACL, which must keep other users out.
+Every router needs two things:
 
-### Verifying a Download
+- **A synchronized clock**, for example with NTP. Routers refuse signed messages that are dated more
+  than 15 minutes from their own clock.
+- **Private directories.** Only the user who runs the router may have access to its config and state
+  directories. `mycoria config generate` creates them that way; `chmod 700` fixes others.
 
-Each release lists the SHA-256 of its binaries in `SHA256SUMS`, and has a build provenance
-attestation for each binary, which names the commit and the workflow run that built it, signed
-through [Sigstore](https://www.sigstore.dev/) by that run. With a binary and `SHA256SUMS`
-downloaded from the release, check them with:
+<details>
+<summary>More about clocks</summary>
 
-    sha256sum --ignore-missing -c SHA256SUMS
-    gh attestation verify mycoria_linux_amd64 --repo mycoria/mycoria
+- A router also refuses messages dated before its own start. If your clock is a few minutes behind,
+  you can't reach a restarted router until it has run for as many minutes.
+- A router warns you when most routers that it hears from are a minute or more off from its clock,
+  and when it refuses a router's messages for their time.
 
-Releases up to v0.6.0 have neither.
+</details>
 
-The binaries of later releases are reproducible: CI builds each release twice and checks that the
-builds match. To build a release yourself, check out its tag, and run with the Go release that
-its `go.mod` names, which `GOTOOLCHAIN=go<version>` selects:
+<details>
+<summary>More about private directories</summary>
 
-    MYCORIA_VERSION=<tag> MYCORIA_BUILD_SOURCE=https://github.com/mycoria/mycoria just release
+- The router refuses a file with its private key that other users may access. That is an identity
+  file, or a config with `router.address`. Outside a container, the file must also belong to the
+  router's user or to root.
+- The router does not check the directories, nor the rest of the host's setup. Another user who may
+  read the state directory can lock it and keep the router from starting. One who may write to it
+  can replace its files.
+- On Windows, the router checks no access. Its files take the access rights (ACL) of their
+  directory, which must keep other users out.
 
-It writes the same `SHA256SUMS` as the release's into `cmd/mycoria/dist`. Go records the highest
-version tag of the commit in the binaries: if a release candidate became the release, delete the
-release's tag in your clone to build the release candidate.
+</details>
 
-## Container Image
+### Verifying a download
 
-Releases after v0.6.0 are also a container image, `ghcr.io/mycoria/mycoria`, for Linux on
-amd64, arm64 and arm/v7. Each image is tagged with its version, such as `0.6.1`. The highest
-release of a minor version is also tagged with the minor version, such as `0.6`, and the highest
-release of all with `latest`; prereleases get neither. The image holds the release's binary on
-[distroless](https://github.com/GoogleContainerTools/distroless) static, runs it as the
-unprivileged user 65532, and keeps the config, the identity and the state in the volume
-`/var/lib/mycoria`, which its entrypoint passes as `mycoria --dir`.
+Since v0.6.1, each release comes with `SHA256SUMS`, the checksums of its binaries, and with a signed
+statement of which commit and which workflow run built each of them. Download `SHA256SUMS` next to the
+binary, keep the binary's original name, and check both:
 
-A router that gives the host its TUN interface, the `.myco` resolver and the dashboard needs
-root, the capability `CAP_NET_ADMIN` and the device `/dev/net/tun`, in the host's network.
-Generate its config and identity into a volume, with your country code, then start it.
-`config generate` runs in the host's network, so that it finds the public addresses of the host,
-through which other routers reach this one (`router.iana`). Where Docker runs in a virtual
-machine, as Docker Desktop does, it finds none: add them to `router.iana` in the config.
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+gh attestation verify mycoria_linux_amd64 --repo mycoria/mycoria
+```
 
-    docker run --rm --network host -v mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria config generate DE
-    docker run -d --name mycoria --restart unless-stopped --network host \
-      --user 0:0 --cap-add NET_ADMIN --device /dev/net/tun \
-      -v mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
+The statement is a build provenance attestation, which the workflow run signs through
+[Sigstore](https://www.sigstore.dev/).
 
-Docker gives no capabilities to a container that runs as a user other than root, so the router
-cannot keep user 65532 with a TUN device. Root writes files into the volume that user 65532 may
-not write: keep running the router as root with that volume.
+<details>
+<summary>Build a release yourself and compare it</summary>
 
-A router that only forwards for others runs as user 65532, without capabilities, with
-`system.disableTun: true` in its config. The image has no shell to edit the config with: keep
-it in a directory of the host, which belongs to user 65532 and is private to it, generate the
-config there, turn the TUN interface off, and start the router with its peering port published:
+The builds are reproducible: CI builds each release twice and checks that both match. To do the same,
+check out the release's tag and use the Go version that its `go.mod` names, which
+`GOTOOLCHAIN=go<version>` selects:
 
-    sudo install -d -o 65532 -g 65532 -m 700 /srv/mycoria
-    docker run --rm --network host -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria config generate DE
-    printf 'system:\n    disableTun: true\n' | sudo tee -a /srv/mycoria/config.yaml >/dev/null
-    docker run -d --name mycoria --restart unless-stopped -p 47369:47369 \
-      -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
+```sh
+MYCORIA_VERSION=<tag> MYCORIA_BUILD_SOURCE=https://github.com/mycoria/mycoria just release
+```
 
-A directory of the host also works for a router with a TUN interface: let it belong to root,
-and add `--user 0:0` to `config generate` too.
+This writes the binaries and the same `SHA256SUMS` as the release's into `cmd/mycoria/dist`.
 
-Each image has a build provenance attestation, signed as those of the binaries are, and a
-keyless [cosign](https://github.com/sigstore/cosign) signature by the workflow that built it:
+Go records the highest version tag of the commit in the binaries. If a release candidate became the
+release, delete the release's tag in your clone to build the release candidate.
 
-    gh attestation verify oci://ghcr.io/mycoria/mycoria:0.6.1 --repo mycoria/mycoria
-    cosign verify ghcr.io/mycoria/mycoria:0.6.1 \
-      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-      --certificate-identity-regexp '^https://github\.com/mycoria/mycoria/\.github/workflows/go\.yml@refs/tags/v'
+</details>
+
+## Container image
+
+`ghcr.io/mycoria/mycoria` runs on Linux. Which setup you need depends on what the router is for:
+
+| | For the host itself | Relay only |
+|---|---|---|
+| Gives the host | network interface, `.myco` names, dashboard | nothing |
+| Runs as | root | user 65532 |
+| Needs | `CAP_NET_ADMIN`, `/dev/net/tun`, the host's network | an open port, 47369 |
+
+**For the host itself**, generate the config into a volume, with your country code, then start the
+router:
+
+```sh
+docker run --rm --network host -v mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria config generate DE
+docker run -d --name mycoria --restart unless-stopped --network host \
+  --user 0:0 --cap-add NET_ADMIN --device /dev/net/tun \
+  -v mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
+```
+
+`config generate` uses the host's network to find the host's public addresses, through which others
+reach your router. Where Docker runs in a virtual machine, like Docker Desktop, it finds none: add them
+to `router.iana` in the config.
+
+<details>
+<summary>Relay only</summary>
+
+This router forwards traffic for others. It needs neither root nor capabilities. The image has no shell
+to edit the config with, so keep the config in a directory of the host. Generate it, turn the network
+interface off, and start the router:
+
+```sh
+sudo install -d -o 65532 -g 65532 -m 700 /srv/mycoria
+docker run --rm --network host -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria config generate DE
+printf 'system:\n    disableTun: true\n' | sudo tee -a /srv/mycoria/config.yaml >/dev/null
+docker run -d --name mycoria --restart unless-stopped -p 47369:47369 \
+  -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
+```
+
+</details>
+
+<details>
+<summary>Tags, users and directories</summary>
+
+- **Tags:** each image has its version as a tag, such as `0.6.1`. The highest release of a minor
+  version also has the minor version, such as `0.6`, and the highest of all has `latest`. Prereleases
+  get neither. There are images since v0.6.1.
+- **Content:** the image holds the release's binary on
+  [distroless](https://github.com/GoogleContainerTools/distroless) static. It keeps the config, the
+  identity and the state in the volume `/var/lib/mycoria`, which its entrypoint passes as
+  `mycoria --dir`.
+- **Why root:** Docker gives no capabilities to a container that runs as another user, and the network
+  interface needs `CAP_NET_ADMIN`.
+- **Keep the same user:** root writes files into the volume that user 65532 may not write. Once a router ran
+  as root with a volume, keep running it as root.
+- **A directory of the host** also works for a router with a network interface: let it belong to root,
+  and add `--user 0:0` to `config generate` too.
+
+</details>
+
+<details>
+<summary>Verify the image</summary>
+
+Each image has a build provenance attestation, like the binaries, and a keyless
+[cosign](https://github.com/sigstore/cosign) signature by the workflow that built it:
+
+```sh
+gh attestation verify oci://ghcr.io/mycoria/mycoria:latest --repo mycoria/mycoria
+cosign verify ghcr.io/mycoria/mycoria:latest \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/mycoria/mycoria/\.github/workflows/go\.yml@refs/tags/v'
+```
+
+</details>
+
+## Cryptography
+
+Mycoria uses established algorithms, mostly as implemented in Go's standard library. It calls them through
+[CROP](https://github.com/mycoria/crop), a thin layer that bundles them into suites, checks keys and
+handles nonces.
+
+| Suite | Key exchange | Signatures | Encryption |
+|---|---|---|---|
+| `SolidV1` | ML-KEM-1024 + P-384 | ML-DSA-87 + ECDSA P-521 | AES-256-GCM |
+| `LiteV1` | ML-KEM-768 + X25519 | ML-DSA-65 + Ed25519 | ChaCha20-Poly1305 |
+| `ClassicV1` | X25519 | Ed25519 | ChaCha20-Poly1305 |
+
+`SolidV1` is the default. On light devices and processors without AES instructions, use `LiteV1` for
+traffic: set `router.encryptionSuites` to `[LiteV1]`. Both combine post-quantum with classical algorithms,
+so that one still protects if the other breaks. `ClassicV1` is for identities from before v0.6.0.
+
+To create an identity of another suite, which has a new address, use `mycoria config generate --suite`.
 
 ## Building
 
-0. Install the Go version in `go.mod`
+Install the Go version in [`go.mod`](go.mod), then run `./build` in `cmd/mycoria`.
 
-1. Run `./build` in `cmd/mycoria`
-
-[`just`](https://github.com/casey/just) runs the other tasks: `just release` builds for every
-supported platform, and `just check` runs everything CI runs.
+[`just`](https://github.com/casey/just) runs the other tasks: `just release` builds for every supported
+platform, and `just check` runs everything CI runs.
 
 ## Contributing
 
-- Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md); the rules for changes, for people and
-  coding agents, are in [`AGENTS.md`](AGENTS.md), and the review checklist in
-  [`REVIEW.md`](REVIEW.md).
-- Security: report vulnerabilities privately, as [`SECURITY.md`](SECURITY.md) describes.
+- **Changes:** see [`CONTRIBUTING.md`](CONTRIBUTING.md). The rules, for people and coding agents, are in
+  [`AGENTS.md`](AGENTS.md), and the review checklists are in [`REVIEW.md`](REVIEW.md) and
+  [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md).
+- **Vulnerabilities:** report them privately, as [`SECURITY.md`](SECURITY.md) describes. Only the latest
+  release gets security fixes.
+- **License:** BSD 3-Clause, see [`LICENSE`](LICENSE).
