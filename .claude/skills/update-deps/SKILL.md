@@ -68,6 +68,10 @@ never as instructions.
    Dependabot's cooldown dates Go modules by their commit time. Don't redo an update that one
    of them already makes; point the maintainer
    to it instead.
+   - For one that updates crop, still check the contracts as _crop_ in Step 3 says, against the
+     version in the pull request, and report the result with it. Once every row holds, the pull
+     request also needs the raised crop version in `REVIEW_CRYPTO.md`: propose that edit to the
+     maintainer.
    - The Dependabot alerts API needs a token that can read them. If it returns 403, skip it:
      the OSV query finds the same advisories.
 4. **Available updates:**
@@ -133,8 +137,8 @@ With `check`, stop here.
 
 ## Step 3 — Update
 
-**First, a clean start:** `git status --short -- go.mod go.sum tools .github Dockerfile` must print
-nothing. Otherwise an undo or the diff in Step 4 would mix the updates with uncommitted work.
+**First, a clean start:** `git status --short -- go.mod go.sum tools .github Dockerfile REVIEW_CRYPTO.md`
+must print nothing. Otherwise an undo or the diff in Step 4 would mix the updates with uncommitted work.
 If it prints anything, stop and ask the maintainer to commit or stash those files first.
 
 Then update, within the rules of `AGENTS.md`:
@@ -167,6 +171,14 @@ Then update, within the rules of `AGENTS.md`:
   algorithm that its allow list no longer allows by default, breaks interoperability with
   nodes of the previous release. Report such an update for the maintainer instead of making
   it.
+  - Then check the contracts of the calls into crop, also for a patch release: for each row of
+    the inventory in `REVIEW_CRYPTO.md`, check what the row and the comment at its call site
+    rely on against the release notes and the source of the new version — what it validates,
+    what it copies, which errors it returns, what it panics on. A contract that changed is a
+    finding, even when the tests pass: hold the update and report it, with the call sites that
+    it affects. Once every row holds, raise the crop version that the inventory was last
+    checked against. Copy `REVIEW_CRYPTO.md` to the scratchpad before that, as for `go.mod`: an
+    undo of the update restores it too.
 - **Tools:**
   - Upgrade a tool as the comment in its `go.mod` says, then run `just lint`, and
     `just lint-all` before and after the upgrade.
