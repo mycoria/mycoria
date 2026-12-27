@@ -27,14 +27,32 @@ ssh home.myco                                # the same server, by name
 
 The [quick start](#quick-start) shows how to get there. Read more on [mycoria.org](https://mycoria.org).
 
-In a forest, fungi and roots thrive together. Mycoria is named after this symbiosis,
-[mycorrhiza](https://en.wikipedia.org/wiki/Mycorrhiza), and grows alongside the networks and apps that you
-already use. In the curious spirit of the early Internet, make it your safe place to explore, share and meet
-others, on your own terms: connections are encrypted end to end, and you open your door only as far as you
-like.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/roots-top-dark.svg">
+    <img alt="Trees and mushrooms that grow from one root" src="assets/roots-top-light.svg" width="448">
+  </picture>
+</p>
 
-Everyone needs a safe network: individuals, families, teams and organizations. Mycoria is made for all of
-them.
+<p align="center">
+  In a forest, fungi and roots thrive together. Mycoria is named after this symbiosis,
+  <a href="https://en.wikipedia.org/wiki/Mycorrhiza">mycorrhiza</a>, and grows alongside the networks and
+  apps that you already use.<br>
+  In the curious spirit of the early Internet, make it your safe place to explore, share and meet others,<br>
+  on your own terms: connections are encrypted end to end, and you open your door only as far as you like.
+</p>
+
+<p align="center">
+  Everyone needs a safe network: individuals, families, teams and organizations.<br>
+  Mycoria is made for all of them.
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/roots-bottom-dark.svg">
+    <img alt="Roots that lead to one place" src="assets/roots-bottom-light.svg" width="448">
+  </picture>
+</p>
 
 ## Why Mycoria
 
