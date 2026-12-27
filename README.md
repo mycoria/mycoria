@@ -27,12 +27,19 @@ ssh home.myco                                # the same server, by name
 
 The [quick start](#quick-start) shows how to get there. Read more on [mycoria.org](https://mycoria.org).
 
+<br>
+<br>
+<br>
+<br>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/roots-top-dark.svg">
     <img alt="Trees and mushrooms that grow from one root" src="assets/roots-top-light.svg" width="448">
   </picture>
 </p>
+
+<br>
 
 <p align="center">
   In a forest, fungi and roots thrive together. Mycoria is named after this symbiosis,
@@ -47,12 +54,18 @@ The [quick start](#quick-start) shows how to get there. Read more on [mycoria.or
   Mycoria is made for all of them.
 </p>
 
+<br>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/roots-bottom-dark.svg">
     <img alt="Roots that lead to one place" src="assets/roots-bottom-light.svg" width="448">
   </picture>
 </p>
+
+<br>
+<br>
+<br>
 
 ## Why Mycoria
 
