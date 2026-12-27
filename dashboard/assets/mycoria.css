@@ -1,0 +1,149 @@
+/*
+ * Mycoria's look, loaded after bootstrap.min.css: the navy and sea green of the
+ * logo, for the light and the dark theme that theme.js switches between.
+ *
+ * Text has a contrast of at least 4.5:1 to every background it is on, also in
+ * a hovered table row (WCAG AA). The logo's own sea green, #008f86, has less
+ * on a light background, so the light theme uses a darker shade of it.
+ *
+ * Bootstrap reads some colours as a list of their red, green and blue values:
+ * change both forms together.
+ */
+
+:root,
+[data-bs-theme=light] {
+  /* Page, cards, card headers, inputs. */
+  --bs-dark-bg-subtle: #e8ecf4;
+  --bs-tertiary-bg: #fafbfd;      --bs-tertiary-bg-rgb: 250, 251, 253;
+  --bs-secondary-bg: #dbe3ef;     --bs-secondary-bg-rgb: 219, 227, 239;
+  --bs-body-bg: #ffffff;          --bs-body-bg-rgb: 255, 255, 255;
+  --bs-border-color: #c6cfdf;
+
+  /* Text, from strong to muted. */
+  --bs-emphasis-color: #14213d;   --bs-emphasis-color-rgb: 20, 33, 61;
+  --bs-body-color: #2a3754;       --bs-body-color-rgb: 42, 55, 84;
+  --bs-secondary: #55617c;        --bs-secondary-rgb: 85, 97, 124;
+
+  /* Accent. */
+  --bs-primary: #006e66;          --bs-primary-rgb: 0, 110, 102;
+
+  /* Status, and the banners in its colours. Success is a yellowish green, to
+     tell it from the accent. */
+  --bs-success: #336100;          --bs-success-rgb: 51, 97, 0;
+  --bs-warning: #985200;          --bs-warning-rgb: 152, 82, 0;
+  --bs-danger: #bf2338;           --bs-danger-rgb: 191, 35, 56;
+  --bs-success-bg-subtle: #cfe5ab;
+  --bs-warning-bg-subtle: #ffd59c;
+  --bs-danger-bg-subtle: #f7bfc5;
+  --bs-info-border-subtle: #7f9ccb;
+
+  /* Text on a button in one of the colours above. */
+  --myc-on-color: #ffffff;
+
+  /* The two directions of traffic. They differ in lightness too, so that
+     colour-blind readers can tell them apart. */
+  --myc-blue: #0b4a94;
+  --myc-indigo: #8f35e0;
+}
+
+[data-bs-theme=dark] {
+  --bs-dark-bg-subtle: #0c1425;
+  --bs-tertiary-bg: #14213d;      --bs-tertiary-bg-rgb: 20, 33, 61;
+  --bs-secondary-bg: #1c2d52;     --bs-secondary-bg-rgb: 28, 45, 82;
+  --bs-body-bg: #0f1a30;          --bs-body-bg-rgb: 15, 26, 48;
+  --bs-border-color: #2f4269;
+
+  --bs-emphasis-color: #eef1f6;   --bs-emphasis-color-rgb: 238, 241, 246;
+  --bs-body-color: #d5dceb;       --bs-body-color-rgb: 213, 220, 235;
+  --bs-secondary: #a3b0c9;        --bs-secondary-rgb: 163, 176, 201;
+
+  --bs-primary: #2dd4bf;          --bs-primary-rgb: 45, 212, 191;
+
+  --bs-success: #b5e378;          --bs-success-rgb: 181, 227, 120;
+  --bs-warning: #ffac40;          --bs-warning-rgb: 255, 172, 64;
+  --bs-danger: #ff7a85;           --bs-danger-rgb: 255, 122, 133;
+  --bs-success-bg-subtle: #3a5c10;
+  --bs-warning-bg-subtle: #804600;
+  --bs-danger-bg-subtle: #7d2030;
+  --bs-info-border-subtle: #4a6aa5;
+
+  --myc-on-color: #0c1425;
+
+  --myc-blue: #8cc8ff;
+  --myc-indigo: #b48cff;
+}
+
+/* What follows from the colours above. */
+:root,
+[data-bs-theme] {
+  --bs-secondary-color: var(--bs-secondary);
+  --bs-tertiary-color: var(--bs-secondary);
+  --bs-secondary-text-emphasis: var(--bs-secondary);
+  --bs-link-color-rgb: var(--bs-primary-rgb);
+  --bs-link-hover-color-rgb: var(--bs-emphasis-color-rgb);
+}
+
+/* The components of the dashboard for which Bootstrap has fixed colours. */
+
+.card {
+  --bs-card-border-color: var(--bs-border-color);
+}
+
+.nav-pills .nav-link:hover,
+.nav-pills .nav-link:focus {
+  border-color: var(--bs-primary);
+}
+
+.nav-link:focus-visible,
+.form-control:focus {
+  border-color: var(--bs-primary);
+  box-shadow: 0 0 0 .25rem rgba(var(--bs-primary-rgb), .35);
+}
+
+.btn {
+  --bs-btn-focus-shadow-rgb: var(--bs-primary-rgb);
+}
+
+.btn:hover {
+  border-color: var(--bs-btn-hover-border-color);
+}
+
+.btn-primary { --myc-btn: var(--bs-primary); }
+.btn-success { --myc-btn: var(--bs-success); }
+.btn-warning { --myc-btn: var(--bs-warning); }
+
+.btn-primary,
+.btn-success,
+.btn-warning {
+  --myc-btn-hover: color-mix(in srgb, var(--myc-btn) 85%, var(--bs-emphasis-color));
+  --bs-btn-color: var(--myc-on-color);
+  --bs-btn-bg: var(--myc-btn);
+  --bs-btn-border-color: var(--myc-btn);
+  --bs-btn-hover-color: var(--myc-on-color);
+  --bs-btn-hover-bg: var(--myc-btn-hover);
+  --bs-btn-hover-border-color: var(--myc-btn-hover);
+  --bs-btn-active-color: var(--myc-on-color);
+  --bs-btn-active-bg: var(--myc-btn-hover);
+  --bs-btn-active-border-color: var(--myc-btn-hover);
+  color: var(--bs-btn-color);
+}
+
+.btn-outline-secondary {
+  --bs-btn-color: var(--bs-secondary);
+  --bs-btn-border-color: var(--bs-secondary);
+  --bs-btn-hover-color: var(--bs-primary);
+  --bs-btn-hover-bg: transparent;
+  --bs-btn-hover-border-color: var(--bs-primary);
+  --bs-btn-active-color: var(--bs-primary);
+  --bs-btn-active-bg: transparent;
+  --bs-btn-active-border-color: var(--bs-primary);
+}
+
+.text-blue-300 { color: var(--myc-blue); }
+.text-indigo-300 { color: var(--myc-indigo); }
+
+/* Show the logo for the background that the theme switch sets. */
+[data-bs-theme=dark] .logo-light,
+:root:not([data-bs-theme=dark]) .logo-dark {
+  display: none;
+}

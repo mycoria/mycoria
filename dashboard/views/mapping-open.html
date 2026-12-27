@@ -8,15 +8,15 @@
   <h1>Access {{ .Page.MapDomain }}</h1>
 
   {{ if .Page.Error }}
-  <div class="h2 p-5 my-5 bg-danger bg-opacity-75 text-body-emphasis">
+  <div class="h2 p-5 my-5 bg-danger-subtle text-body-emphasis">
     Error: {{ .Page.Error }}
   </div>
   {{ else if ne .Page.MappedRouter "" }}
-  <div class="h2 p-5 my-5 bg-warning bg-opacity-75 text-body-emphasis">
+  <div class="h2 p-5 my-5 bg-warning-subtle text-body-emphasis">
     Change: {{ .Page.MapDomain }} ➢ {{ .Page.MapRouter }}
   </div>
   {{ else }}
-  <div class="h2 p-5 my-5 bg-success bg-opacity-75 text-body-emphasis">
+  <div class="h2 p-5 my-5 bg-success-subtle text-body-emphasis">
     New: {{ .Page.MapDomain }} ➢ {{ .Page.MapRouter }}
   </div>
   {{ end }}
