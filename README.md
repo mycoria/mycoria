@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mycoria/mycoria/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mycoria/mycoria"></a>
+  <a href="https://github.com/mycoria/mycoria/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mycoria/mycoria?color=006e66"></a>
   <a href="https://github.com/mycoria/mycoria/actions/workflows/go.yml"><img alt="Go Workflow" src="https://github.com/mycoria/mycoria/actions/workflows/go.yml/badge.svg?branch=master"></a>
 </p>
 
