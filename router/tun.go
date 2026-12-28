@@ -63,8 +63,12 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 	// fmt.Printf("packet: %s %s %d\n", src, dst, prot)
 
 	// Raw packet handling.
-	if dst == config.DefaultAPIAddress {
-		// Submit packet to API if going to API IP.
+	if dst == config.DefaultAPIAddress && src == routerIP {
+		// Submit packet to API if going from this host to API IP. A host that
+		// forwards IPv6 also passes on packets of other machines and of
+		// containers. The source check below drops them, so that they cannot
+		// use the dashboard and the DNS server. A known limit: packets that
+		// this host gives its own address with NAT look like its own.
 		r.instance.NetStack().SubmitPacket(packetData)
 		return
 	}

@@ -321,6 +321,7 @@ type testInstance struct {
 	state        *state.State
 	tunDevice    *tun.Device
 	dashboard    *netstack.NetStack
+	netStack     *netstack.NetStack
 	peering      *peering.Peering
 	switchr      *switchr.Switch
 }
@@ -332,7 +333,7 @@ func (i *testInstance) Config() *config.Config             { return i.config }
 func (i *testInstance) Identity() *m.Address               { return i.identity }
 func (i *testInstance) FrameBuilder() *frame.Builder       { return i.frameBuilder }
 func (i *testInstance) State() *state.State                { return i.state }
-func (i *testInstance) NetStack() *netstack.NetStack       { return nil }
+func (i *testInstance) NetStack() *netstack.NetStack       { return i.netStack }
 func (i *testInstance) DashboardStack() *netstack.NetStack { return i.dashboard }
 func (i *testInstance) DNS() *dns.Server                   { return nil }
 func (i *testInstance) API() *httpapi.API                  { return nil }
