@@ -93,7 +93,7 @@ jobs:
       # findings in all code changed since its new-from-rev, not only in the
       # lines that this push or pull request changes.
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: ${{ steps.golangci-lint-version.outputs.version }}
           # Build the linter with `go install`, which checks it against Go's
