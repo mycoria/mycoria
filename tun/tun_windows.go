@@ -97,7 +97,7 @@ func (d *Device) AddRoute(prefix netip.Prefix, highPrio bool) error {
 		metric = 1
 	}
 
-	return luid.AddRoute(prefix, config.DefaultAPIAddress, metric)
+	return luid.AddRoute(prefix, routeNextHop(prefix), metric)
 }
 
 // RemoveRoute removes a route to the interface.
@@ -107,5 +107,17 @@ func (d *Device) RemoveRoute(prefix netip.Prefix) error {
 		return err
 	}
 
-	return luid.DeleteRoute(prefix, config.DefaultAPIAddress)
+	return luid.DeleteRoute(prefix, routeNextHop(prefix))
+}
+
+// routeNextHop returns the next hop of the interface's route to prefix.
+// Windows requires one, but this interface takes every packet whatever it is, so
+// it is the API address. The route to the API address itself gets the
+// unspecified address instead, which marks the destination as directly on the
+// interface, because an address cannot be the next hop to itself.
+func routeNextHop(prefix netip.Prefix) netip.Addr {
+	if prefix.IsSingleIP() && prefix.Addr() == config.DefaultAPIAddress {
+		return netip.IPv6Unspecified()
+	}
+	return config.DefaultAPIAddress
 }

@@ -1,7 +1,9 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/netip"
 
@@ -102,12 +104,39 @@ func (d *Device) Start() error {
 	if err := d.StartInterface(); err != nil {
 		return err
 	}
+	err := routeAPIAddress(d.AddRoute)
+	if err != nil {
+		// Only networks with a route that covers the API address need this one.
+		d.mgr.Warn(
+			"failed to add route to the API address, the dashboard and .myco names may be unreachable",
+			"address", config.DefaultAPIAddress,
+			"err", err,
+		)
+	}
 	d.CheckWorkarounds()
 
 	d.mgr.Go("read packets", d.tunReader)
 	d.mgr.Go("write packets", d.tunWriter)
 	d.mgr.Go("handle tun events", d.handleTunEvents)
 	return nil
+}
+
+// routeAPIAddress adds a route to the API address alone with addRoute, the
+// AddRoute method of a device whose interface is up. The interface's route to
+// all of Mycoria is not enough: a home router that hands out addresses from
+// fd00::/64 gives the system a more specific route, which covers the API
+// address and would send the packets for the dashboard and the resolver to the
+// local network. Where routes have a priority, this one has a high one, so that
+// it also wins against another one to the API address alone. A route that exists
+// already is no error, as a persistent TUN device on Linux keeps its routes
+// while no router runs.
+func routeAPIAddress(addRoute func(prefix netip.Prefix, highPrio bool) error) error {
+	apiAddress := config.DefaultAPIAddress
+	err := addRoute(netip.PrefixFrom(apiAddress, apiAddress.BitLen()), true)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	return err
 }
 
 // Stop closes the interface and stops workers.
