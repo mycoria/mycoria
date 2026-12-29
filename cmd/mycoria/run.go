@@ -26,14 +26,10 @@ func init() {
 	rootCmd.AddCommand(runCmd)
 }
 
-var (
-	runCmd = &cobra.Command{
-		Use:  "run",
-		RunE: run,
-	}
-
-	sigUSR1 = syscall.Signal(0xa)
-)
+var runCmd = &cobra.Command{
+	Use:  "run",
+	RunE: run,
+}
 
 func run(cmd *cobra.Command, args []string) error {
 	// Every error from here on carries its own hint, which the usage would
@@ -78,7 +74,7 @@ func run(cmd *cobra.Command, args []string) error {
 				ReplaceAttr: cleanLogAttr,
 			},
 		)
-	case "linux":
+	case "linux", "darwin":
 		logHandler = tint.NewTextHandler(logOutput, &tint.Options{
 			AddSource:   true,
 			Level:       level,
