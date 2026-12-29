@@ -421,7 +421,7 @@ the method as `Type.Method`, or the package variable, then every function, metho
 package variable of a cryptography package that it uses: of crop, the standard library's
 `crypto` and `hash` packages, `golang.org/x/crypto`, and the other cryptography modules that
 `isCryptoPackage` in `crypto_test.go` names. `TestCryptoInventory` type-checks the code for
-Linux and Windows and compares what it finds with these rows, so the list cannot drift:
+Linux, Windows and macOS and compares what it finds with these rows, so the list cannot drift:
 
 - **How it names them:** a method by the type that it is called on, such as
   `hash.Hash.Write`, and a package by its import path, but crop as `crop`.
