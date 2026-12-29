@@ -83,6 +83,6 @@ clean:
     @echo "Cleaning..."
     @rm -rf coverage.out coverage.html cmd/mycoria/dist
 
-# Run everything CI runs, without changing files: lint (with the format check), vet, tests, fuzz smoke test, vulnerability scan, module checks, the tests of the release scripts and the release build
+# Run what CI runs, but the container image check and the tests on Windows and macOS, without changing files: lint (with the format check), vet, tests, fuzz smoke test, vulnerability scan, module checks, the tests of the release scripts and the release build
 check: lint vet cover fuzz vuln modules test-release-scripts release
     @echo "All checks passed!"
