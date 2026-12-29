@@ -1,8 +1,9 @@
 #!/bin/sh
 # Tests the router on a real interface of macOS, which the Go tests cannot, as
 # that needs root: the router creates the interface with its address and
-# routes, its dashboard and resolver answer through it, and it stops cleanly.
-# The router connects to nobody.
+# routes, its dashboard and resolver answer through it, macOS asks the
+# resolver for .myco names, and the router stops cleanly. The router connects
+# to nobody.
 #
 # Without an argument, it builds the router and tests it: it runs itself again
 # as root through sudo, which may ask for the password, with the binary as the
@@ -38,6 +39,13 @@ tunnel() {
 
 [ -z "$(tunnel)" ] || fail "fd00::/8 goes to $(tunnel) already: stop the router that runs on this Mac first"
 
+resolver_file=/etc/resolver/myco
+if [ -e "$resolver_file" ] || [ -L "$resolver_file" ]; then
+	fail "$resolver_file exists already: remove it if you do not need it"
+fi
+had_dir=""
+[ ! -d /etc/resolver ] || had_dir=1
+
 work=$(mktemp -d)
 router="" # The process ID of the router while it runs.
 
@@ -68,7 +76,8 @@ cleanup() {
 	if [ "$status" -ne 0 ] && [ -e "$work/log" ]; then
 		cat "$work/log" >&2
 	fi
-	rm -rf "$work"
+	rm -rf "$work" "$resolver_file" # A router that was killed leaves the file.
+	[ -n "$had_dir" ] || rmdir /etc/resolver 2>/dev/null # The router keeps it.
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -103,6 +112,16 @@ from=$(curl -s -m 10 -o /dev/null -w '%{local_ip}' "http://[$api]/") || fail "th
 answer=$(dig "@$api" router.myco AAAA +short +time=5 +tries=1) || true
 [ "$answer" = "$api" ] || fail "the resolver says \"$answer\" for router.myco, not $api"
 
+# By name, as programs ask: without public IPv6, this needs the flags in the
+# router's resolver file, which dig does not read. macOS takes a moment to
+# notice the file.
+for _ in $(seq 20); do
+	found=$(curl -s -m 2 -o /dev/null -w '%{remote_ip}' http://router.myco/) || true
+	[ "$found" != "$api" ] || break
+	sleep 0.5
+done
+[ "$found" = "$api" ] || fail "macOS finds \"$found\" for router.myco, not $api"
+
 # macOS adds the route for fd00::/8 itself. The router adds one on a Mac
 # without public IPv6, for Chromium, and only warns if it cannot.
 if grep 'chromium workaround' "$work/log" | grep -q failed; then
@@ -111,5 +130,6 @@ fi
 
 stop_router || fail "the router did not stop cleanly: exit status $?"
 router=""
+[ ! -e "$resolver_file" ] || fail "the router left $resolver_file"
 
 echo "test-macos: passed"
