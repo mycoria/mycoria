@@ -43,10 +43,10 @@ network, so what they send each other cannot change in place.
 | `mgr` | managers, workers, tasks, events and alerts; a worker restarts after an error or a panic |
 
 Platform-specific code is split by file name suffix (`_linux`, `_windows`, `_darwin`); Mycoria
-supports Linux, Windows and macOS, the last without release binaries. `tools/` and
-`tools/govulncheck/` are separate Go modules that pin the development tools; `scripts/` holds
-the shell scripts that CI runs, which the `Justfile` runs too, all but `publish-release.sh` and
-`image-tags.sh`: only the release jobs run those, and `test-release-scripts.sh` tests them.
+supports Linux, Windows and macOS. `tools/` and `tools/govulncheck/` are separate Go modules
+that pin the development tools; `scripts/` holds the shell scripts that CI runs, which the
+`Justfile` runs too, all but `publish-release.sh` and `image-tags.sh`: only the release jobs
+run those, and `test-release-scripts.sh` tests them.
 
 ## Commands
 
