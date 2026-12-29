@@ -109,8 +109,9 @@ jobs:
       - name: Run go vet
         if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
         run: |
-          go vet ./...
+          GOOS=linux go vet ./...
           GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
 
       # Test in the same job, so that Go and the modules are only set up once.
       # Run the tests even if linting fails, but not on an unverified cache.
@@ -169,8 +170,8 @@ jobs:
       - name: Check that the modules are tidy and match go.sum
         run: sh scripts/check-modules.sh
 
-      # Fails only on vulnerabilities that the code can reach, on Linux or on
-      # Windows. Run it even if the module check fails.
+      # Fails only on vulnerabilities that the code can reach, on Linux,
+      # Windows or macOS. Run it even if the module check fails.
       - name: Run govulncheck
         if: ${{ !cancelled() }}
         run: sh scripts/vuln.sh
@@ -252,7 +253,7 @@ jobs:
   # config/storage, with the CLI and config code around them, which handle
   # paths and file modes; their tests skip what only Unix file modes can show.
   # The Windows code of tun needs a device, and the other packages build the
-  # same for both platforms, which go vet checks for Windows in the lint job.
+  # same for every platform, which go vet checks for Windows in the lint job.
   windows:
     name: Test on Windows
     runs-on: windows-latest
