@@ -64,6 +64,10 @@ release:
 test-release-scripts:
     @sh scripts/test-release-scripts.sh
 
+# Test the router on a real interface, on macOS only; needs root, so sudo may ask for the password
+test-macos:
+    @sh scripts/test-macos.sh
+
 # Format the code with the formatters that lint checks, as .golangci.yml configures them
 fmt:
     @echo "Formatting code..."

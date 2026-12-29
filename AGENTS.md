@@ -64,6 +64,7 @@ the shell scripts that CI runs, which the `Justfile` runs too, all but `publish-
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
 | `just release` | The binaries for every supported platform, into `cmd/mycoria/dist` |
 | `just test-release-scripts` | The scripts of the release jobs, against a stub of `gh`; needs `jq` and `sha256sum` |
+| `just test-macos` | The router on a real interface, on macOS only; needs root, through `sudo` |
 
 Without `just`, run the commands from the `Justfile` directly. The `Justfile` sets
 `GOWORK=off`: CI checks this module on its own, and a `go.work` in a parent directory would
