@@ -33,7 +33,7 @@ cd dist
 if command -v sha256sum >/dev/null; then
 	sum="sha256sum"
 else
-	sum="shasum -a 256" # macOS has no sha256sum.
+	sum="shasum -a 256" # Older macOS has no sha256sum.
 fi
 # shellcheck disable=SC2086 # One argument per binary, whose names hold no spaces.
 $sum $binaries >SHA256SUMS
