@@ -256,6 +256,8 @@ Every router needs two things:
 - After a crash, the file stays until the router starts again. Until then, each lookup of a `.myco` name
   takes 30 seconds to fail, and it leaves your Mac on the normal network. If you don't start the router
   again, delete the file.
+- If a configuration profile sets up encrypted DNS on your Mac, such as the one of NextDNS, macOS asks that
+  service for `.myco` names too, and finds none. Exclude the domain `myco` in the profile.
 - While the file exists, Chrome no longer encrypts its DNS lookups by itself, for all names.
 - Two routers on one Mac share the file: the first one that stops ends the names for both.
 

@@ -120,7 +120,7 @@ for _ in $(seq 20); do
 	[ "$found" != "$api" ] || break
 	sleep 0.5
 done
-[ "$found" = "$api" ] || fail "macOS finds \"$found\" for router.myco, not $api"
+[ "$found" = "$api" ] || fail "macOS finds \"$found\" for router.myco, not $api: if a profile sets up encrypted DNS on this Mac, exclude the domain myco in it"
 
 # macOS adds the route for fd00::/8 itself. The router adds one on a Mac
 # without public IPv6, for Chromium, and only warns if it cannot.

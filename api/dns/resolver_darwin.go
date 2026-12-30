@@ -27,7 +27,9 @@ var errForeignResolverFile = errors.New("the resolver file is not from Mycoria")
 
 // addToSystem makes macOS ask the DNS server for .myco names, as it ignores
 // the router advertisement. A failure is only logged: everything but the
-// names works without it.
+// names works without it. Encrypted DNS from a configuration profile ranks
+// above the file, and above resolvers set in any other way, so the names then
+// only work if the profile excludes the domain.
 func (srv *Server) addToSystem() {
 	err := writeResolverFile(resolverDir)
 	if err != nil {
