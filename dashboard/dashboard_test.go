@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,11 +11,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
+	"github.com/mycoria/mycoria/router"
 	"github.com/mycoria/mycoria/state"
 )
 
@@ -102,5 +105,79 @@ func TestOverviewShowsRouters(t *testing.T) {
 				t.Errorf("%s: %q not on the page:\n%s", accept, line, page)
 			}
 		}
+	}
+}
+
+// TestOverviewNamesDirections checks that the overview page names the
+// direction of each connection and of its traffic in words. The arrows are
+// icons, which give a screen reader nothing to read.
+func TestOverviewNamesDirections(t *testing.T) {
+	t.Parallel()
+
+	identity, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Dashboard{
+		mgr:      mgr.New("dashboard"),
+		instance: &testInstance{config: config.MakeTestConfig(config.Store{}), identity: identity},
+	}
+	err = d.loadTemplates(templateFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, now := netip.MustParseAddr("fd00::1"), time.Now()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept", acceptHTML)
+	rec := httptest.NewRecorder()
+	d.render(rec, req, "overview", overviewData{
+		RequestToken: &RequestToken{},
+		MemStats:     new(runtime.MemStats),
+		Connections: []router.ExportedConnection{
+			{RemoteIP: remote, Protocol: 6, LocalPort: 1, RemotePort: 2, StatusName: "allowed", FirstSeen: now, LastSeen: now, DataIn: 3, DataOut: 4},
+			{RemoteIP: remote, Protocol: 58, Inbound: true, StatusName: "allowed", FirstSeen: now, LastSeen: now, DataIn: 5, DataOut: 6},
+		},
+	})
+
+	// Compare the texts of the cells.
+	_, page, ok := strings.Cut(rec.Body.String(), "<strong>Connections</strong>")
+	if !ok {
+		t.Fatal("no section of the connections")
+	}
+	page, _, _ = strings.Cut(page, "</table>")
+	page = regexp.MustCompile(`<[^>]*>`).ReplaceAllString(page, "")
+	want := strings.Fields("Direction Protocol Status Router Time Traffic" +
+		" OUT 1 TCP 2 allowed " + remote.StringExpanded() + " now In: 3 bytes Out: 4 bytes" +
+		" IN ICMP6 allowed " + remote.StringExpanded() + " now In: 5 bytes Out: 6 bytes")
+	if got := strings.Fields(page); !slices.Equal(got, want) {
+		t.Errorf("got the cells %q, want %q", got, want)
+	}
+}
+
+// TestViewsHaveNoSymbolCharacters checks that the views have no symbols, such
+// as arrows, as characters. A browser shows a rectangle for a character that
+// no font on the system has; the icons come with their own font.
+func TestViewsHaveNoSymbolCharacters(t *testing.T) {
+	t.Parallel()
+
+	err := fs.WalkDir(templateFS, "views", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := fs.ReadFile(templateFS, name)
+		if err != nil {
+			return err
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			for _, r := range line {
+				if r > unicode.MaxASCII && unicode.IsSymbol(r) {
+					t.Errorf("%s:%d has the symbol %#U: use an icon", name, i+1, r)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

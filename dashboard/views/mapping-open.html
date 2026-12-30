@@ -13,11 +13,11 @@
   </div>
   {{ else if ne .Page.MappedRouter "" }}
   <div class="h2 p-5 my-5 bg-warning-subtle text-body-emphasis">
-    Change: {{ .Page.MapDomain }} ➢ {{ .Page.MapRouter }}
+    Change: {{ .Page.MapDomain }} <i class="bi bi-arrow-right" aria-hidden="true"></i><span class="visually-hidden">to</span> {{ .Page.MapRouter }}
   </div>
   {{ else }}
   <div class="h2 p-5 my-5 bg-success-subtle text-body-emphasis">
-    New: {{ .Page.MapDomain }} ➢ {{ .Page.MapRouter }}
+    New: {{ .Page.MapDomain }} <i class="bi bi-arrow-right" aria-hidden="true"></i><span class="visually-hidden">to</span> {{ .Page.MapRouter }}
   </div>
   {{ end }}
 
