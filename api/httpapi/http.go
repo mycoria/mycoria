@@ -228,6 +228,19 @@ func (api *API) serve(w http.ResponseWriter, r *http.Request, remote bool) {
 	})
 }
 
+// maxLogText is how many bytes of a text from a request the log gets.
+const maxLogText = 200
+
+// logText returns the text from a request as the log gets it, cut to maxLogText
+// bytes: a header may have 1 MB, so that a website whose requests are refused could
+// else fill the disk in minutes.
+func logText(text string) string {
+	if len(text) <= maxLogText {
+		return text
+	}
+	return text[:maxLogText] + "..."
+}
+
 func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http.Request, remote bool) {
 	// Set retrievable request context.
 	r = r.WithContext(wkr.AddToCtx(wkr.Ctx()))
@@ -262,9 +275,9 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 			wkr.Log(
 				logLevel,
 				"request",
-				"method", r.Method,
+				"method", logText(r.Method),
 				"status", statusCodeWriter.Status,
-				"path", r.URL.Path,
+				"path", logText(r.URL.Path),
 				"remote", r.RemoteAddr,
 				"time", time.Since(started),
 			)
@@ -284,8 +297,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 			// Log error.
 			wkr.Error(
 				"request failed",
-				"method", r.Method,
-				"path", r.URL.Path,
+				"method", logText(r.Method),
+				"path", logText(r.URL.Path),
 				"err", fmt.Sprintf("panic: %s", panicVal),
 				"remote", r.RemoteAddr,
 				"time", time.Since(started),
@@ -322,7 +335,7 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		wkr.Log(
 			refusedLevel,
 			"request denied: host not allowed",
-			"host", r.Host,
+			"host", logText(r.Host),
 			"remote", r.RemoteAddr,
 		)
 		logged = true
@@ -351,7 +364,7 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 			wkr.Log(
 				refusedLevel,
 				"request denied: failed to parse origin header",
-				"err", err,
+				"err", logText(err.Error()),
 				"remote", r.RemoteAddr,
 			)
 			logged = true
@@ -373,8 +386,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 			wkr.Log(
 				refusedLevel,
 				"request denied: origin not allowed",
-				"origin", origin,
-				"host", r.Host,
+				"origin", logText(origin),
+				"host", logText(r.Host),
 				"remote", r.RemoteAddr,
 			)
 			logged = true
@@ -389,7 +402,7 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		wkr.Log(
 			refusedLevel,
 			"request denied: made by a page of another site",
-			"host", r.Host,
+			"host", logText(r.Host),
 			"remote", r.RemoteAddr,
 		)
 		logged = true

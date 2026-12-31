@@ -13,6 +13,7 @@ import (
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 )
 
 // testInstance is an instance with only a config.
@@ -251,6 +252,33 @@ func TestCrossSiteRequests(t *testing.T) {
 					t.Errorf("other sites may embed the answer: got the policy %q", got)
 				}
 			})
+		}
+	}
+}
+
+// TestLogTextCut checks that the log gets only the start of what a refused request
+// asks for, whatever it is refused for: a website whose requests are refused could
+// else fill the disk in minutes, with paths of up to 1 MB. It changes the default
+// logger, so it does not run in parallel.
+func TestLogTextCut(t *testing.T) { //nolint:paralleltest // Changes the default logger.
+	logged := testutil.CaptureLog(t)
+	api := newTestAPI(t, config.System{})
+	api.HandleFunc("/panic/", func(http.ResponseWriter, *http.Request) { panic("x") })
+	long := strings.Repeat("a", 100_000)
+	for name, change := range map[string]func(r *http.Request){
+		"method":              func(r *http.Request) { r.Method = long },
+		"path":                func(r *http.Request) { r.URL.Path = "/" + long },
+		"path of a panic":     func(r *http.Request) { r.URL.Path = "/panic/" + long; r.Header.Set(ProgramHeader, "1") },
+		"host":                func(r *http.Request) { r.Host = long },
+		"origin":              func(r *http.Request) { r.Header.Set("Origin", "http://"+long) },
+		"origin with a fault": func(r *http.Request) { r.Header.Set("Origin", "http://["+long) },
+	} {
+		logged.Reset()
+		req := httptest.NewRequest(http.MethodGet, "http://router.myco/", nil)
+		change(req)
+		api.ServeHTTP(httptest.NewRecorder(), req)
+		if n := logged.Len(); n == 0 || n > 1000 {
+			t.Errorf("%s: logged %d bytes, want some, and at most 1000", name, n)
 		}
 	}
 }
