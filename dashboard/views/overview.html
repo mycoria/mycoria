@@ -86,8 +86,8 @@
             {{ .Started.Format "02.01.06 15:04:05 MST" }}
           </td>
           <td class="bg-body-tertiary">
-            <span class="text-blue-300">🡿 {{ .BytesIn | filesizeformat }}</span>
-            <span class="text-indigo-300">🡽 {{ .BytesOut | filesizeformat }}</span>
+            <span class="text-blue-300"><i class="bi bi-arrow-down-left" aria-hidden="true"></i><span class="visually-hidden">In:</span> {{ .BytesIn | filesizeformat }}</span>
+            <span class="text-indigo-300"><i class="bi bi-arrow-up-right" aria-hidden="true"></i><span class="visually-hidden">Out:</span> {{ .BytesOut | filesizeformat }}</span>
           </td>
           <td class="bg-body-tertiary">
             <form action="" method="POST">
@@ -157,12 +157,17 @@
   </div>
   <div class="card-body p-0">
 
+    <!-- The colours pair a connection with the direction in which most of its
+      data usually flows: one that goes out mostly downloads, so OUT and the data
+      in are blue; one that comes in mostly uploads, so IN and the data out are
+      indigo. -->
     <table class="table table-hover mb-0 fw-light font-monospace">
       <thead>
         <tr>
           <th scope="col" class="bg-body-tertiary">
-            <span class="text-blue-300">🡽</span>
-            <span class="text-indigo-300">🡿</span>
+            <span class="text-blue-300"><i class="bi bi-arrow-up-right" aria-hidden="true"></i></span>
+            <span class="text-indigo-300"><i class="bi bi-arrow-down-left" aria-hidden="true"></i></span>
+            <span class="visually-hidden">Direction</span>
           </th>
           <th scope="col" class="bg-body-tertiary">Protocol</th>
           <th scope="col" class="bg-body-tertiary">Status</th>
@@ -176,16 +181,16 @@
         <tr>
           <td class="bg-body-tertiary">
             {{ if .Inbound }}
-              <span class="text-indigo-300">🡿 IN</span>
+              <span class="text-indigo-300"><i class="bi bi-arrow-down-left" aria-hidden="true"></i> IN</span>
             {{ else }}
-              <span class="text-blue-300">🡽 OUT</span>
+              <span class="text-blue-300"><i class="bi bi-arrow-up-right" aria-hidden="true"></i> OUT</span>
             {{ end }}
           </td>
           <td class="bg-body-tertiary">
             {{ if .HasPorts }}
               {{ .LocalPort }}
               <span class="text-secondary">
-                ⇠{{ .ProtocolName }}⇢
+                <i class="bi bi-arrow-left" aria-hidden="true"></i>{{ .ProtocolName }}<i class="bi bi-arrow-right" aria-hidden="true"></i>
               </span>
               {{ .RemotePort }}
             {{ else }}
@@ -204,8 +209,8 @@
             {{ .TimeDescription }}
           </td>
           <td class="bg-body-tertiary">
-            <span class="text-blue-300">🡿 {{ .DataIn | filesizeformat }}</span>
-            <span class="text-indigo-300">🡽 {{ .DataOut | filesizeformat }}</span>
+            <span class="text-blue-300"><i class="bi bi-arrow-down-left" aria-hidden="true"></i><span class="visually-hidden">In:</span> {{ .DataIn | filesizeformat }}</span>
+            <span class="text-indigo-300"><i class="bi bi-arrow-up-right" aria-hidden="true"></i><span class="visually-hidden">Out:</span> {{ .DataOut | filesizeformat }}</span>
           </td>
         </tr>
         {{ end }}
