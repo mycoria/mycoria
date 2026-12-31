@@ -218,13 +218,15 @@ func (h *DisconnectPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *Pin
 	}
 
 	// Forward to every peer but the origin and the peer that delivered it,
-	// and to lite routers only from a lite router. Give the ping a new TTL: it
-	// is not signed, so that a peer that hands the ping on first, with a TTL
-	// that is about to run out, could keep it from the routers beyond, which
-	// get no other copy. Each router takes a ping once, which ends its spread.
-	// Leave out its appendix for the same reason: routers send none, and a
-	// peer that adds one could make every router beyond send up to 256 KB on
-	// each link. Refusing the ping instead would let the peer stop it.
+	// and to lite routers only from a lite router. A router that relays only
+	// for friends does the same: each of its peers can have a route to a friend
+	// from it, and that may lead through the origin, friend or not. Give the
+	// ping a new TTL: it is not signed, so that a peer that hands the ping on
+	// first, with a TTL that is about to run out, could keep it from the routers
+	// beyond, which get no other copy. Each router takes a ping once, which
+	// ends its spread. Leave out its appendix for the same reason: routers send
+	// none, and a peer that adds one could make every router beyond send up to
+	// 256 KB on each link. Refusing the ping instead would let the peer stop it.
 	fwd, err := f.CloneWithAppendix(nil)
 	if err != nil {
 		return fmt.Errorf("copy ping to forward: %w", err)

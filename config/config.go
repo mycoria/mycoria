@@ -140,6 +140,11 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 			return nil, fmt.Errorf("router.suite: %q is not supported - use one of: %s", c.Router.Suite, strings.Join(m.SuiteNames(), ", "))
 		}
 	}
+	switch c.Router.Relay {
+	case "", RelayAll, RelayFriends:
+	default:
+		return nil, fmt.Errorf("router.relay: %q is not supported - use one of: %s, %s", c.Router.Relay, RelayAll, RelayFriends)
+	}
 	if c.Router.NetworkSize < 0 {
 		return nil, errors.New("router.network_size must not be negative")
 	}
@@ -455,6 +460,43 @@ func (c *Config) CheckInboundTrafficPolicy(protocol uint8, dstPort uint16, src n
 	// Check for allowed sources.
 	_, ok = servicePolicy[src]
 	return ok
+}
+
+// RelaysForFriendsOnly returns whether the router relays only traffic that a
+// friend sends or receives: as router.relay says, or if it is not set, if the
+// router is isolated.
+func (c *Config) RelaysForFriendsOnly() bool {
+	if c.Router.Relay == "" {
+		return c.Router.Isolate
+	}
+	return c.Router.Relay == RelayFriends
+}
+
+// AnnouncesAsStubTo returns whether the settings make the router announce
+// itself as a stub to the peer, so that the peer does not send it frames for
+// routers that it has no route to: with router.stub, and, if this router relays
+// only for friends, to a peer that is none, most of whose frames it would
+// refuse. To a friend it is no stub: a friend whose only peer it is, such as a
+// lite router, which gets no announcements of others, has no other way to them.
+// A friend passes that announcement on, so that it is no stub to the routers
+// behind the friend either.
+func (c *Config) AnnouncesAsStubTo(peer netip.Addr) bool {
+	_, isFriend := c.FriendsByIP[peer]
+	return c.Router.Stub || (c.RelaysForFriendsOnly() && !isFriend)
+}
+
+// RelaysBetween returns whether the router relays traffic between the other
+// routers a and b, in either direction: always, or if it relays only for
+// friends, if one of them is a friend. This router is none of its own friends,
+// so callers ask only about frames that are neither from it nor for it. It is
+// safe for concurrent use.
+func (c *Config) RelaysBetween(a, b netip.Addr) bool {
+	if !c.RelaysForFriendsOnly() {
+		return true
+	}
+	_, aIsFriend := c.FriendsByIP[a]
+	_, bIsFriend := c.FriendsByIP[b]
+	return aIsFriend || bIsFriend
 }
 
 func makePolicyKey(protocol uint8, dstPort uint16) string {

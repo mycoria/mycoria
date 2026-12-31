@@ -1124,6 +1124,137 @@ func TestForwardNamesEachLink(t *testing.T) {
 	}
 }
 
+// TestForwardAnnouncementsForFriends checks that a router that relays only for
+// friends forwards the announcement of a friend to every peer, and that of
+// another router to friends only, so that no router learns a route through it
+// on which it refuses the frames; and that one that relays for all forwards
+// both to every peer.
+func TestForwardAnnouncementsForFriends(t *testing.T) {
+	t.Parallel()
+
+	// A friend's address must be routable: in fd00::/9, but outside the special
+	// addresses in fd00::/12.
+	origin, _, err := m.GenerateRoutableAddressOfType(t.Context(), crop.KeyPairTypeEd25519, []netip.Prefix{netip.MustParsePrefix("fd10::/12")}, nil, 0xFFFF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	friendPeer, strangerPeer := netip.MustParseAddr("fd1e::a"), netip.MustParseAddr("fd1e::c")
+	for _, test := range []struct {
+		name         string
+		relay        string
+		originFriend bool
+		want         []netip.Addr
+	}{
+		{"friend's", config.RelayFriends, true, []netip.Addr{friendPeer, strangerPeer}},
+		{"stranger's", config.RelayFriends, false, []netip.Addr{friendPeer}},
+		{"stranger's, relaying for all", config.RelayAll, false, []netip.Addr{friendPeer, strangerPeer}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			friends := []config.FriendConfig{{Name: "peer", IP: friendPeer.String()}}
+			if test.originFriend {
+				friends = append(friends, config.FriendConfig{Name: "origin", IP: origin.IP.String()})
+			}
+			forwarder := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+				Router:        config.Router{Relay: test.relay},
+				FriendConfigs: friends,
+			}))
+			err := forwarder.instance.State().AddRouter(&origin.PublicAddress, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			links := []peering.Link{
+				testLink{peer: origin.IP, label: 1},
+				testLink{peer: friendPeer, label: 2},
+				testLink{peer: strangerPeer, label: 3},
+			}
+			forwarder.AnnouncePing.links = func() []peering.Link { return links }
+			var sent []netip.Addr
+			forwarder.AnnouncePing.send = func(f frame.Frame, peer netip.Addr) error {
+				sent = append(sent, peer)
+				// A link returns the frame that it took.
+				f.ReturnToPool()
+				return nil
+			}
+			announcement, body := testAnnouncement(t, forwarder, origin, nil)
+			defer announcement.ReturnToPool()
+			err = announcement.Unseal(forwarder.instance.State().GetSession(origin.IP))
+			if err != nil {
+				t.Fatal(err)
+			}
+			announcement.SetRecvLink(links[0])
+
+			err = forwarder.AnnouncePing.Handle(testWorker(t), announcement, &PingHeader{}, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(sent, test.want) {
+				t.Errorf("forwarded to %v, want %v", sent, test.want)
+			}
+		})
+	}
+}
+
+// TestAnnounceStubForFriends checks that a router that relays only for friends
+// announces itself as a stub to a peer that is none, and not to a friend: a
+// friend whose only peer it is could send it no frame for another router
+// otherwise. A router that is a dead end, by its links or by router.stub,
+// announces itself as a stub to both, and one that relays for all to neither.
+func TestAnnounceStubForFriends(t *testing.T) {
+	t.Parallel()
+
+	friend, stranger := netip.MustParseAddr("fd1e::a"), netip.MustParseAddr("fd1e::c")
+	for name, test := range map[string]struct {
+		router           config.Router
+		deadEnd          bool
+		friend, stranger bool // Whether it is announced as a stub to them.
+	}{
+		"relays for friends":               {config.Router{Relay: config.RelayFriends}, false, false, true},
+		"isolated":                         {config.Router{Isolate: true}, false, false, true},
+		"relays for all":                   {config.Router{}, false, false, false},
+		"set to be a stub":                 {config.Router{Stub: true}, false, true, true},
+		"relays for friends as a dead end": {config.Router{Relay: config.RelayFriends}, true, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newTestRouterWithConfig(t, config.MakeTestConfig(config.Store{
+				Router:        test.router,
+				FriendConfigs: []config.FriendConfig{{Name: "friend", IP: friend.String()}},
+			}))
+			receiver := newTestRouter(t)
+			err := receiver.instance.State().AddRouter(&r.instance.Identity().PublicAddress, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[netip.Addr]bool)
+			r.AnnouncePing.send = func(f frame.Frame, peer netip.Addr) error {
+				// A link returns the frame that it took.
+				defer f.ReturnToPool()
+
+				_, data, err := receiver.parsePingMsg(f)
+				if err != nil {
+					t.Errorf("announcement to %s refused: %v", peer, err)
+					return nil
+				}
+				var msg AnnouncePingMsg
+				err = cbor.Unmarshal(data, &msg)
+				if err != nil {
+					t.Error(err)
+				}
+				got[peer] = msg.Stub
+				return nil
+			}
+			links := []peering.Link{testLink{peer: friend, label: 1}, testLink{peer: stranger, label: 2}}
+			r.AnnouncePing.Send(testWorker(t), links, test.deadEnd, time.Now())
+			if want := (map[netip.Addr]bool{friend: test.friend, stranger: test.stranger}); !maps.Equal(got, want) {
+				t.Errorf("announced as a stub: %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 // TestForwardAnnouncementAfterHeldBackOne checks that a router forwards the
 // next announcement of a router also right after it forwarded one that a peer
 // held back: a router announces itself on a new link alone, so that its peer

@@ -19,6 +19,14 @@ type Store struct {
 	ResolveConfig  map[string]string `json:"resolve,omitempty"  yaml:"resolve,omitempty"`
 }
 
+// Values of Router.Relay.
+const (
+	// RelayAll relays the traffic between all routers.
+	RelayAll = "all"
+	// RelayFriends relays only traffic that a friend sends or receives.
+	RelayFriends = "friends"
+)
+
 // Router defines all configuration regarding the overlay network itself.
 type Router struct { //nolint:maligned
 	// Address is the router's identity, held in the config in place of an
@@ -53,8 +61,37 @@ type Router struct { //nolint:maligned
 	// program's packet to it was refused, local programs can send it to that
 	// router for as long as packets flow in either direction; and while the
 	// router keeps as many entries of connections that other routers may open
-	// as it allows, it drops its replies to such packets.
+	// as it allows, it drops its replies to such packets. An isolated
+	// router also relays only for friends, unless Relay is set.
 	Isolate bool `json:"isolate,omitempty" yaml:"isolate,omitempty"`
+
+	// Relay selects the routers for which this one relays traffic: RelayAll,
+	// or RelayFriends for only the traffic that a friend sends or receives,
+	// which keeps the traffic between other routers off this one. If it is
+	// not set, it is RelayFriends for a router with Isolate, else RelayAll.
+	// This router's own connections and services do not depend on it.
+	//
+	// With RelayFriends, the router announces itself as a stub to peers that
+	// are not friends, and passes on the announcements of friends to every
+	// peer and those of other routers to friends only, so that the others
+	// learn no route from it that it refuses. It answers a frame that it
+	// refuses with an "unreachable" error, but one with a switch block it only
+	// drops. Known limits:
+	//   - A friend that is not linked to this router learns routes through it
+	//     to routers that are not friends only if the peer of this router that
+	//     leads to the friend is a friend too.
+	//   - Others can still send it frames that it refuses, for as long as the
+	//     way through it is the shortest that they know, even if a longer one
+	//     would work: friends pass on the announcements that they get. Without
+	//     a route to the destination, others can also take for the router
+	//     nearest to it this one, which is no stub to friends, or a friend
+	//     behind it.
+	//   - Its announcements show which of its peers are friends, and those that
+	//     it passes on to other peers show which routers behind it are.
+	//   - A relay cannot check who sent a frame, nor where a switch block
+	//     leads it. So it also relays the frames of a router that claims the
+	//     address of a friend, or that adds a switch block to a frame for one.
+	Relay string `json:"relay,omitempty" yaml:"relay,omitempty"`
 
 	// Listen holds the peering URLs to listen on.
 	// URLs must have an IP address as host.
@@ -84,7 +121,8 @@ type Router struct { //nolint:maligned
 	// and will appear as a dead end to other routers.
 	// Forces the router to announce itself as a stub router.
 	// Hint: Routers with only one peer or only lite mode peers automatically
-	// announce themselves as stub routers.
+	// announce themselves as stub routers, and so do those that relay only for
+	// friends, to peers that are not friends.
 	Stub bool `json:"stub,omitempty" yaml:"stub,omitempty"`
 
 	// Lite runs the router in lite mode. It will attempt to reduce any

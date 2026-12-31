@@ -191,7 +191,8 @@ both routers and run `ssh home.myco`. On Linux, `.myco` names
 | Services | Offers your services to everyone, to friends or to single routers. All other incoming connections are blocked. Several services can use the same port, such as websites on one web server, if their `public`, `friends` and `for` are the same. |
 | Service discovery | Lists the services that others advertise, on the dashboard. To advertise one of yours, set `public` and `advertise` on it. |
 | Dashboard | Shows your connections and manages `.myco` names, see the [screenshots](https://mycoria.org/#dashboard-impressions). |
-| Isolation | Limits outgoing connections to friends, with `router.isolate`. |
+| Isolation | Limits outgoing connections to friends, with `router.isolate`. The router then also relays only for friends. |
+| Relaying for friends | Forwards only traffic that a friend sends or receives, with `router.relay: friends`. Friends should connect to the router directly, as only then are they sure to reach everyone through it. To relay for everyone from an isolated router, set it to `all`. |
 | Relay only | Forwards traffic for others without a network interface, with `system.disable_tun`. |
 | No relaying | Keeps others from sending their traffic through your router, with `router.stub`. |
 | Separate networks | Runs a network of your own, with `router.universe`, a long, random `router.universe_secret` and your routers in `router.connect`. |

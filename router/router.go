@@ -300,13 +300,19 @@ func (r *Router) handleIncomingFrame(w *mgr.WorkerCtx, f frame.Frame) error {
 	}
 }
 
+// handleUnsolicitedFrame relays the frame, which is for another router, if
+// this router relays between its source and its destination. It answers a
+// frame that it refuses, or that would loop, with an "unreachable" error, so
+// that the sender does not wait for its timeout.
 func (r *Router) handleUnsolicitedFrame(f frame.Frame) error {
-	// For now, just forward.
-	err := r.RouteFrame(f)
+	err := ErrNotRelayed
+	if r.instance.Config().RelaysBetween(f.SrcIP(), f.DstIP()) {
+		err = r.RouteFrame(f)
+	}
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, ErrWouldLoop):
+	case errors.Is(err, ErrWouldLoop), errors.Is(err, ErrNotRelayed):
 		err = r.ErrorPing.SendUnreachable(f.SrcIP(), f.DstIP())
 		if err != nil {
 			return fmt.Errorf("send unreachable ping: %w", err)
