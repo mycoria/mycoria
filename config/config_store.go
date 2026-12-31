@@ -120,6 +120,8 @@ type FriendConfig struct {
 }
 
 // ServiceConfig defines an endpoint other routers can send traffic to.
+// Services may use the same protocol and port, such as several websites on one
+// web server, if their access control settings are the same.
 type ServiceConfig struct { //nolint:maligned
 	Name        string `json:"name,omitempty"        yaml:"name,omitempty"`
 	Description string `json:"description,omitempty" yaml:"description,omitempty"`

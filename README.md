@@ -186,7 +186,7 @@ both routers and run `ssh home.myco`. On Linux, `.myco` names
 |---|---|
 | Network interface | Lets any program that supports IPv6 reach other devices at their Mycoria address. |
 | `.myco` domains | Resolves names to Mycoria addresses. Linux [needs some setup](https://mycoria.org/install/#dns-on-linux), macOS [none](#install). |
-| Services | Offers your services to everyone, to friends or to single routers. All other incoming connections are blocked. |
+| Services | Offers your services to everyone, to friends or to single routers. All other incoming connections are blocked. Several services can use the same port, such as websites on one web server, if their `public`, `friends` and `for` are the same. |
 | Service discovery | Lists the services that others advertise, on the dashboard. To advertise one of yours, set `public` and `advertise` on it. |
 | Dashboard | Shows your connections and manages `.myco` names, see the [screenshots](https://mycoria.org/#dashboard-impressions). |
 | Isolation | Limits outgoing connections to friends, with `router.isolate`. |

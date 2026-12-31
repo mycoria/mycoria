@@ -64,6 +64,17 @@ type Service struct { //nolint:maligned
 	Advertise bool
 }
 
+// sameAccess returns whether both services have the same access settings:
+// public, friends and "for". The "for" lists are compared as sets of IPs, so
+// neither their order matters nor whether they name a friend or its IP.
+func (s Service) sameAccess(other Service) bool {
+	sorted := func(ips []netip.Addr) []netip.Addr {
+		return slices.Compact(slices.SortedFunc(slices.Values(ips), netip.Addr.Compare))
+	}
+	return s.Public == other.Public && s.Friends == other.Friends &&
+		slices.Equal(sorted(s.For), sorted(other.For))
+}
+
 var (
 	tunNameRegex = regexp.MustCompile(`^[A-z0-9]+$`)
 	domainRegex  = regexp.MustCompile(
@@ -201,6 +212,7 @@ Configure at least one of these settings:
 
 	// Parse services.
 	c.Services = make([]Service, 0, len(c.ServiceConfigs))
+	firstByPolicyKey := make(map[string]int) // Index of the first service on each protocol and port.
 	for i, svc := range c.ServiceConfigs {
 		// Check if a name is defined.
 		if svc.Name == "" {
@@ -269,6 +281,24 @@ Configure at least one of these settings:
 			return nil, fmt.Errorf(`service %s (#%d): public service may not also define friends or "for"`, svc.Name, i+1)
 		}
 		for _, policyKey := range policyKeys {
+			// Services may share a protocol and port, such as the websites of
+			// one web server. Incoming traffic does not show which of them it
+			// is for, so the most open one would open the others too: refuse
+			// them unless their access settings are the same. The entries of
+			// inPolicy do not tell: that of a public service is nil, and that
+			// of a service for friends is empty if there are none, which
+			// maps.Equal takes for the same.
+			if first, ok := firstByPolicyKey[policyKey]; ok {
+				if other := c.Services[first]; !service.sameAccess(other) {
+					return nil, fmt.Errorf(
+						`service %s (#%d): shares a protocol and port with service %s (#%d), so both must have the same "public", "friends" and "for"`,
+						svc.Name, i+1, other.Name, first+1,
+					)
+				}
+				continue
+			}
+			firstByPolicyKey[policyKey] = i
+
 			if err := c.addInPolicyKey(policyKey, service.Public, service.Friends, service.For); err != nil {
 				return nil, fmt.Errorf(`service %s (#%d): create service policy: %w`, svc.Name, i+1, err)
 			}
