@@ -1,6 +1,7 @@
 package netstack
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -26,8 +27,6 @@ import (
 	"github.com/mycoria/mycoria/tun"
 )
 
-var apiAddress = netip.MustParseAddr("fd00::b909")
-
 // NetStack is virtual network stack to attach services to.
 type NetStack struct {
 	mgr      *mgr.Manager
@@ -51,15 +50,15 @@ type instance interface {
 	API() *httpapi.API
 }
 
-// New returns an initialized API connected to the given tun device.
-// Input packets must be submitted manually using SubmitPacket().
-func New(instance instance, tunDevice *tun.Device) (*NetStack, error) {
+// New returns a network stack with the address, connected to the given tun
+// device. Input packets must be submitted manually using SubmitPacket().
+func New(instance instance, address netip.Addr, tunDevice *tun.Device) (*NetStack, error) {
 	ns := &NetStack{
 		mgr:       mgr.New("netstack"),
 		instance:  instance,
 		nicID:     1,
 		tunDevice: tunDevice,
-		address:   apiAddress,
+		address:   address,
 	}
 
 	// Create network stack.
@@ -112,7 +111,7 @@ func (ns *NetStack) Stop() error {
 	return nil
 }
 
-// ListenTCP returns a new listener on the given port of the API address.
+// ListenTCP returns a new listener on the given port of the stack's address.
 func (ns *NetStack) ListenTCP(port uint16) (net.Listener, error) {
 	ln, err := gonet.ListenTCP(ns.stack, tcpip.FullAddress{
 		NIC:  ns.nicID,
@@ -126,7 +125,7 @@ func (ns *NetStack) ListenTCP(port uint16) (net.Listener, error) {
 	return ln, nil
 }
 
-// ListenUDP returns a new listener on the given port of the API address.
+// ListenUDP returns a new listener on the given port of the stack's address.
 func (ns *NetStack) ListenUDP(port uint16) (net.PacketConn, error) {
 	var wq waiter.Queue
 	ep, err := ns.stack.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
@@ -159,37 +158,45 @@ func (ns *NetStack) SubmitPacket(packet []byte) {
 	// TODO: Can we return the pooled buffer?
 }
 
+// readPacket returns the next packet that the stack sends, after offset unused
+// bytes, or nil when ctx ends.
+func (ns *NetStack) readPacket(ctx context.Context, offset int) []byte {
+	// Get from network stack.
+	pktBuf := ns.stackIO.ReadContext(ctx)
+	if pktBuf == nil {
+		return nil
+	}
+
+	// Copy all parts of the packet to one slice.
+	pktParts := pktBuf.AsSlices()
+	var fullLength int
+	for _, part := range pktParts {
+		fullLength += len(part)
+	}
+	pktWithOffset := make([]byte, offset, fullLength+offset)
+	for _, part := range pktParts {
+		pktWithOffset = append(pktWithOffset, part...)
+	}
+
+	// DEBUG:
+	// fmt.Printf("out:\n%s", hex.Dump(pktWithOffset[offset:]))
+
+	// Trigger resource release.
+	// This will (seemingly) also removed the packet from the queue it was in.
+	pktBuf.DecRef()
+	return pktWithOffset
+}
+
 // WriteNotify is the recv bridge to the API network stack.
 func (ns *NetStack) handleResponsePackets(w *mgr.WorkerCtx) error {
 	for {
-		// Get from network stack.
-		pktBuf := ns.stackIO.ReadContext(w.Ctx())
-		if pktBuf == nil {
-			return nil
-		}
-
 		// *tun.Device.Write() wants a 10 byte offset for packet data.
 		// Probably because it wants to use some special network stack features,
 		// where it needs to some space in front of the packet.
-		offset := ns.tunDevice.SendRawOffset()
-
-		// Copy all parts of the packet to one slice.
-		pktParts := pktBuf.AsSlices()
-		var fullLength int
-		for _, part := range pktParts {
-			fullLength += len(part)
+		pktWithOffset := ns.readPacket(w.Ctx(), ns.tunDevice.SendRawOffset())
+		if pktWithOffset == nil {
+			return nil
 		}
-		pktWithOffset := make([]byte, offset, fullLength+offset)
-		for _, part := range pktParts {
-			pktWithOffset = append(pktWithOffset, part...)
-		}
-
-		// DEBUG:
-		// fmt.Printf("out:\n%s", hex.Dump(pktWithOffset[offset:]))
-
-		// Trigger resource release.
-		// This will (seemingly) also removed the packet from the queue it was in.
-		pktBuf.DecRef()
 
 		// Write packet data to tun device.
 		select {

@@ -100,7 +100,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		}
 
 		// Create internal network stack.
-		instance.netstack, err = netstack.New(instance, instance.tunDevice)
+		instance.netstack, err = netstack.New(instance, config.DefaultAPIAddress, instance.tunDevice)
 		if err != nil {
 			return nil, fmt.Errorf("create local API netstack: %w", err)
 		}
