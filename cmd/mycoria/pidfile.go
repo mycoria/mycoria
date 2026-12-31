@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,8 +43,9 @@ const pidFileName = "mycoria.pid"
 // lockState locks the state directory dir and writes the process ID into its
 // PID file, mycoria.pid, so that a second router on the same state refuses
 // to start instead of overwriting the state and announcing the same address
-// twice; it also fails early if the router cannot write there. If another
-// process holds the lock, the error names the PID in the file.
+// twice; it also fails early if the router has no access there. If another
+// process holds the lock, the error names the PID in the file. On a full disk, the
+// file stays without a PID: the user may reach this device only through the router.
 //
 // On Unix, lockState locks the directory itself as well as the PID file, so
 // that deleting the PID file, as one does with a file that looks stale,
@@ -90,8 +92,7 @@ func lockState(dir string) (*stateLock, error) {
 		_, err = l.file.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
 	}
 	if err != nil {
-		_ = l.Close() // Releases the locks; the write error says what failed.
-		return nil, fmt.Errorf("write PID file %s: %w: the router needs to write to %s", pidPath, err, dir)
+		slog.Warn("failed to write the PID file, such as on a full disk", "file", pidPath, "err", err)
 	}
 	return l, nil
 }
