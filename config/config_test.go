@@ -1,12 +1,15 @@
 package config
 
 import (
+	"fmt"
 	"math"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/mycoria/crop"
+	"github.com/mycoria/mycoria/m"
 )
 
 // The names of the suites that the tests use.
@@ -14,6 +17,12 @@ const (
 	classicV1 = "ClassicV1"
 	liteV1    = "LiteV1"
 	solidV1   = "SolidV1"
+)
+
+// The URLs of two websites on one port.
+const (
+	siteA = "http://a.myco"
+	siteB = "http://b.myco"
 )
 
 // TestSuiteSettings checks that router.encryptionSuites and
@@ -186,6 +195,251 @@ func TestRouterSuiteSetting(t *testing.T) {
 	_, err := Store{Router: Router{Suite: solidV1}}.parse(true)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestServicesSharingPort checks that services can share a protocol and port
+// if, and only if, their access settings are the same, in any order: incoming
+// traffic does not show which service it is for, so a service would otherwise
+// be open to those whom only another one allows. Services that load are open
+// to those whom their own settings allow, and to no one else.
+func TestServicesSharingPort(t *testing.T) {
+	t.Parallel()
+
+	const (
+		laptop   = "fd1f:2cd5:6feb:7aa7:d674:1b3c:c82c:dfc"
+		phone    = "fd1f:2cd5:6feb:7aa7:d674:1b3c:c82c:dfd"
+		stranger = "fd1f:2cd5:6feb:7aa7:d674:1b3c:c82c:dfe"
+
+		friend = "my-laptop" // The name of laptop as a friend.
+	)
+	laptopOnly := []FriendConfig{{Name: friend, IP: laptop}}
+
+	for _, tc := range []struct {
+		name     string
+		friends  []FriendConfig
+		services []ServiceConfig
+		refused  bool
+	}{
+		{
+			name: "public",
+			services: []ServiceConfig{
+				{URL: siteA, Public: true, Advertise: true},
+				{URL: siteB, Public: true},
+				{URL: "http://c.myco", Public: true},
+			},
+		},
+		{
+			name: "public, sharing only TCP",
+			services: []ServiceConfig{
+				{URL: siteA, Public: true},
+				{URL: "tcp://b.myco:80", Public: true},
+			},
+		},
+		{
+			name: "public ping",
+			services: []ServiceConfig{
+				{URL: "icmp6:", Public: true},
+				{URL: "ping6://b.myco", Public: true},
+			},
+		},
+		{
+			name:    "friends",
+			friends: laptopOnly,
+			services: []ServiceConfig{
+				{URL: siteA, Friends: true},
+				{URL: siteB, Friends: true},
+			},
+		},
+		{
+			name:    "for, in another order, by name and twice",
+			friends: laptopOnly,
+			services: []ServiceConfig{
+				{URL: siteA, For: []string{friend, phone}},
+				{URL: siteB, For: []string{phone, laptop, phone}},
+			},
+		},
+		{
+			name: "different access on different ports",
+			services: []ServiceConfig{
+				{URL: siteA, Public: true},
+				{URL: "http://b.myco:8080", For: []string{laptop}},
+			},
+		},
+		{
+			name: "different access on different protocols",
+			services: []ServiceConfig{
+				{URL: "tcp://a.myco:80", Public: true},
+				{URL: "udp://b.myco:80", For: []string{laptop}},
+			},
+		},
+		{
+			name: "public and for",
+			services: []ServiceConfig{
+				{URL: siteA, Public: true},
+				{URL: siteB, For: []string{laptop}},
+			},
+			refused: true,
+		},
+		{
+			name: "public and friends, without any friends",
+			services: []ServiceConfig{
+				{URL: siteA, Public: true},
+				{URL: siteB, Friends: true},
+			},
+			refused: true,
+		},
+		{
+			name:    "friends and for with the same friends",
+			friends: laptopOnly,
+			services: []ServiceConfig{
+				{URL: siteA, Friends: true},
+				{URL: siteB, For: []string{friend}},
+			},
+			refused: true,
+		},
+		{
+			name:    "friends, one also with for",
+			friends: laptopOnly,
+			services: []ServiceConfig{
+				{URL: siteA, Friends: true},
+				{URL: siteB, Friends: true, For: []string{phone}},
+			},
+			refused: true,
+		},
+		{
+			name:    "for, one also with friends",
+			friends: laptopOnly,
+			services: []ServiceConfig{
+				{URL: siteA, For: []string{phone}},
+				{URL: siteB, Friends: true, For: []string{phone}},
+			},
+			refused: true,
+		},
+		{
+			name: "different for",
+			services: []ServiceConfig{
+				{URL: siteA, For: []string{laptop}},
+				{URL: siteB, For: []string{laptop, phone}},
+			},
+			refused: true,
+		},
+		{
+			name: "different access, sharing only TCP",
+			services: []ServiceConfig{
+				{URL: siteA, Public: true},
+				{URL: "tcp://b.myco:80", For: []string{laptop}},
+			},
+			refused: true,
+		},
+		{
+			name: "sharing TCP with one and UDP with another",
+			services: []ServiceConfig{
+				{URL: "tcp://a.myco:80", Public: true},
+				{URL: "udp://b.myco:80", For: []string{laptop}},
+				{URL: "http://c.myco", Public: true},
+			},
+			refused: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			for i := range tc.services {
+				tc.services[i].Name = string(rune('a' + i))
+			}
+			// Every order of up to three services: each rotation, and its reverse.
+			for i := range tc.services {
+				order := slices.Concat(tc.services[i:], tc.services[:i])
+				reversed := slices.Clone(order)
+				slices.Reverse(reversed)
+				for _, services := range [][]ServiceConfig{order, reversed} {
+					c, err := Store{FriendConfigs: tc.friends, ServiceConfigs: services}.parse(true)
+					if tc.refused {
+						if err == nil || !strings.Contains(err.Error(), "shares a protocol and port with service") {
+							t.Fatalf("got error %v, want one about the shared port", err)
+						}
+						continue
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, src := range []string{laptop, phone, stranger} {
+						checkServiceAccess(t, c, netip.MustParseAddr(src))
+					}
+				}
+			}
+		})
+	}
+}
+
+// checkServiceAccess checks that each service is open to src, on every
+// protocol of its URL, if the service's own settings allow src, and closed if
+// they do not.
+func checkServiceAccess(t *testing.T, c *Config, src netip.Addr) {
+	t.Helper()
+
+	_, isFriend := c.FriendsByIP[src]
+	for _, service := range c.Services {
+		want := service.Public || service.Friends && isFriend || slices.Contains(service.For, src)
+		policyKeys, _, err := getInfoFromURL(service.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, policyKey := range policyKeys {
+			var (
+				protocol uint8
+				port     uint16
+			)
+			_, err := fmt.Sscanf(policyKey, "%d-%d", &protocol, &port)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.CheckInboundTrafficPolicy(protocol, port, src); got != want {
+				t.Errorf("service %s, %s from %s: allowed %v, want %v", service.Name, policyKey, src, got, want)
+			}
+		}
+	}
+}
+
+// TestSharedPortError checks that the error for services that share a port with
+// different access settings names both of them, also by number, as their names
+// may be the same.
+func TestSharedPortError(t *testing.T) {
+	t.Parallel()
+
+	_, err := Store{ServiceConfigs: []ServiceConfig{
+		{Name: "ssh", URL: "tcp://:22", Friends: true},
+		{Name: "website", URL: siteA, Public: true},
+		{Name: "website", URL: siteB, Friends: true},
+	}}.parse(true)
+	want := `service website (#3): shares a protocol and port with service website (#2), so both must have the same "public", "friends" and "for"`
+	if err == nil || err.Error() != want {
+		t.Fatalf("got error %v, want %s", err, want)
+	}
+}
+
+// TestSharedPortAnnounced checks that a router announces every advertised
+// service on a shared port with its own name, domain and URL, so that others
+// find each website of one web server, and leaves out the one that is not
+// advertised.
+func TestSharedPortAnnounced(t *testing.T) {
+	t.Parallel()
+
+	c, err := Store{ServiceConfigs: []ServiceConfig{
+		{Name: "a", URL: siteA, Public: true, Advertise: true},
+		{Name: "unlisted", URL: "http://unlisted.myco", Public: true},
+		{Name: "b", URL: siteB, Public: true, Advertise: true},
+	}}.parse(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []m.RouterService{
+		{Name: "a", Domain: "a.myco", URL: siteA},
+		{Name: "b", Domain: "b.myco", URL: siteB},
+	}
+	if got := c.GetRouterInfo().PublicServices; !slices.Equal(got, want) {
+		t.Errorf("announces %v, want %v", got, want)
 	}
 }
 

@@ -73,6 +73,24 @@ type instance interface {
 	Peering() *peering.Peering
 }
 
+// inputQueueSize is how many frames can wait for a router worker. The switch
+// drops a frame that the input does not take at once, so that a busy router
+// does not hold up the frames that it forwards for others. Without a queue, it
+// would drop every frame that comes while no worker is waiting for one, which
+// on few CPUs also happens while they are mostly idle.
+//
+// The size is a compromise. A longer queue hardly makes a router faster, but
+// drops fewer small packets when the router is at its limit. However, pings
+// and key exchanges wait in the same queue as traffic. A known limit: a peer
+// can fill it with announcements that take a worker 16 ms and more each, for
+// the post-quantum signatures of up to maxAnnounceHops routers and one of this
+// router for each link that it forwards them on. The other frames then wait
+// for seconds, and on slow CPUs or with many links for longer than
+// helloTimeout, so that hellos fail until the queue drains. With frames of
+// frame.MaxFrameSize, the queue holds about 130 MB, as much as the queues for
+// regular frames of two links can.
+const inputQueueSize = 512
+
 // Config configures the router.
 type Config struct {
 	Table m.RoutingTableConfig
@@ -102,7 +120,7 @@ func New(instance instance, routerConfig Config) (*Router, error) {
 	r := &Router{
 		mgr:                mgr.New("router"),
 		routerConfig:       routerConfig,
-		input:              make(chan frame.Frame),
+		input:              make(chan frame.Frame, inputQueueSize),
 		table:              tbl,
 		pingHandlers:       make(map[string]PingHandler),
 		connStates:         make(map[connStateKey]*connStateEntry),
@@ -192,7 +210,9 @@ func (r *Router) Stop() error {
 	return nil
 }
 
-// Input returns the router input channel.
+// Input returns the router input channel, which holds up to inputQueueSize
+// frames that wait for a worker. Send to it without blocking, and return the
+// frame to the pool if it is full.
 func (r *Router) Input() chan frame.Frame {
 	return r.input
 }
