@@ -280,5 +280,8 @@ func (d *Dashboard) mappingOpenRedirect(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	http.Redirect(w, r, url, http.StatusTemporaryRedirect)
+	// See Other makes the browser get the site, also after the form that saved the
+	// mapping: with Temporary Redirect, it would send the form there, with its request
+	// token.
+	http.Redirect(w, r, url, http.StatusSeeOther) //nolint:gosec // The callers checked that it is a .myco domain.
 }

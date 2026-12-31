@@ -305,8 +305,8 @@ func TestMappingChangeFails(t *testing.T) {
 		return post(d.mappingsManage, url.Values{"domain": {domain}, "action": {actionDelete}}, "manage domain mapping")
 	}
 
-	if rec := save(); rec.Code != http.StatusTemporaryRedirect {
-		t.Fatalf("saving got status %d: %s", rec.Code, rec.Body)
+	if rec := save(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("saving got status %d, want one that makes the browser get the site: %s", rec.Code, rec.Body)
 	}
 	// A directory that is not empty takes the file's place, which no rename
 	// replaces.
