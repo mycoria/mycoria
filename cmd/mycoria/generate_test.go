@@ -157,11 +157,11 @@ func TestWriteGenerated(t *testing.T) {
 	if !strings.Contains(out.String(), "Kept the config") || !strings.Contains(out.String(), "if it holds router.address") {
 		t.Errorf("output does not say that it kept the config, which may hold router.address:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "unless the config sets system.statePath") {
-		t.Errorf("output names the state file without system.statePath, which the kept config may set:\n%s", out.String())
+	if !strings.Contains(out.String(), "unless the config sets system.state_path (or statePath)") {
+		t.Errorf("output names the state file without system.state_path, which the kept config may set:\n%s", out.String())
 	}
 
-	// With a directory flag, a system.statePath in the kept config stops the
+	// With a directory flag, a system.state_path in the kept config stops the
 	// router, so the output says to remove it.
 	out.Reset()
 	flagged := p
@@ -170,8 +170,8 @@ func TestWriteGenerated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "if the config sets system.statePath, move the file that it names to "+filepath.Join(stateDir, stateFileName)) {
-		t.Errorf("output does not say to remove system.statePath with --state-dir:\n%s", out.String())
+	if !strings.Contains(out.String(), "if the config sets system.state_path (or statePath), move the file that it names to "+filepath.Join(stateDir, stateFileName)) {
+		t.Errorf("output does not say to remove system.state_path with --state-dir:\n%s", out.String())
 	}
 	if id := loadIdentity(); id.IP != second.IP {
 		t.Errorf("loaded %s, want the second %s", id.IP, second.IP)

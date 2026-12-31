@@ -207,7 +207,7 @@ func logLevelOf(name string) (slog.Level, error) {
 }
 
 // lockStateAndLoadIdentity finds the router's state directory, which the
-// config's deprecated system.statePath may set, locks it against a second
+// config's deprecated system.state_path may set, locks it against a second
 // router, and then loads the router's identity. The caller closes the lock
 // when the router stopped.
 func lockStateAndLoadIdentity(c *config.Config, p paths, identityPath string) (*m.Address, io.Closer, error) {

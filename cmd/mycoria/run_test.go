@@ -11,7 +11,7 @@ import (
 )
 
 // TestLockStateAndLoadIdentity checks that the router locks its state
-// directory, which the deprecated system.statePath may set to its folder, and
+// directory, which the deprecated system.state_path may set to its folder, and
 // keeps its state in state.json there; that a second router on the same
 // state stops with the lock's error; and that the router loads the identity
 // that router.address holds.
@@ -30,7 +30,7 @@ func TestLockStateAndLoadIdentity(t *testing.T) {
 	for _, statePath := range []bool{false, true} {
 		name := "state directory"
 		if statePath {
-			name = "system.statePath"
+			name = "system.state_path"
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -88,7 +88,7 @@ func TestLockStateAndLoadIdentity(t *testing.T) {
 	}
 }
 
-// TestStateDirOf checks that the deprecated system.statePath sets the state
+// TestStateDirOf checks that the deprecated system.state_path sets the state
 // directory to its folder; that it fails together with --state-dir or
 // --dir, which set it too, with a hint to move the state file and saved.json
 // where they are not in that directory, so that domain mappings are not left
@@ -108,9 +108,9 @@ func TestStateDirOf(t *testing.T) {
 		notInErr  string
 	}{
 		{name: "flag", stateDir: "s", want: "s"},
-		{name: "system.statePath", statePath: old, want: filepath.Dir(old)},
+		{name: "system.state_path", statePath: old, want: filepath.Dir(old)},
 		{name: "both", stateDir: filepath.Join(root, "new"), statePath: old, errText: "move " + old + " to " + filepath.Join(root, "new", stateFileName) + " first, and saved.json next to it if there is one"},
-		{name: "both on one file", stateDir: filepath.Dir(old), statePath: old, errText: "remove system.statePath from the config", notInErr: "to keep the router's state"},
+		{name: "both on one file", stateDir: filepath.Dir(old), statePath: old, errText: "remove system.state_path (or statePath) from the config", notInErr: "to keep the router's state"},
 		{name: "other file name", statePath: filepath.Join(root, "old", "router.json"), errText: "move the file to state.json in a directory of its own"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

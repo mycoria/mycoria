@@ -2,6 +2,8 @@ package storage
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +18,10 @@ import (
 
 // testListen is the listener of the configs that the tests write.
 const testListen = "tcp:47369"
+
+// testStatePath is an absolute path on every system, for system.state_path; the
+// tests do not use the file.
+var testStatePath = filepath.ToSlash(filepath.Join(os.TempDir(), "state.json"))
 
 // TestLoadConfigUnknownType checks that a config file of a type that
 // LoadConfig does not read fails with an error that names the file and the
@@ -314,10 +320,10 @@ func TestLoadYAMLAsWritten(t *testing.T) {
 	data := "\ufeffrouter:\n" +
 		"  listen: [\"tcp:47369\"]\n" +
 		"  universe: u1\n" +
-		"  universeSecret: 007\n" +
-		"  autoConnect: yes\n" +
+		"  universe_secret: 007\n" +
+		"  auto_connect: yes\n" +
 		"system:\n" +
-		"  tunName: 0123\n"
+		"  tun_name: 0123\n"
 	err := os.WriteFile(path, []byte(data), 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -327,14 +333,14 @@ func TestLoadYAMLAsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Router.UniverseSecret != "007" || !c.Router.AutoConnect || c.System.TunName != "0123" {
-		t.Errorf("loaded universeSecret %q, autoConnect %v, tunName %q; want 007, true, 0123",
+		t.Errorf("loaded universe_secret %q, auto_connect %v, tun_name %q; want 007, true, 0123",
 			c.Router.UniverseSecret, c.Router.AutoConnect, c.System.TunName)
 	}
 }
 
 // TestDashboardLoginSetting checks that a config file tells a login that is
 // turned off from one that is not set, also after it is written again, and that
-// a setting without a value counts as not set: with system.apiListen, only an
+// a setting without a value counts as not set: with system.api_listen, only an
 // explicit false opens the dashboard without a login.
 func TestDashboardLoginSetting(t *testing.T) {
 	t.Parallel()
@@ -354,7 +360,7 @@ func TestDashboardLoginSetting(t *testing.T) {
 				t.Parallel()
 
 				path := filepath.Join(t.TempDir(), file)
-				data := `{"router": {"listen": ["tcp:47369"]}, "system": {"apiListen": "127.0.0.1:8080"` + tt.setting + `}}`
+				data := `{"router": {"listen": ["tcp:47369"]}, "system": {"api_listen": "127.0.0.1:8080"` + tt.setting + `}}`
 				err := os.WriteFile(path, []byte(data), 0o600)
 				if err != nil {
 					t.Fatal(err)
@@ -374,5 +380,203 @@ func TestDashboardLoginSetting(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestLoadConfigOldNames checks that a config with the names that settings had
+// in v0.6.2 loads with the same settings, as YAML and as JSON, one by one and
+// all together; and that SaveConfig writes it with the names of now, and loads
+// again. LoadConfig ignores a name that it does not know, so an old name that it
+// missed would drop the setting without a word: the universe's secret, the
+// suites of the identities that the router accepts, or that it runs without a
+// network interface.
+func TestLoadConfigOldNames(t *testing.T) {
+	t.Parallel()
+
+	settings := []struct {
+		old, name string
+		value     any
+		set       func(s *config.Store)
+	}{
+		{"router.universeSecret", "router.universe_secret", "007", func(s *config.Store) { s.Router.UniverseSecret = "007" }},
+		{"router.autoConnect", "router.auto_connect", true, func(s *config.Store) { s.Router.AutoConnect = true }},
+		{"router.minAutoConnect", "router.min_auto_connect", 3, func(s *config.Store) { s.Router.MinAutoConnect = 3 }},
+		{"router.encryptionSuites", "router.encryption_suites", []string{"LiteV1", solidV1}, func(s *config.Store) { s.Router.EncryptionSuites = []string{"LiteV1", solidV1} }},
+		{"router.identitySuites", "router.identity_suites", []string{solidV1}, func(s *config.Store) { s.Router.IdentitySuites = []string{solidV1} }},
+		{"router.networkSize", "router.network_size", 500, func(s *config.Store) { s.Router.NetworkSize = 500 }},
+		{"system.tunName", "system.tun_name", "myco2", func(s *config.Store) { s.System.TunName = "myco2" }},
+		{"system.tunMTU", "system.tun_mtu", 1400, func(s *config.Store) { s.System.TunMTU = 1400 }},
+		{"system.disableTun", "system.disable_tun", true, func(s *config.Store) { s.System.DisableTun = true }},
+		{"system.apiListen", "system.api_listen", "127.0.0.1:8080", func(s *config.Store) { s.System.APIListen = "127.0.0.1:8080" }},
+		{"system.statePath", "system.state_path", testStatePath, func(s *config.Store) { s.System.StatePath = testStatePath }},
+		{"system.disableChromiumWorkaround", "system.disable_chromium_workaround", true, func(s *config.Store) { s.System.DisableChromiumWorkaround = true }},
+	}
+	type test struct {
+		name     string
+		sections map[string]string // The settings of each section, as JSON.
+		names    []string          // The names that SaveConfig writes.
+		want     config.Store
+	}
+	newStore := func() config.Store {
+		return config.Store{
+			Router: config.Router{Listen: []string{testListen}},
+			// Old names of settings that are values and domains here, and stay as
+			// they are.
+			FriendConfigs: []config.FriendConfig{{Name: "disableTun", IP: "fd1f::1"}},
+			ResolveConfig: map[string]string{"tunName.myco": "fd00::7"},
+		}
+	}
+	all := test{name: "all", sections: make(map[string]string), want: newStore()}
+	tests := make([]test, 0, len(settings)+1)
+	for _, s := range settings {
+		value, err := json.Marshal(s.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		section, old, _ := strings.Cut(s.old, ".")
+		_, name, _ := strings.Cut(s.name, ".")
+		text := fmt.Sprintf(`, %q: %s`, old, value) // YAML takes JSON too.
+		one := test{name: s.old, sections: map[string]string{section: text}, names: []string{name}, want: newStore()}
+		s.set(&one.want)
+		tests = append(tests, one)
+		all.sections[section] += text
+		all.names = append(all.names, name)
+		s.set(&all.want)
+	}
+	tests = append(tests, all)
+
+	for _, tt := range tests {
+		for _, file := range []string{"old.yaml", "old.json"} {
+			t.Run(tt.name+", "+file, func(t *testing.T) {
+				t.Parallel()
+
+				path := filepath.Join(t.TempDir(), file)
+				data := `{"router": {"listen": ["` + testListen + `"]` + tt.sections["router"] + `}, "system": {"unknown": 1` + tt.sections["system"] + `}, ` +
+					`"friends": [{"name": "disableTun", "ip": "fd1f::1"}], "resolve": {"tunName.myco": "fd00::7"}}`
+				err := os.WriteFile(path, []byte(data), 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, step := range []string{"as written by the user", "as written by SaveConfig"} {
+					c, err := LoadConfig(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(c.Store, tt.want) {
+						t.Errorf("%s: loaded %+v, want %+v", step, c.Store, tt.want)
+					}
+					err = SaveConfig(c, path)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				saved, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range tt.names {
+					if !strings.Contains(string(saved), name) {
+						t.Errorf("SaveConfig did not write %s:\n%s", name, saved)
+					}
+				}
+				for _, s := range settings {
+					// With a colon, as a friend has the name of a setting.
+					_, old, _ := strings.Cut(s.old, ".")
+					if strings.Contains(strings.ReplaceAll(string(saved), `"`, ""), old+":") {
+						t.Errorf("SaveConfig wrote the old name %s:\n%s", old, saved)
+					}
+				}
+			})
+		}
+	}
+}
+
+// writeTestConfig writes data into a config file, JSON if it starts with a brace
+// and else YAML, and returns its path.
+func writeTestConfig(t *testing.T, data string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if strings.HasPrefix(data, "{") {
+		path = filepath.Join(t.TempDir(), "config.json")
+	}
+	err := os.WriteFile(path, []byte(data), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestLoadConfigOldNamesInPlace checks that an old name is read wherever the
+// decoders take the name of a setting: in another case in JSON, in a section that
+// is there twice in JSON, and in what a YAML section merges from another part of
+// the file; and that one without a value counts as not set.
+func TestLoadConfigOldNamesInPlace(t *testing.T) {
+	t.Parallel()
+
+	const listen = "router:\n  listen: [\"tcp:47369\"]\n"
+	for _, tt := range []struct {
+		name, data string
+		disableTun bool
+	}{
+		{"JSON in another case", `{"Router": {"listen": ["tcp:47369"]}, "SYSTEM": {"disabletun": true}}`, true},
+		{"JSON section twice", `{"router": {"listen": ["tcp:47369"]}, "system": {"disableTun": true}, "system": {"tunName": "myco1"}}`, true},
+		{"JSON null", `{"router": {"listen": ["tcp:47369"]}, "system": {"disableTun": null}}`, false},
+		{"JSON section null", `{"router": {"listen": ["tcp:47369"]}, "system": null}`, false},
+		{"YAML merge", "relay: &relay\n  disableTun: true\n" + listen + "system:\n  <<: *relay\n  tunName: myco1\n", true},
+		{"YAML alias", "on: &on yes\n" + listen + "system:\n  disableTun: *on\n", true},
+		{"YAML without a value", listen + "system:\n  disableTun:\n", false},
+		{"YAML section without a value", listen + "system:\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c, err := LoadConfig(writeTestConfig(t, tt.data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.System.DisableTun != tt.disableTun {
+				t.Errorf("disable_tun is %v, want %v", c.System.DisableTun, tt.disableTun)
+			}
+		})
+	}
+}
+
+// TestLoadConfigNamesTwice checks that a config that has a setting under both its
+// names, or under two spellings of its old one, does not load, whichever values
+// they have, and that the error names both: to take either could drop a
+// restriction that the user relies on. It also checks that the error for an old
+// name with a wrong value names it, as the user has to find it in the file.
+func TestLoadConfigNamesTwice(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name, data string
+		want       []string
+	}{
+		{"both in YAML", "system:\n  disableTun: true\n  disable_tun: false\n", []string{"system.disableTun", "system.disable_tun"}},
+		{"both in YAML, alike", "router:\n  network_size: 5\n  networkSize: 5\n", []string{"router.networkSize", "router.network_size"}},
+		{"both in YAML, one without a value", "router:\n  universeSecret: x\n  universe_secret:\n", []string{"router.universeSecret", "router.universe_secret"}},
+		{"both in YAML, one merged", "relay: &relay\n  apiListen: x\nsystem:\n  <<: *relay\n  api_listen: y\n", []string{"system.apiListen", "system.api_listen"}},
+		{"both in JSON", `{"router": {"identitySuites": ["SolidV1"], "identity_suites": ["ClassicV1"]}}`, []string{"router.identitySuites", "router.identity_suites"}},
+		{"both in JSON, in other cases", `{"system": {"disabletun": true, "Disable_Tun": false}}`, []string{"system.disabletun", "system.Disable_Tun"}},
+		{"old name twice in JSON", `{"system": {"tunName": "a", "tunname": "b"}}`, []string{"system.tunName", "system.tunname"}},
+		{"wrong value in YAML", "system:\n  tunMTU: big\n", []string{"system.tunMTU"}},
+		{"wrong value in JSON", `{"router": {"autoConnect": "x"}}`, []string{"router.autoConnect"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := writeTestConfig(t, tt.data)
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Fatal("loaded")
+			}
+			for _, name := range append(tt.want, path) {
+				if !strings.Contains(err.Error(), name) {
+					t.Errorf("error %q does not name %s", err, name)
+				}
+			}
+		})
 	}
 }

@@ -206,7 +206,7 @@ func TestVisitReturns(t *testing.T) {
 
 // TestLoginOptIn checks when the dashboard asks for a login: not by itself, as
 // it then serves the router's device only; but if the config asks for it, and
-// with system.apiListen, whose address others may reach, unless the config turns
+// with system.api_listen, whose address others may reach, unless the config turns
 // it off, so that a visit does not open the dashboard to them by mistake.
 func TestLoginOptIn(t *testing.T) {
 	t.Parallel()

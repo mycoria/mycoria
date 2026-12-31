@@ -13,7 +13,7 @@ without its secrets, close links and set `.myco` names. Without protection, that
   then takes the dashboard for a part of the website;
 - other users and programs on the same host, and containers whose packets the host's NAT gives
   the router's address;
-- everyone who can reach an address set in `system.apiListen`, which takes the place of the
+- everyone who can reach an address set in `system.api_listen`, which takes the place of the
   router's own.
 
 ## Goal
@@ -27,7 +27,7 @@ routers that may open the dashboard.
 
 | | Without the login | With the login |
 |---|---|---|
-| **Answers under** | `fd00::b909`, `router.myco`, `open.myco`, and names that the config resolves to it; with `system.apiListen` also `localhost` and every IP address | every name and address |
+| **Answers under** | `fd00::b909`, `router.myco`, `open.myco`, and names that the config resolves to it; with `system.api_listen` also `localhost` and every IP address | every name and address |
 | **Lets in** | browsers and programs that reach the address | who logged in with a code |
 | **Websites** | kept out | kept out |
 | **Other users, programs and containers of the device** | let in | kept out |
@@ -38,7 +38,7 @@ decides:
 | | `dashboard_login` not set | `true` | `false` |
 |---|---|---|---|
 | **`fd00::b909`,** which exists only on the device | no login | login | no login |
-| **`system.apiListen`,** which others may reach | login | login | no login |
+| **`system.api_listen`,** which others may reach | login | login | no login |
 
 So nobody opens the dashboard to a network by setting an address alone, but who wants that can
 say so.
@@ -68,7 +68,7 @@ sees nothing of it.
   `localhost` is not allowed, so a tunnel needs the login: browsers send a cookie to every port of
   a host, and so to every other service on `localhost`. No other service runs at the router's own
   address.
-- **With `system.apiListen` and `dashboard_login: false`,** `localhost` and every IP address are
+- **With `system.api_listen` and `dashboard_login: false`,** `localhost` and every IP address are
   allowed too. A website can point neither at the router, and has only names of its own for DNS
   rebinding. Any IP address will do, as the one that the browser opens can be another than the
   one that the router listens on, such as with a forwarded port.
@@ -151,7 +151,7 @@ laptop of who runs a server: friends by name, or addresses. It is off by default
 - **Websites** that are opened on the other device are kept out by the visit or the login, as on
   this one.
 - **The login** is off here too if `dashboard_login` is not set, as the config already names who may
-  get in. `dashboard_login: true` asks for it everywhere, and so does `system.apiListen` alone.
+  get in. `dashboard_login: true` asks for it everywhere, and so does `system.api_listen` alone.
 
 ## In all cases
 
@@ -174,8 +174,8 @@ laptop of who runs a server: friends by name, or addresses. It is off by default
 
 - Without the login, every user and program on the device can use the dashboard, and so can a
   hacked service or a container that the host's NAT gives the router's address.
-- With `system.apiListen` and `dashboard_login: false`, so can everyone who can reach the address.
-- With `system.apiListen`, another user's program can listen at that address while the router does
+- With `system.api_listen` and `dashboard_login: false`, so can everyone who can reach the address.
+- With `system.api_listen`, another user's program can listen at that address while the router does
   not, and gets the login of a browser that opens it. Deleting `dashboard-key` and restarting the
   router ends it. The same goes for `mycoria dashboard` after a change of the address: restart the
   router first, as the command only sees that a router runs, not where it listens.
@@ -232,7 +232,7 @@ laptop of who runs a server: friends by name, or addresses. It is off by default
 3. **Codes that work once**, not a password in the link: a link in a chat, a screenshot or the
    browser's history is worthless after its use.
 4. **A code works under any host name**, and the command can print only the code, for scripts.
-5. **An explicit `dashboard_login: false` counts** with `system.apiListen` too: ignoring it would
+5. **An explicit `dashboard_login: false` counts** with `system.api_listen` too: ignoring it would
    surprise who wrote it.
 6. **No login for the routers in `system.dashboard_for`** by default: a code needs SSH, and with
    that, a tunnel does the same.

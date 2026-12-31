@@ -48,7 +48,7 @@ COPY --from=dirs /out/ /
 COPY --chmod=0755 cmd/mycoria/dist/mycoria_linux_${TARGETARCH}${TARGETVARIANT} /usr/local/bin/mycoria
 
 # The router runs as nonroot, which is enough for a router that only forwards
-# for others (system.disableTun). A TUN device needs root and CAP_NET_ADMIN:
+# for others (system.disable_tun). A TUN device needs root and CAP_NET_ADMIN:
 # run the container with --user 0:0, see the README.
 USER 65532:65532
 VOLUME /var/lib/mycoria

@@ -398,7 +398,7 @@ func WriteIdentity(path string, stored m.AddressStorage, replace bool) error {
 
 // UseStateDir sets the state file of the config c to state.json in the state
 // directory dir, which it creates with mode 0700 if needed, also if the
-// config sets the deprecated system.statePath, whose folder the caller takes
+// config sets the deprecated system.state_path, whose folder the caller takes
 // as dir. It returns the absolute path of dir.
 func UseStateDir(c *config.Config, dir string) (string, error) {
 	dir, err := filepath.Abs(dir)

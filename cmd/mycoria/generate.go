@@ -348,16 +348,16 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 		_, _ = fmt.Fprintf(w, "Wrote the %s identity of %s to %s (private key, mode 0600)\n", suite, addr.IP, identityPath)
 	}
 
-	// Not read: a kept config may set the deprecated system.statePath, which
+	// Not read: a kept config may set the deprecated system.state_path, which
 	// conflicts with a directory flag and else sets the state directory.
 	switch {
 	case written:
 		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, and what you save in the dashboard in saved.json next to it\n", statePath)
 	case p.stateDir != "":
-		_, _ = fmt.Fprintf(w, "The router keeps its state in %s; if the config sets system.statePath, "+
-			"move the file that it names to %s, and saved.json next to it if there is one, unless it names that file already, to keep the router's state, such as its domain mappings, then remove system.statePath\n", statePath, statePath)
+		_, _ = fmt.Fprintf(w, "The router keeps its state in %s; if the config sets "+statePathSetting+", "+
+			"move the file that it names to %s, and saved.json next to it if there is one, unless it names that file already, to keep the router's state, such as its domain mappings, then remove the setting\n", statePath, statePath)
 	default:
-		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, unless the config sets system.statePath, whose folder is then the state directory\n", statePath)
+		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, unless the config sets "+statePathSetting+", whose folder is then the state directory\n", statePath)
 	}
 	if fromFlag {
 		_, _ = fmt.Fprintf(w, "Run the router with --identity %s\n", identityPath)

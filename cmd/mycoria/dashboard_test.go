@@ -24,7 +24,7 @@ import (
 const (
 	// testPage is a page of the dashboard.
 	testPage = "table"
-	// testAPIListen is an address for system.apiListen, on which nothing
+	// testAPIListen is an address for system.api_listen, on which nothing
 	// listens.
 	testAPIListen = "127.0.0.1:8080"
 	// testDefaultLine is the line with the dashboard's default address.
@@ -193,7 +193,7 @@ func TestDashboardWithoutLogin(t *testing.T) {
 		stateDir string
 		hint     string
 	}{
-		{"no dashboard", config.System{DisableTun: true}, t.TempDir(), "set system.apiListen"},
+		{"no dashboard", config.System{DisableTun: true}, t.TempDir(), "set system.api_listen"},
 		{"no dashboard, but it could be for others", config.System{DisableTun: true}, t.TempDir(), "system.dashboard_for"},
 		{"no key", config.System{DashboardLogin: new(true)}, t.TempDir(), "start the router first, or restart it"},
 		{"broken key", config.System{DashboardLogin: new(true)}, broken, "restart the router"},

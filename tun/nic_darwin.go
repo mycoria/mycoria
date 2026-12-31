@@ -33,7 +33,7 @@ func checkTunName(name string) error {
 		ok = err == nil
 	}
 	if !ok {
-		return fmt.Errorf("macOS cannot name the device %q: set system.tunName to utun and a number, such as utun5, "+
+		return fmt.Errorf("macOS cannot name the device %q: set system.tun_name to utun and a number, such as utun5, "+
 			"or leave it out for a free number", name)
 	}
 	return nil

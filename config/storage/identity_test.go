@@ -745,7 +745,7 @@ func TestWriteIdentityReplace(t *testing.T) {
 
 // TestUseStateDir checks that the router keeps its state in state.json in the
 // state directory, which UseStateDir creates with mode 0700, also if the
-// deprecated system.statePath names a file, whose folder the caller passes as
+// deprecated system.state_path names a file, whose folder the caller passes as
 // the state directory; and that a directory that cannot be created stops the
 // start with a hint about --state-dir.
 func TestUseStateDir(t *testing.T) {
@@ -787,7 +787,7 @@ func TestUseStateDir(t *testing.T) {
 		}
 	})
 
-	t.Run("system.statePath", func(t *testing.T) {
+	t.Run("system.state_path", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()

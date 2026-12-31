@@ -175,8 +175,8 @@ send each other:
 
 crop allows only its post-quantum suites by default; `m`'s `init` functions allow ClassicV1
 too, for the whole process. What a router accepts is the config's to decide:
-`router.identitySuites` (`Config.AcceptsIdentity`) for other routers' identities,
-`router.encryptionSuites` (`Config.EncryptionSuites`, by preference) for key exchanges, and
+`router.identity_suites` (`Config.AcceptsIdentity`) for other routers' identities,
+`router.encryption_suites` (`Config.EncryptionSuites`, by preference) for key exchanges, and
 `router.suite` for its own identity.
 
 ### Domain separation
@@ -391,7 +391,7 @@ redacted (`dashboard/views.go`).
 
 ### The dashboard's login
 
-With `system.dashboard_login: true`, or with `system.apiListen` unless `system.dashboard_login` is
+With `system.dashboard_login: true`, or with `system.api_listen` unless `system.dashboard_login` is
 `false`, who may read the state directory may use the dashboard and the API
 (`api/httpapi/login.go`), and nobody else.
 The router keeps 32 random bytes in `dashboard-key` there, with mode 0600
@@ -420,7 +420,7 @@ browser loaded a page of the dashboard before, not who asks.
 
 ### The universe secret
 
-`router.universe` separates networks, and `router.universeSecret` keeps others out of one.
+`router.universe` separates networks, and `router.universe_secret` keeps others out of one.
 In its response, a router with a universe and a secret sends `makeUniverseAuth`, a BLAKE3
 digest over the universe, the other router's challenge, the secret and both addresses. A
 router with a secret requires it, recomputes it and compares in constant time. Anyone who

@@ -83,7 +83,7 @@ func TestDefaultEncryptionSuites(t *testing.T) {
 }
 
 // TestSuiteOfKeyPairType checks that an identity's key pair type tells its
-// suite, which router.identitySuites filters by, and that a type of no suite
+// suite, which router.identity_suites filters by, and that a type of no suite
 // tells none, so that it is never accepted.
 func TestSuiteOfKeyPairType(t *testing.T) {
 	t.Parallel()

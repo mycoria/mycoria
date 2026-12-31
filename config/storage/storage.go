@@ -20,14 +20,18 @@ import (
 	"github.com/mycoria/mycoria/m"
 )
 
-// LoadConfig loads the config from the given file. On systems other than
-// Windows, it refuses a config that holds router.address, which holds the
-// router's private key, if its group or others have access to it, as
-// LoadIdentity refuses such an identity file, unless it is a secret that
-// Kubernetes mounts, or Docker under /run/secrets, on a tmpfs on Linux,
-// which its group and others may read but not write; and, on Unix outside a
-// container, such a config that belongs to another user than the router's
-// or root, see checkKeyFileOwner.
+// LoadConfig loads the config from the given file. It also reads the names
+// that settings had in v0.6.2, and refuses a config that has a setting
+// under both its names in one section; it ignores other names that it does not
+// know.
+//
+// On systems other than Windows, it refuses a config that holds
+// router.address, which holds the router's private key, if its group or others
+// have access to it, as LoadIdentity refuses such an identity file, unless it
+// is a secret that Kubernetes mounts, or Docker under /run/secrets, on a tmpfs
+// on Linux, which its group and others may read but not write; and, on Unix
+// outside a container, such a config that belongs to another user than the
+// router's or root, see checkKeyFileOwner.
 func LoadConfig(filename string) (*config.Config, error) {
 	f, err := os.Open(filename)
 	if err != nil {

@@ -192,11 +192,14 @@ both routers and run `ssh home.myco`. On Linux, `.myco` names
 | Service discovery | Lists the services that others advertise, on the dashboard. To advertise one of yours, set `public` and `advertise` on it. |
 | Dashboard | Shows your connections and manages `.myco` names, see the [screenshots](https://mycoria.org/#dashboard-impressions). |
 | Isolation | Limits outgoing connections to friends, with `router.isolate`. |
-| Relay only | Forwards traffic for others without a network interface, with `system.disableTun`. |
+| Relay only | Forwards traffic for others without a network interface, with `system.disable_tun`. |
 | No relaying | Keeps others from sending their traffic through your router, with `router.stub`. |
-| Separate networks | Runs a network of your own, with `router.universe`, a long, random `router.universeSecret` and your routers in `router.connect`. |
+| Separate networks | Runs a network of your own, with `router.universe`, a long, random `router.universe_secret` and your routers in `router.connect`. |
 
-The [configuration guide](https://mycoria.org/configure/) explains the main settings.
+The [configuration guide](https://mycoria.org/configure/) explains the main settings. Their names are in
+snake_case, such as `universe_secret`. The names that v0.6.2 has, such as `universeSecret`, still work.
+That release and older ones ignore the new names without an error.
+
 The [benchmarks](docs/benchmarks.md) show how much traffic routers carry.
 
 ## Install
@@ -361,13 +364,13 @@ address of your own router.
 
 ### At another address
 
-`system.apiListen`, such as `127.0.0.1:8080`, serves the dashboard there, and no longer at
+`system.api_listen`, such as `127.0.0.1:8080`, serves the dashboard there, and no longer at
 `http://router.myco`. As others may reach that address, the dashboard then needs the login.
 `dashboard_login: false` turns it off:
 
 ```yaml
 system:
-    apiListen: 127.0.0.1:8080
+    api_listen: 127.0.0.1:8080
     dashboard_login: false
 ```
 
@@ -436,12 +439,12 @@ to `router.iana` in the config.
 
 This router forwards traffic for others. It needs neither root nor capabilities. The image has no shell
 to edit the config with, so keep the config in a directory of the host. Generate it, turn the network
-interface off, and start the router:
+interface off, which is `disableTun` in releases up to v0.6.2, and start the router:
 
 ```sh
 sudo install -d -o 65532 -g 65532 -m 700 /srv/mycoria
 docker run --rm --network host -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria config generate DE
-printf 'system:\n    disableTun: true\n' | sudo tee -a /srv/mycoria/config.yaml >/dev/null
+printf 'system:\n    disable_tun: true\n' | sudo tee -a /srv/mycoria/config.yaml >/dev/null
 docker run -d --name mycoria --restart unless-stopped -p 47369:47369 \
   -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
 ```
@@ -497,7 +500,7 @@ handles nonces.
 | `ClassicV1` | X25519 | Ed25519 | ChaCha20-Poly1305 |
 
 `SolidV1` is the default. On light devices and processors without AES instructions, use `LiteV1` for
-traffic: set `router.encryptionSuites` to `[LiteV1]`. Both combine post-quantum with classical algorithms,
+traffic: set `router.encryption_suites` to `[LiteV1]`. Both combine post-quantum with classical algorithms,
 so that one still protects if the other breaks. `ClassicV1` is for identities from before v0.6.0.
 
 To create an identity of another suite, which has a new address, use `mycoria config generate --suite`.
