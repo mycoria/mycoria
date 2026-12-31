@@ -39,8 +39,10 @@ type Instance struct {
 	state     *state.State
 	tunDevice *tun.Device
 	netstack  *netstack.NetStack
-	api       *httpapi.API
-	dns       *dns.Server
+	// dashboardStack serves the dashboard to other routers.
+	dashboardStack *netstack.NetStack
+	api            *httpapi.API
+	dns            *dns.Server
 
 	peering *peering.Peering
 	switchr *switchr.Switch
@@ -124,9 +126,25 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		}
 	}
 
+	// Listen for the routers that may open the dashboard, at this router's address.
+	// They get a network stack of their own, not the host's: so the port is open to
+	// nobody else, and no packet of another router gets into the stack that serves
+	// this device.
+	var remoteListener net.Listener
+	if len(c.DashboardFor) > 0 {
+		instance.dashboardStack, err = netstack.New(instance, identity.IP, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create netstack for the dashboard: %w", err)
+		}
+		remoteListener, err = instance.dashboardStack.ListenTCPForRouters(config.RemoteDashboardPort)
+		if err != nil {
+			return nil, fmt.Errorf("listen for the routers in system.dashboard_for: %w", err)
+		}
+	}
+
 	// Create API server and dashboard, if there is a listener.
 	var dash *dashboard.Dashboard
-	if apiListener != nil {
+	if apiListener != nil || remoteListener != nil {
 		slog.Info("creating api and dashboard")
 
 		// Load the key of the login, if the config asks for one. Without a state
@@ -146,6 +164,9 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		clear(loginKey) // The API has a copy.
 		if err != nil {
 			return nil, fmt.Errorf("create local http API: %w", err)
+		}
+		if remoteListener != nil {
+			instance.api.ServeRemote(remoteListener)
 		}
 		// Create dashboard.
 		dash, err = dashboard.New(instance)
@@ -176,6 +197,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		instance.state,
 		instance.tunDevice,
 		instance.netstack,
+		instance.dashboardStack,
 		instance.api,
 		instance.dns,
 
@@ -255,6 +277,12 @@ func (i *Instance) TunDevice() *tun.Device {
 // NetStack returns the local API netstack.
 func (i *Instance) NetStack() *netstack.NetStack {
 	return i.netstack
+}
+
+// DashboardStack returns the netstack that serves the dashboard to other routers,
+// or nil if system.dashboard_for names none.
+func (i *Instance) DashboardStack() *netstack.NetStack {
+	return i.dashboardStack
 }
 
 // API returns the local http API.

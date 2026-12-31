@@ -16,10 +16,11 @@ and encrypted end to end; the cryptography comes from [crop](https://github.com/
 
 **Any node can send a router input.** Frames, pings and announcements reach a router from
 nodes it has never met, before anything is authenticated; peers send handshake messages; the
-dashboard and the API are reachable from local programs and from every website that the local
-browser opens. A bug here becomes a stalled router, a hijacked address or traffic that someone
-else can read, on every node that runs the release. Nodes of different releases share one
-network, so what they send each other cannot change in place.
+dashboard and the API are reachable from local programs, from every website that the local
+browser opens and, if the config names some, from other routers. A bug here becomes a stalled
+router, a hijacked address or traffic that someone else can read, on every node that runs the
+release. Nodes of different releases share one network, so what they send each other cannot
+change in place.
 
 ## Layout
 
@@ -37,7 +38,7 @@ network, so what they send each other cannot change in place.
 | `state` | per-router sessions: signing, encryption and its key exchange (`session_encryption.go`), replay checks |
 | `storage` | persisted state: `JSONFileStorage`, `MemStorage` |
 | `tun` | the TUN device, through wireguard-go |
-| `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on the router's address |
+| `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on `fd00::b909`, and another one that serves the dashboard on the router's address to the routers in `system.dashboard_for` |
 | `api/httpapi`, `dashboard` | the local HTTP API with what guards it (`visit.go`, and `login.go` if the config asks for a login), and the dashboard, with its embedded templates |
 | `api/dns` | the `.myco` resolver, router advertisements, and the file in `/etc/resolver` that points macOS to the resolver |
 | `mgr` | managers, workers, tasks, events and alerts; a worker restarts after an error or a panic |

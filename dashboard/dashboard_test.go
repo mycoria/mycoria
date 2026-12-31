@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -19,6 +20,7 @@ import (
 	"github.com/mycoria/mycoria/mgr"
 	"github.com/mycoria/mycoria/router"
 	"github.com/mycoria/mycoria/state"
+	"github.com/mycoria/mycoria/testutil"
 )
 
 // TestNewGivesManager checks that New gives the dashboard a manager, so that
@@ -48,6 +50,51 @@ func TestNewGivesManager(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept", acceptHTML)
 	d.render(httptest.NewRecorder(), req, "missing", nil)
+}
+
+// brokenWriter is the writer of an answer whose connection is gone.
+type brokenWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, net.ErrClosed }
+
+// TestRenderLogs checks that the dashboard logs a page that it cannot render, but
+// not one that the client does not take: a program on the device of another
+// router, which need not be logged in, could else fill the disk. It changes the
+// default logger, so it does not run in parallel.
+func TestRenderLogs(t *testing.T) { //nolint:paralleltest // Changes the default logger.
+	logged := testutil.CaptureLog(t)
+	identity, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := &testInstance{config: config.MakeTestConfig(config.Store{}), identity: identity}
+	inst.api, err = httpapi.New(inst, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(inst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept", acceptHTML)
+	for _, tt := range []struct {
+		name   string
+		render func()
+		logged bool
+	}{
+		{"good", func() { d.loginPage(httptest.NewRecorder(), req, false) }, false},
+		{"connection gone", func() { d.loginPage(brokenWriter{httptest.NewRecorder()}, req, false) }, false},
+		{"no such template", func() { d.render(httptest.NewRecorder(), req, "missing", nil) }, true},
+	} {
+		logged.Reset()
+		tt.render()
+		if got := logged.Len() > 0; got != tt.logged {
+			t.Errorf("%s: logged %v, want %v: %s", tt.name, got, tt.logged, logged)
+		}
+	}
 }
 
 // TestOverviewShowsRouters checks that the overview page shows the round trip

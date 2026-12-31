@@ -11,6 +11,11 @@ const DefaultNetworkSize = 10_000
 // DefaultAPIAddress is the default local API address used by Mycoria.
 var DefaultAPIAddress = netip.MustParseAddr("fd00::b909")
 
+// RemoteDashboardPort is the TCP port of the router's address at which the
+// routers in system.dashboard_for open its dashboard. It is no port that a web
+// server commonly uses, so that it leaves those to the services of the host.
+const RemoteDashboardPort = 909
+
 // DefaultAPIDomains are the domains of DefaultAPIAddress: the DNS server
 // resolves them to it, and the HTTP API answers to them.
 var DefaultAPIDomains = []string{

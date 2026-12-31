@@ -368,6 +368,37 @@ system:
 **Everyone who can reach the address can then use the dashboard.** Websites are still kept out. It answers
 under IP addresses, `localhost`, and the router's own names; other names need the login.
 
+### From your other routers
+
+You can open the dashboard of a server from another device that runs Mycoria, such as your laptop. Name the
+laptop in the server's config, and restart the server's router:
+
+```yaml
+friends:
+    - name: laptop
+      ip: fd13:1234::1 # The laptop's Mycoria address.
+system:
+    dashboard_for: [laptop]
+```
+
+On the laptop, open `http://[<the server's Mycoria address>]:909`; `mycoria dashboard` on the server prints
+the link. It also works for a router without a network interface, such as a relay.
+
+- **Who gets in:** every user and program on the laptop. They can do the same as on the server itself. To ask
+  for a login too, set `dashboard_login: true`.
+- **Who does not:** other routers, the server's local network, and websites.
+- **Ping:** the laptop may also ping the server, whatever the server's `services` say. A router without a
+  network interface answers no pings.
+- **To use a name,** such as `http://home.myco:909`: add the server as the friend `home` on the laptop, and let
+  the server know its name with `resolve`:
+
+  ```yaml
+  resolve:
+      home.myco: fd13:5678::1 # The server's own Mycoria address.
+  ```
+
+- A service of the server cannot use TCP port 909 then.
+
 ## Container image
 
 `ghcr.io/mycoria/mycoria` runs on Linux. Which setup you need depends on what the router is for:
@@ -406,6 +437,8 @@ printf 'system:\n    disableTun: true\n' | sudo tee -a /srv/mycoria/config.yaml 
 docker run -d --name mycoria --restart unless-stopped -p 47369:47369 \
   -v /srv/mycoria:/var/lib/mycoria ghcr.io/mycoria/mycoria
 ```
+
+You can open its dashboard [from your other routers](#from-your-other-routers).
 
 </details>
 

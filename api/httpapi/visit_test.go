@@ -5,6 +5,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -239,7 +240,7 @@ func TestLoginOptIn(t *testing.T) {
 					t.Errorf("served without a login: %v, want %v (status %d)", served, !tt.login, rec.Code)
 				}
 			}
-			link, err := api.LoginURL()
+			link, err := api.LoginURL(URL(api.instance.Config(), netip.MustParseAddr(testRouterIP)))
 			if err != nil || strings.Contains(link, "code=") != tt.login {
 				t.Errorf("got the link %s and error %v, want one with a code: %v", link, err, tt.login)
 			}

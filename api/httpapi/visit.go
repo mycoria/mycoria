@@ -14,13 +14,14 @@ import (
 // Without the login, the API serves only the device that the router runs on: it
 // listens on an address that exists on that device alone, unless the config sets
 // another one and turns the login off, and hostAllowed refuses every name that a
-// website could point at it. A visit then keeps out the websites that the user
-// opens, whose requests come from the same device as the user's own: a browser
-// first gets a page without data, which sets a cookie and loads itself again, and
-// only then the page that it asked for. It sends the cookie with no request that
-// another website makes, and does not take it for what a website loads in the
-// background. A link from a website works, as the page that it opens makes the
-// second request itself.
+// website could point at it. The routers in system.dashboard_for reach a listener
+// of their own, whose hosts hostAllowed checks too, see API.ServeRemote. A visit
+// then keeps out the websites that the user opens, whose requests come from the
+// same device as the user's own: a browser first gets a page without data, which
+// sets a cookie and loads itself again, and only then the page that it asked for.
+// It sends the cookie with no request that another website makes, and does not
+// take it for what a website loads in the background. A link from a website works,
+// as the page that it opens makes the second request itself.
 //
 // To a browser, a page on another port of the same host is no other website.
 // handleRequest refuses its requests where the browser tells of the port. It
@@ -54,8 +55,8 @@ func newVisitToken() string {
 
 // visit reports whether the request is part of a visit or comes from a program.
 // If not, or if the browser should go on to the page itself, it answers the
-// request.
-func (api *API) visit(w http.ResponseWriter, r *http.Request) bool {
+// request; remote is whether that is of another router.
+func (api *API) visit(w http.ResponseWriter, r *http.Request, remote bool) bool {
 	query := r.URL.Query()
 	second := query.Has(visitName)
 	query.Del(visitName)
@@ -74,9 +75,13 @@ func (api *API) visit(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "Open the page again, and repeat the change: this request belongs to no visit of the dashboard.", http.StatusForbidden)
 	case !strings.Contains(r.Header.Get("Accept"), "text/html"):
 		// A program, or something that a website loads.
+		own := api.instance.Identity().IP
+		base, orRun := URL(api.instance.Config(), own), "\n\nor run `mycoria dashboard table`."
+		if remote {
+			base, orRun = RemoteURL(own), ""
+		}
 		http.Error(w, "This is for browsers. In a program, add the header "+ProgramHeader+": 1, such as with\n\n"+
-			"  curl -H '"+ProgramHeader+": 1' '"+URL(api.instance.Config())+"/table'\n\n"+
-			"or run `mycoria dashboard table`.", http.StatusForbidden)
+			"  curl -H '"+ProgramHeader+": 1' '"+base+"/table'"+orRun, http.StatusForbidden)
 	default:
 		api.startVisit(w, page, second)
 	}

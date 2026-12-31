@@ -20,7 +20,8 @@ without its secrets, close links and set `.myco` names. Without protection, that
 
 By default, only the device that runs the router can use the dashboard, and no website can.
 That takes no setting, password or click. Who needs more, access from elsewhere or protection
-from other programs on the device, turns on a login that takes one command.
+from other programs on the device, turns on a login that takes one command, or names the other
+routers that may open the dashboard.
 
 ## Two ways in
 
@@ -113,7 +114,42 @@ once, within 5 minutes.
 - A program that uses Mycoria as a library and sets no state directory gets a new key at each
   start, and a link from `API.LoginURL`.
 
-## In both cases
+## For other routers
+
+`system.dashboard_for` names the routers that may open the dashboard over Mycoria, such as the
+laptop of who runs a server: friends by name, or addresses. It is off by default.
+
+- **The address** is the router's own Mycoria address with TCP port 909. The router's own address
+  for the dashboard, `fd00::b909`, stays as it is, as every device has one of its own.
+- **Who gets in:** the inbound policy, which also guards the services, lets in only the routers
+  that the setting names. A router's address is derived from its key, and its packets are sealed,
+  so no other router can take its place. That proves the device, not the user: every user and
+  program on it gets in, as on the router's own device.
+- **No port of the host:** the router hands the packets to a network stack of its own, and sends
+  the answers itself. So the local network cannot reach the port, it does not get in the way of a
+  web server, and it works without a TUN device, as for a relay. That stack holds nothing else:
+  packets of other routers do not get into the one with the API and the DNS server of this
+  device.
+- **Ping:** the same routers may always ping this one, to see whether it is there. The device
+  answers, not that stack, so it needs the TUN device.
+- **A connection that a local program opens from port 909** to a router that the setting does not
+  name does not count: the policy lets that router answer it, but the answers go to the program,
+  never to the dashboard.
+- **The host name** must be the router's address, or a name that the config resolves to it, such as
+  `home.myco`. `router.myco` is not one: on the other device, it is that device's own router.
+- **At most 100 connections at a time** are served to other routers, and 100 more wait. Each may
+  send 64 KB that nobody has read, and requests of that size, and leave 256 KB of an answer
+  unacknowledged. A connection counts until it is gone, which can take 10 seconds more if the router
+  closes it before the other side does. So a program on one of their devices cannot use up the memory
+  of a small router. It can keep the other routers waiting, but not this device, whose own
+  connections do not count.
+- **What other routers cause is not logged** by default, or such a program could fill the disk.
+- **Websites** that are opened on the other device are kept out by the visit or the login, as on
+  this one.
+- **The login** is off here too if `dashboard_login` is not set, as the config already names who may
+  get in. `dashboard_login: true` asks for it everywhere, and so does `system.apiListen` alone.
+
+## In all cases
 
 - The API checks the visit or the login before every handler. Only the assets, such as the style
   sheet of the login page, work without. A handler added later is protected without doing
@@ -139,6 +175,9 @@ once, within 5 minutes.
   not, and gets the login of a browser that opens it. Deleting `dashboard-key` and restarting the
   router ends it. The same goes for `mycoria dashboard` after a change of the address: restart the
   router first, as the command only sees that a router runs, not where it listens.
+- With `system.dashboard_for`, so can every user and program on the devices that it names. Where such
+  a device does not ask Mycoria for `.myco` names, open the dashboard under the address: the next
+  limit also applies to names such as `home.myco`.
 - On a device that does not ask Mycoria for `.myco` names, such as Linux without the setup for
   them, the network's DNS server answers for `router.myco`. A hostile one can point the name first
   at a page of its own, then at the router, which cannot tell that page from its own. The login
@@ -158,6 +197,12 @@ once, within 5 minutes.
 - A reverse proxy must pass on the `Host` that the browser sent, with or without the port, or the
   router refuses changes, as their `Origin` is another one. It needs the login, as that is a name
   of its own.
+- On the device of another router, the browser sends the cookies to every port of this router's
+  address, and so also to services that it shares. A hacked one could use the login that way.
+- A program on the device of a router in `system.dashboard_for` can use all connections, and so
+  keep the others from opening the dashboard.
+- If a program of the device uses port 909 to connect to a router in `system.dashboard_for`, it gets
+  no answer: the dashboard gets it.
 - One browser cannot be logged out alone: deleting the key ends every login.
 - `mycoria dashboard` trusts the config, which says where the key is and where the login goes. If
   root runs it with the config of a user, that user can get the login of another router on the
@@ -185,3 +230,6 @@ once, within 5 minutes.
 4. **A code works under any host name**, and the command can print only the code, for scripts.
 5. **An explicit `dashboard_login: false` counts** with `system.apiListen` too: ignoring it would
    surprise who wrote it.
+6. **No login for the routers in `system.dashboard_for`** by default: a code needs SSH, and with
+   that, a tunnel does the same.
+7. **A fixed port for them,** 909, as port 80 is likely to be used by a service.

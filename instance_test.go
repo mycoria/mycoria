@@ -4,16 +4,20 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/config"
 	configstorage "github.com/mycoria/mycoria/config/storage"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/testutil"
 )
 
 // TestNewHints checks that a state file that does not load and an API
@@ -158,7 +162,7 @@ func TestNewDashboardKey(t *testing.T) {
 					t.Errorf("a login with the key in the file got status %d", rec.Code)
 				}
 			}
-			link, err := instance.API().LoginURL()
+			link, err := instance.API().LoginURL(httpapi.URL(instance.Config(), identity.IP))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,5 +170,71 @@ func TestNewDashboardKey(t *testing.T) {
 				t.Errorf("got the link %s, want one with a code: %v", link, tt.hasCode)
 			}
 		})
+	}
+}
+
+// TestNewDashboardForOthers checks that a router opens its dashboard to other
+// routers only if system.dashboard_for names some, also without a tun device, and
+// serves it to them there; and that this opens no port of the host, through which others could get in who the
+// setting does not name.
+func TestNewDashboardForOthers(t *testing.T) {
+	t.Parallel()
+
+	identity, _, err := m.GeneratePrivacyAddress(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	portOpen := func() bool {
+		dialer := net.Dialer{Timeout: time.Second}
+		conn, err := dialer.DialContext(t.Context(), "tcp", net.JoinHostPort("localhost", strconv.Itoa(config.RemoteDashboardPort)))
+		if err == nil {
+			_ = conn.Close() // Only a probe.
+		}
+		return err == nil
+	}
+	usedByOther := portOpen()
+	for _, names := range [][]string{nil, {}, {"fd1f::1"}} {
+		instance, err := New("test", config.MakeTestConfig(config.Store{
+			System: config.System{DisableTun: true, DashboardFor: names},
+		}), identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open := len(names) > 0
+		if (instance.DashboardStack() != nil) != open || (instance.API() != nil) != open {
+			t.Errorf("dashboard for %v: got a stack %v and an API %v, want both: %v",
+				names, instance.DashboardStack() != nil, instance.API() != nil, open)
+		}
+		if !open {
+			continue
+		}
+		err = instance.API().Start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The page that starts a visit, which only the server for them gives.
+		client := testutil.HTTPClient(t, netip.MustParseAddr("fd1f::1"), instance.Config().TunMTU(),
+			netip.AddrPortFrom(identity.IP, config.RemoteDashboardPort),
+			instance.DashboardStack().SubmitPacket, instance.DashboardStack().ReadPacket)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpapi.RemoteURL(identity.IP), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", "text/html")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("another router cannot open the dashboard: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("another router got status %d for the dashboard", resp.StatusCode)
+		}
+		if portOpen() && !usedByOther {
+			t.Error("the host has the port open")
+		}
+		err = instance.API().Stop()
+		if err != nil {
+			t.Error(err)
+		}
 	}
 }

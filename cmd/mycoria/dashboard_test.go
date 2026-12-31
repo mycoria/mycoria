@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,7 +29,19 @@ const (
 	testAPIListen = "127.0.0.1:8080"
 	// testDefaultLine is the line with the dashboard's default address.
 	testDefaultLine = "http://[fd00::b909]\n"
+	// testRemoteLine is the line with the address of the test router's dashboard
+	// for other routers.
+	testRemoteLine = "http://[fd1f::909]:909\n"
+	// testRemoteLogin starts the link that logs in there.
+	testRemoteLogin = "http://[fd1f::909]:909/login?code="
+	// testOtherIP is the address of a router in system.dashboard_for.
+	testOtherIP = "fd1f::1"
+	// testOnlyHere is part of the hint that no other device can open the dashboard.
+	testOnlyHere = "only on this device"
 )
+
+// testRouterIP is the address of the test router.
+var testRouterIP = netip.MustParseAddr("fd1f::909")
 
 // apiInstance is the instance of an API that only has a config.
 type apiInstance struct {
@@ -37,8 +50,10 @@ type apiInstance struct {
 
 func (i *apiInstance) Version() string        { return "test" }
 func (i *apiInstance) Config() *config.Config { return i.config }
-func (i *apiInstance) Identity() *m.Address   { return nil }
-func (i *apiInstance) State() *state.State    { return nil }
+func (i *apiInstance) Identity() *m.Address {
+	return &m.Address{IP: testRouterIP}
+}
+func (i *apiInstance) State() *state.State { return nil }
 
 // openConfig returns the config of a router that sets an address to listen on
 // and turns the login off.
@@ -110,7 +125,7 @@ func TestDashboardLogin(t *testing.T) {
 			t.Parallel()
 
 			out := new(bytes.Buffer)
-			err := printLogin(out, c, login, tt.codeOnly, tt.urlOnly)
+			err := printLogin(out, c, testRouterIP, login, tt.codeOnly, tt.urlOnly)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,22 +152,22 @@ func TestDashboardWithoutLogin(t *testing.T) {
 		t.Fatalf("no login needed, but got %v and error %v", login, err)
 	}
 	out := new(bytes.Buffer)
-	err = printLogin(out, off, nil, false, true)
+	err = printLogin(out, off, netip.Addr{}, nil, false, true)
 	if err != nil || out.String() != testDefaultLine {
 		t.Errorf("printed %q with error %v, want the URL of the dashboard", out, err)
 	}
 	out.Reset()
-	err = printLogin(out, off, nil, false, false)
+	err = printLogin(out, off, netip.Addr{}, nil, false, false)
 	if err != nil || !strings.HasPrefix(out.String(), testDefaultLine) || !strings.Contains(out.String(), "system.dashboard_login") {
 		t.Errorf("printed %q with error %v, want the URL and how to open it from elsewhere", out, err)
 	}
 	out.Reset()
-	err = printLogin(out, openConfig(testAPIListen), nil, false, false)
+	err = printLogin(out, openConfig(testAPIListen), netip.Addr{}, nil, false, false)
 	if err != nil || !strings.HasPrefix(out.String(), "http://"+testAPIListen+"\n") || !strings.Contains(out.String(), "Everyone who can reach") {
 		t.Errorf("printed %q with error %v, want the URL and who can use it", out, err)
 	}
 	out.Reset()
-	err = printLogin(out, off, nil, true, false)
+	err = printLogin(out, off, netip.Addr{}, nil, true, false)
 	if err == nil || out.Len() != 0 {
 		t.Errorf("printed the code %q with error %v, want only an error", out, err)
 	}
@@ -179,6 +194,7 @@ func TestDashboardWithoutLogin(t *testing.T) {
 		hint     string
 	}{
 		{"no dashboard", config.System{DisableTun: true}, t.TempDir(), "set system.apiListen"},
+		{"no dashboard, but it could be for others", config.System{DisableTun: true}, t.TempDir(), "system.dashboard_for"},
 		{"no key", config.System{DashboardLogin: new(true)}, t.TempDir(), "start the router first, or restart it"},
 		{"broken key", config.System{DashboardLogin: new(true)}, broken, "restart the router"},
 		{"router stopped", config.System{DashboardLogin: new(true)}, stopped, "no router runs"},
@@ -331,7 +347,7 @@ func TestDashboardPageWithoutLogin(t *testing.T) {
 		t.Fatalf("no login needed, but got %v and error %v", login, err)
 	}
 	out.Reset()
-	err = printPage(t.Context(), out, httpapi.URL(c), testPage, login)
+	err = printPage(t.Context(), out, httpapi.URL(c, netip.Addr{}), testPage, login)
 	if err != nil || out.String() != "Routing Table\n" {
 		t.Errorf("printed %q with error %v, want the page", out, err)
 	}
@@ -407,7 +423,7 @@ func TestDashboardUnknownConfig(t *testing.T) {
 			t.Errorf("printed %q without %q", out, want)
 		}
 	}
-	for _, claim := range []string{"only on this device", "set system.", "code"} {
+	for _, claim := range []string{testOnlyHere, "set system.", "code"} {
 		if strings.Contains(out.String(), claim) {
 			t.Errorf("printed %q, which claims %q", out, claim)
 		}
@@ -494,6 +510,22 @@ func TestAnnounceDashboard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Other routers open the dashboard too, or they alone.
+	shared := config.MakeTestConfig(config.Store{System: config.System{DashboardFor: []string{testOtherIP}}})
+	sharedAPI, err := httpapi.New(&apiInstance{config: shared}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedLogin := config.MakeTestConfig(config.Store{System: config.System{DashboardFor: []string{testOtherIP}, DashboardLogin: new(true)}})
+	sharedLoginAPI, err := httpapi.New(&apiInstance{config: sharedLogin}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := config.MakeTestConfig(config.Store{System: config.System{DisableTun: true, DashboardFor: []string{testOtherIP}}})
+	remoteAPI, err := httpapi.New(&apiInstance{config: remote}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tt := range []struct {
 		name     string
 		config   *config.Config
@@ -507,10 +539,15 @@ func TestAnnounceDashboard(t *testing.T) {
 		{"no login, log", open, openAPI, false, "", "http://[fd00::b909]"},
 		{"login turned off, terminal", listening, listeningAPI, true, "http://" + testAPIListen + "\nEveryone who can reach", ""},
 		{"login turned off, log", listening, listeningAPI, false, "", "Everyone who can reach"},
+		{"for other routers too, terminal", shared, sharedAPI, true, testDefaultLine + "The routers in system.dashboard_for open it at " + testRemoteLine, ""},
+		{"for other routers too, log", shared, sharedAPI, false, "", "http://[fd1f::909]:909"},
+		{"for other routers too, login, terminal", sharedLogin, sharedLoginAPI, true, "open it at " + testRemoteLogin, ""},
+		{"for other routers only, terminal", remote, remoteAPI, true, testRemoteLine + "Only the routers in system.dashboard_for", ""},
+		{"for other routers only, log", remote, remoteAPI, false, "", "http://[fd1f::909]:909"},
 		{"no dashboard", open, nil, true, "", ""},
 	} {
 		out, log := new(bytes.Buffer), new(bytes.Buffer)
-		announceDashboard(out, slog.New(slog.NewTextHandler(log, nil)), tt.config, tt.api, tt.terminal)
+		announceDashboard(out, slog.New(slog.NewTextHandler(log, nil)), tt.config, testRouterIP, tt.api, tt.terminal)
 		if !strings.Contains(out.String(), tt.out) || (tt.out == "") != (out.Len() == 0) {
 			t.Errorf("%s: printed %q, want %q", tt.name, out, tt.out)
 		}
@@ -520,5 +557,109 @@ func TestAnnounceDashboard(t *testing.T) {
 		if strings.Contains(log.String(), "code=") {
 			t.Errorf("%s: logged a link that logs in: %q", tt.name, log)
 		}
+	}
+}
+
+// TestDashboardForOtherRouters checks what `mycoria dashboard` prints for a
+// router whose dashboard other routers may open: where they do, also if the
+// command cannot read the router's identity; and if this device cannot open the
+// dashboard, a link that works for them, not one to an address of this device.
+// With a login, they get a link that logs in: this device's link would open the
+// dashboard of their own router.
+func TestDashboardForOtherRouters(t *testing.T) {
+	t.Parallel()
+
+	key := bytes.Repeat([]byte{1}, 32)
+	login, err := httpapi.NewLogin(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	system := func(disableTun bool, needsLogin *bool) config.System {
+		return config.System{DisableTun: disableTun, DashboardLogin: needsLogin, DashboardFor: []string{testOtherIP}}
+	}
+	for _, tt := range []struct {
+		name    string
+		system  config.System
+		own     netip.Addr
+		login   *httpapi.Login
+		urlOnly bool
+		want    []string
+		not     string
+	}{
+		{
+			name: "this device too", system: system(false, nil), own: testRouterIP,
+			want: []string{testDefaultLine, testRemoteLine}, not: testOnlyHere,
+		},
+		{
+			name: "this device too, unknown address", system: system(false, nil),
+			want: []string{testDefaultLine, "at port 909 of this router's address"}, not: "invalid",
+		},
+		{
+			name: "this device too, login", system: system(false, new(true)), own: testRouterIP, login: login,
+			want: []string{"Open http://[fd00::b909]/login?code=", "SSH tunnel", testRemoteLogin}, not: testRemoteLine,
+		},
+		{
+			name: "others only", system: system(true, nil), own: testRouterIP,
+			want: []string{testRemoteLine, "not this device"}, not: "b909",
+		},
+		{
+			name: "others only, login", system: system(true, new(true)), own: testRouterIP, login: login,
+			want: []string{"Open " + testRemoteLogin, "not this device"}, not: "SSH tunnel",
+		},
+		{
+			name: "others only, login, script", system: system(true, new(true)), own: testRouterIP, login: login, urlOnly: true,
+			want: []string{testRemoteLogin}, not: "Only",
+		},
+	} {
+		out := new(bytes.Buffer)
+		err := printLogin(out, config.MakeTestConfig(config.Store{System: tt.system}), tt.own, tt.login, false, tt.urlOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range tt.want {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%s: printed %q without %q", tt.name, out, want)
+			}
+		}
+		if strings.Contains(out.String(), tt.not) {
+			t.Errorf("%s: printed %q with %q", tt.name, out, tt.not)
+		}
+	}
+}
+
+// TestOwnAddress checks that `mycoria dashboard` finds the address at which
+// other routers open the dashboard, and reads the router's identity, which holds
+// its private key, only if they may.
+func TestOwnAddress(t *testing.T) {
+	t.Parallel()
+
+	id, _, err := m.GeneratePrivacyAddress(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := id.Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := paths{configDir: t.TempDir()}
+	suite, _ := m.SuiteOfKeyPairType(id.Type)
+	err = storage.WriteIdentity(storage.IdentityFile(p.configDir, suite), stored, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := config.MakeTestConfig(config.Store{System: config.System{DashboardFor: []string{testOtherIP}}})
+
+	own, err := ownAddress(shared, p, "")
+	if err != nil || own != id.IP {
+		t.Errorf("got the address %s and error %v, want %s", own, err, id.IP)
+	}
+	missing := paths{configDir: t.TempDir()}
+	own, err = ownAddress(shared, missing, "")
+	if err == nil || own.IsValid() {
+		t.Errorf("without an identity, got the address %s and error %v", own, err)
+	}
+	own, err = ownAddress(config.MakeTestConfig(config.Store{}), missing, "")
+	if err != nil || own.IsValid() {
+		t.Errorf("without other routers, got the address %s and error %v, want neither", own, err)
 	}
 }

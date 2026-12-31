@@ -121,7 +121,7 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to start mycoria: %w", err)
 	}
-	announceDashboard(os.Stdout, slog.Default(), c, myco.API(), isatty.IsTerminal(logOutput.Fd()))
+	announceDashboard(os.Stdout, slog.Default(), c, identity.IP, myco.API(), isatty.IsTerminal(logOutput.Fd()))
 
 	// Wait for signal.
 	signalCh := make(chan os.Signal, 1)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -21,8 +22,10 @@ type testInstance struct {
 
 func (i *testInstance) Version() string        { return "test" }
 func (i *testInstance) Config() *config.Config { return i.config }
-func (i *testInstance) Identity() *m.Address   { return nil }
-func (i *testInstance) State() *state.State    { return nil }
+func (i *testInstance) Identity() *m.Address {
+	return &m.Address{IP: netip.MustParseAddr(testRouterIP)}
+}
+func (i *testInstance) State() *state.State { return nil }
 
 const (
 	testAnswer = "secret" // The answer of the handler of newTestAPI.
@@ -32,6 +35,18 @@ const (
 
 	testLink   = "/open/test.myco/fd00::1/"
 	testListen = "127.0.0.1:8080"
+	// testRouterIP is the address of the test router.
+	testRouterIP = "fd1f::909"
+	// testOtherIP is the address of another router, in system.dashboard_for.
+	testOtherIP = "fd1f::1"
+	// testAPIDomain is a name that the config resolves to the API's own address,
+	// and testThirdDomain one that it resolves to a third router.
+	testAPIDomain   = "status.myco"
+	testThirdDomain = "printer.myco"
+	// testHomeDomain is a name that the config resolves to the test router.
+	testHomeDomain = "home.myco"
+	// testEvilOrigin is the origin of a website.
+	testEvilOrigin = "http://evil.example"
 )
 
 // requestCookie returns a cookie as a browser sends it.
@@ -73,8 +88,8 @@ func TestHostCheck(t *testing.T) {
 	t.Parallel()
 
 	resolve := map[string]string{
-		"status.myco":  config.DefaultAPIAddress.String(),
-		"printer.myco": "fd00::7",
+		testAPIDomain:   config.DefaultAPIAddress.String(),
+		testThirdDomain: "fd00::7",
 	}
 	newAPI := func(system config.System) *API {
 		api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{System: system, ResolveConfig: resolve})}, nil, nil)
@@ -98,7 +113,7 @@ func TestHostCheck(t *testing.T) {
 		{"router.myco:80", true, true},
 		{"Router.Myco", true, true},
 		{"open.myco", true, true},
-		{"status.myco", true, true}, // From resolve in the config.
+		{testAPIDomain, true, true}, // From resolve in the config.
 
 		{"127.0.0.1:8080", false, true},
 		{"[::1]:8080", false, true},
@@ -116,7 +131,7 @@ func TestHostCheck(t *testing.T) {
 		{"127.0.0.1.evil.example", false, false},
 		{"127.0.0.1.nip.io", false, false}, // Resolves to 127.0.0.1.
 		{"evil.myco", false, false},
-		{"printer.myco", false, false}, // Resolves to another router.
+		{testThirdDomain, false, false}, // Resolves to another router.
 		{"", false, false},
 	} {
 		for name, api := range map[string]*API{"byDefault": byDefault, "listening": listening} {
@@ -185,13 +200,13 @@ func TestCrossSiteRequests(t *testing.T) {
 		{name: "image on another port", host: tunnel, fetch: "same-site no-cors image", refused: true},
 		{name: "frame", host: tunnel, fetch: "cross-site navigate iframe", refused: true},
 		{name: "form", method: http.MethodPost, host: tunnel, fetch: "cross-site navigate document", refused: true},
-		{name: "script", host: tunnel, origin: "http://evil.example", fetch: "cross-site cors empty", refused: true},
+		{name: "script", host: tunnel, origin: testEvilOrigin, fetch: "cross-site cors empty", refused: true},
 		{name: "script on another port", host: tunnel, origin: otherPort, fetch: "same-site cors empty", refused: true},
 		{name: "script on another port in an old browser", host: tunnel, origin: otherPort, refused: true},
 		{name: "form on another port of an IP address", method: http.MethodPost, host: "192.0.2.1:8080", origin: "http://192.0.2.1:3000", refused: true},
 		{name: "script on localhost", host: router, origin: otherPort, refused: true},
 		{name: "script on [::1]", host: router, origin: "http://[::1]:3000", refused: true},
-		{name: "script without Sec-Fetch headers", host: router, origin: "http://evil.example", refused: true},
+		{name: "script without Sec-Fetch headers", host: router, origin: testEvilOrigin, refused: true},
 		{name: "preflight on localhost", method: http.MethodOptions, host: router, origin: otherPort, refused: true},
 		{name: "sandboxed page", method: http.MethodPost, host: router, origin: "null", refused: true},
 	} {

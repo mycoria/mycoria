@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -35,9 +36,10 @@ var (
 			"With a page, such as overview, discover, table, mappings or info, print that page as text instead.\n\n" +
 			"The dashboard needs a login if system.dashboard_login is true in the config, or if system.apiListen is set and system.dashboard_login is not: " +
 			"then print a URL and a code that log a browser in. " +
-			"The code works once, within 5 minutes, and under every name and address of the dashboard, such as http://localhost:8080 through an SSH tunnel. " +
-			"This needs access to the router's config and state directory: run it as the user who runs the router, or as root, " +
-			"and with the same --dir, --config-dir, --state-dir or --config flags.",
+			"The code works once, within 5 minutes, and under every name and address of the dashboard, such as http://localhost:8080 through an SSH tunnel.\n\n" +
+			"If system.dashboard_for names other routers, they can open the dashboard too, at the address that this command prints for them.\n\n" +
+			"The command needs access to the router's config and state directory: run it as the user who runs the router, or as root, " +
+			"and with the same --dir, --config-dir, --state-dir, --config or --identity flags.",
 		Example: "  mycoria dashboard\n" +
 			"  mycoria dashboard table\n" +
 			`  echo "http://localhost:8080/login?code=$(ssh server sudo /opt/mycoria/mycoria dashboard --code --dir /opt/mycoria)"`,
@@ -80,17 +82,23 @@ func dashboard(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	own, err := ownAddress(c, p, *identityFlag)
+	if err != nil && !c.DashboardOnDevice() {
+		return err // Else remoteHint does without the address.
+	}
 
 	switch {
 	case len(args) == 1 && (dashboardCodeOnly || dashboardURLOnly):
 		return errors.New("--code and --url print no page: drop them, or the page")
+	case len(args) == 1 && !c.DashboardOnDevice():
+		return fmt.Errorf("only the routers in system.dashboard_for can open the dashboard, at %s: to open it on this device too, set system.apiListen, such as to 127.0.0.1:8080", httpapi.RemoteURL(own))
 	case len(args) == 1:
-		err = printPage(cmd.Context(), os.Stdout, httpapi.URL(c), args[0], login)
+		err = printPage(cmd.Context(), os.Stdout, httpapi.URL(c, own), args[0], login)
 		return defaultPageError(err, known, p.configFile)
 	case !known:
 		return printDefault(os.Stdout, p.configFile)
 	default:
-		return printLogin(os.Stdout, c, login, dashboardCodeOnly, dashboardURLOnly)
+		return printLogin(os.Stdout, c, own, login, dashboardCodeOnly, dashboardURLOnly)
 	}
 }
 
@@ -115,7 +123,7 @@ func dashboardConfig(p paths, flags, script bool) (c *config.Config, known bool,
 func unknownConfig(configFile string, flags, script bool, loadErr error) (*config.Config, error) {
 	switch {
 	case errors.Is(loadErr, storage.ErrForeignKeyFile):
-		return nil, foreignConfigError(configFile)
+		return nil, foreignFileError("the config at " + configFile)
 	case script:
 		return nil, loadErr
 	}
@@ -132,13 +140,31 @@ func unknownConfig(configFile string, flags, script bool, loadErr error) (*confi
 	}
 }
 
-// foreignConfigError returns the error for the config at configFile that holds
-// the router's private key and belongs to another user, which only root can
-// read. It takes the place of the router's error, which only says to change the
-// file's owner: that locks out a router that the owner runs.
-func foreignConfigError(configFile string) error {
-	return fmt.Errorf("the config at %s belongs to another user: if that user runs the router, run this command as them, such as with sudo -u; "+
-		"if root runs it, change the file's owner to root, as the router refuses the file too", configFile)
+// foreignFileError returns the error for a file that holds the router's private
+// key and belongs to another user, which only root can read. It takes the place
+// of the router's error, which only says to change the file's owner: that locks
+// out a router that the owner runs.
+func foreignFileError(file string) error {
+	return fmt.Errorf("%s belongs to another user: if that user runs the router, run this command as them, such as with sudo -u; "+
+		"if root runs it, change the file's owner to root, as the router refuses the file too", file)
+}
+
+// ownAddress returns the address of the router with the config c, at which the
+// routers in system.dashboard_for open the dashboard, from its identity in p or,
+// if it is set, in identityFile. If there are none, it returns no address and
+// reads no private key.
+func ownAddress(c *config.Config, p paths, identityFile string) (netip.Addr, error) {
+	if len(c.DashboardFor) == 0 {
+		return netip.Addr{}, nil
+	}
+	identity, err := storage.LoadIdentity(c, p.configDir, identityFile)
+	switch {
+	case errors.Is(err, storage.ErrForeignKeyFile):
+		return netip.Addr{}, foreignFileError("the router's identity file")
+	case err != nil:
+		return netip.Addr{}, fmt.Errorf("find the address of the router, at which others open the dashboard, with the same --dir, --config-dir, --config and --identity flags as the router: %w", err)
+	}
+	return identity.IP, nil
 }
 
 // loadLogin returns the login of the router with the config c, whose state
@@ -147,8 +173,9 @@ func foreignConfigError(configFile string) error {
 // then, and would get the login.
 func loadLogin(c *config.Config, p paths) (*httpapi.Login, error) {
 	switch {
-	case c.System.DisableTun && !c.APIListen.IsValid():
-		return nil, errors.New("this router has no dashboard, as system.disableTun turns it off: set system.apiListen, such as to 127.0.0.1:8080")
+	case !c.DashboardOnDevice() && len(c.DashboardFor) == 0:
+		return nil, errors.New("this router has no dashboard, as system.disableTun turns it off: set system.apiListen, such as to 127.0.0.1:8080, " +
+			"or system.dashboard_for to the routers that may open it")
 	case !c.DashboardNeedsLogin():
 		return nil, nil //nolint:nilnil // No login is no error.
 	}
@@ -183,7 +210,7 @@ func loadLogin(c *config.Config, p paths) (*httpapi.Login, error) {
 func printDefault(out io.Writer, configFile string) error {
 	_, err := fmt.Fprintf(out, "%s\n\nThis is the default address, as the router's config could not be read at %s. "+
 		"If the dashboard does not open there, or asks for a login, run this command as the user who runs the router, or as root, "+
-		"with the router's --dir, --config-dir, --state-dir or --config flags.\n", httpapi.URL(&config.Config{}), configFile)
+		"with the router's --dir, --config-dir, --state-dir or --config flags.\n", httpapi.URL(&config.Config{}, netip.Addr{}), configFile)
 	return err
 }
 
@@ -198,10 +225,14 @@ func defaultPageError(err error, known bool, configFile string) error {
 		"run this command as the user who runs the router, or as root", err, configFile)
 }
 
-// printLogin prints how to open the dashboard of a router with the config c:
-// a URL, and with a login also a code, or only one of them for a script. Without
-// a login, it fails for a code.
-func printLogin(out io.Writer, c *config.Config, login *httpapi.Login, codeOnly, urlOnly bool) error {
+// printLogin prints how to open the dashboard of a router with the config c and
+// the address own, see ownAddress: a URL, and with a login also a code, or only
+// one of them for a script. Without a login, it fails for a code.
+func printLogin(out io.Writer, c *config.Config, own netip.Addr, login *httpapi.Login, codeOnly, urlOnly bool) error {
+	base, remote := httpapi.URL(c, own), ""
+	if own.IsValid() {
+		remote = httpapi.RemoteURL(own)
+	}
 	if login == nil {
 		if codeOnly {
 			return errors.New("the dashboard needs no code: to log in with one, such as through an SSH tunnel, set system.dashboard_login to true in the config and restart the router")
@@ -210,12 +241,14 @@ func printLogin(out io.Writer, c *config.Config, login *httpapi.Login, codeOnly,
 		switch {
 		case urlOnly:
 		case c.APIListen.IsValid():
-			hint = "\n" + openHint + "\n"
+			hint = "\n" + openHint + "\n" + remoteHint(c, remote)
+		case len(c.DashboardFor) > 0:
+			hint = "\n" + remoteHint(c, remote)
 		default:
 			hint = "\nIt opens only on this device. To open it from another one, such as through an SSH tunnel, " +
 				"set system.dashboard_login to true in the config and restart the router.\n"
 		}
-		_, err := fmt.Fprint(out, httpapi.URL(c)+"\n"+hint)
+		_, err := fmt.Fprint(out, base+"\n"+hint)
 		return err
 	}
 
@@ -223,7 +256,14 @@ func printLogin(out io.Writer, c *config.Config, login *httpapi.Login, codeOnly,
 	if err != nil {
 		return err
 	}
-	url := httpapi.LoginURL(c, code)
+	url := httpapi.LoginURL(base, code)
+	if remote != "" {
+		remote = httpapi.LoginURL(remote, code)
+	}
+	elsewhere := "under another address, such as through an SSH tunnel"
+	if !c.DashboardOnDevice() {
+		elsewhere = "there"
+	}
 	switch {
 	case codeOnly:
 		_, err = fmt.Fprintln(out, code)
@@ -231,10 +271,28 @@ func printLogin(out io.Writer, c *config.Config, login *httpapi.Login, codeOnly,
 		_, err = fmt.Fprintln(out, url)
 	default:
 		_, err = fmt.Fprintf(out, "Open %s\n\n"+
-			"Or open the dashboard under another address, such as through an SSH tunnel, and enter this code:\n%s\n\n"+
-			"The code works once, within %d minutes.\n", url, code, int(httpapi.LoginCodeLifetime.Minutes()))
+			"Or open the dashboard %s, and enter this code:\n%s\n\n"+
+			"The code works once, within %d minutes.\n%s", url, elsewhere, code, int(httpapi.LoginCodeLifetime.Minutes()), remoteHint(c, remote))
 	}
 	return err
+}
+
+// remoteHint tells which other routers can open the dashboard of a router with
+// the config c, and where, or nothing if none can. The URL for them, remote, is
+// empty if it is unknown. If the dashboard needs a login, it must log in: the
+// users of the other devices would else try the URL for this device, which opens
+// their own router there.
+func remoteHint(c *config.Config, remote string) string {
+	switch {
+	case len(c.DashboardFor) == 0:
+		return ""
+	case !c.DashboardOnDevice():
+		return "Only the routers in system.dashboard_for can open it, not this device.\n"
+	case remote == "":
+		return fmt.Sprintf("The routers in system.dashboard_for open it at port %d of this router's address.\n", config.RemoteDashboardPort)
+	default:
+		return "The routers in system.dashboard_for open it at " + remote + "\n"
+	}
 }
 
 // errNoAnswer is returned if nothing answers at the address of the dashboard.
@@ -304,28 +362,38 @@ func printPage(ctx context.Context, out io.Writer, url, page string, login *http
 	return nil
 }
 
-// announceDashboard tells the user who starts the router with the config c how
-// to open the dashboard of its API, if it has one: on out if that is a terminal,
-// else in the log. Only a terminal gets a URL that logs in, as others may read a
-// log.
-func announceDashboard(out io.Writer, log *slog.Logger, c *config.Config, api *httpapi.API, terminal bool) {
+// announceDashboard tells the user who starts the router with the config c and
+// the address own how to open the dashboard of its API, if it has one: on out if
+// that is a terminal, else in the log. Only a terminal gets a URL that logs in, as
+// others may read a log.
+func announceDashboard(out io.Writer, log *slog.Logger, c *config.Config, own netip.Addr, api *httpapi.API, terminal bool) {
 	switch {
 	case api == nil:
 		return
 	case !terminal && c.DashboardNeedsLogin():
-		log.Info("to open the dashboard, run `mycoria dashboard` with the same --dir, --config-dir, --state-dir or --config flags")
-		return
-	case !terminal && c.APIListen.IsValid():
-		log.Info(openHint, "url", httpapi.URL(c))
+		log.Info("to open the dashboard, run `mycoria dashboard` with the same --dir, --config-dir, --state-dir, --config or --identity flags")
 		return
 	case !terminal:
-		log.Info("the dashboard is open to this device", "url", httpapi.URL(c))
+		switch {
+		case c.APIListen.IsValid():
+			log.Info(openHint, "url", httpapi.URL(c, own))
+		case c.DashboardOnDevice():
+			log.Info("the dashboard is open to this device", "url", httpapi.URL(c, own))
+		}
+		if len(c.DashboardFor) > 0 {
+			log.Info("the dashboard is open to the routers in system.dashboard_for", "url", httpapi.RemoteURL(own))
+		}
 		return
 	}
 
-	url, err := api.LoginURL()
+	url, err := api.LoginURL(httpapi.URL(c, own))
 	if err != nil {
 		log.Error("failed to make a URL for the dashboard", "err", err)
+		return
+	}
+	remote, err := api.LoginURL(httpapi.RemoteURL(own))
+	if err != nil {
+		log.Error("failed to make a URL of the dashboard for other routers", "err", err)
 		return
 	}
 	hint := ""
@@ -335,5 +403,6 @@ func announceDashboard(out io.Writer, log *slog.Logger, c *config.Config, api *h
 	case c.APIListen.IsValid():
 		hint = openHint + "\n"
 	}
+	hint += remoteHint(c, remote)
 	_, _ = fmt.Fprintf(out, "\nOpen the dashboard: %s\n%s\n", url, hint) // CLI output.
 }

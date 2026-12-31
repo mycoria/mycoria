@@ -109,8 +109,8 @@ type sendICMP6Func func(to netip.Addr, icmpMsg icmp.Message) error
 
 // sendPacket sends a packet, from this router's address to another router's, if
 // the policy allows it, and answers its sender through sendICMP6 if it does not.
-// The packet is IPv6 with a header of at least 4 bytes in it. It does not keep the
-// packet.
+// The packet is of the TUN device or a stack of this router: IPv6 with a header
+// of at least 4 bytes in it. It does not keep the packet.
 func (r *Router) sendPacket(w *mgr.WorkerCtx, packetData []byte, sendICMP6 sendICMP6Func) {
 	// Parse important fields.
 	src := netip.AddrFrom16([16]byte(packetData[8:24]))

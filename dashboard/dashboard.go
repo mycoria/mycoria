@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"crypto/rand"
 	"embed"
 	"fmt"
@@ -259,17 +260,19 @@ func (d *Dashboard) renderStatus(w http.ResponseWriter, r *http.Request, templat
 	w.Header().Set("Content-Type", "text/"+contentType+"; charset=utf-8")
 	w.WriteHeader(status)
 
-	// Set content type and render.
+	// Render the page before writing it, to tell a broken template from a client that
+	// does not take the page.
+	var page bytes.Buffer
 	switch contentType {
 	case plain:
-		err = d.txtTemplates.ExecuteTemplate(w, templateName+".txt", renderData)
+		err = d.txtTemplates.ExecuteTemplate(&page, templateName+".txt", renderData)
 	case html:
 		fallthrough
 	default:
 		templateName += ".html"
 		tmpl, ok := d.htmlTemplates[templateName]
 		if ok {
-			err = tmpl.ExecuteTemplate(w, templateName, renderData)
+			err = tmpl.ExecuteTemplate(&page, templateName, renderData)
 		} else {
 			err = fmt.Errorf("template %q not found", templateName)
 		}
@@ -283,4 +286,9 @@ func (d *Dashboard) renderStatus(w http.ResponseWriter, r *http.Request, templat
 			"err", err,
 		)
 	}
+
+	// An error is one of the connection, which the client sees too. Do not log it: a
+	// program on the device of another router, which need not be logged in, could
+	// else fill the disk with requests whose answers it does not take.
+	_, _ = page.WriteTo(w)
 }

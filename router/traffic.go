@@ -6,6 +6,9 @@ import (
 	"net/netip"
 	"time"
 
+	"golang.org/x/net/icmp"
+
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/frame"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
@@ -71,8 +74,10 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 
 	// Check if handling is enabled. Reject only after the integrity check,
 	// so that the error names this router as the destination, as receivers
-	// require.
-	if !r.handleTraffic.Load() {
+	// require. The dashboard for other routers needs no TUN device.
+	forDashboard := r.instance.DashboardStack() != nil &&
+		protocol == 6 && dstPort == config.RemoteDashboardPort
+	if !r.handleTraffic.Load() && !forDashboard {
 		err := r.ErrorPing.SendRejected(src, dst, protocol, dstPort)
 		if err != nil {
 			return fmt.Errorf("send rejected ping: %w", err)
@@ -105,6 +110,20 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 
 	session.RecordTraffic(openedHere)
 
+	// Hand the packet to the dashboard's stack, if the policy lets the other
+	// router open connections to it. It does not check that of the packets of a
+	// connection opened here: if a local program uses the dashboard's port to
+	// connect to a router that is not in system.dashboard_for, that router could
+	// otherwise answer with a connection to the dashboard.
+	if forDashboard && !openedHere {
+		r.instance.DashboardStack().SubmitPacket(packetData) // It copies the packet.
+		f.ReturnToPool()
+		return nil
+	}
+	if r.instance.TunDevice() == nil {
+		return errors.New("no tun device for the packet")
+	}
+
 	// Hand frame to tun device.
 	select {
 	case r.instance.TunDevice().SendFrame <- f:
@@ -116,6 +135,22 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 		}
 	}
 	return nil
+}
+
+// handleDashboardStack sends the packets of the stack that serves the dashboard
+// to other routers.
+func (r *Router) handleDashboardStack(w *mgr.WorkerCtx) error {
+	// The stack gets no ICMPv6 errors: its segments are of the size that the other
+	// side asked for, and a connection that the other router refuses times out.
+	noICMP6 := func(netip.Addr, icmp.Message) error { return nil }
+
+	for {
+		packetData := r.instance.DashboardStack().ReadPacket(w.Ctx())
+		if packetData == nil {
+			return nil
+		}
+		r.sendPacket(w, packetData, noICMP6)
+	}
 }
 
 // answerMissingKeys answers a sealed frame of the router src, whose session

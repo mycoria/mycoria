@@ -15,6 +15,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 
 	"github.com/mycoria/crop"
+	"github.com/mycoria/mycoria/api/dns"
 	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/api/netstack"
 	"github.com/mycoria/mycoria/config"
@@ -319,21 +320,25 @@ type testInstance struct {
 	frameBuilder *frame.Builder
 	state        *state.State
 	tunDevice    *tun.Device
+	dashboard    *netstack.NetStack
 	peering      *peering.Peering
+	switchr      *switchr.Switch
 }
 
 var _ instance = &testInstance{}
 
-func (i *testInstance) Version() string              { return "v0.0.0" }
-func (i *testInstance) Config() *config.Config       { return i.config }
-func (i *testInstance) Identity() *m.Address         { return i.identity }
-func (i *testInstance) FrameBuilder() *frame.Builder { return i.frameBuilder }
-func (i *testInstance) State() *state.State          { return i.state }
-func (i *testInstance) NetStack() *netstack.NetStack { return nil }
-func (i *testInstance) API() *httpapi.API            { return nil }
-func (i *testInstance) TunDevice() *tun.Device       { return i.tunDevice }
-func (i *testInstance) Switch() *switchr.Switch      { return nil }
-func (i *testInstance) Peering() *peering.Peering    { return i.peering }
+func (i *testInstance) Version() string                    { return "v0.0.0" }
+func (i *testInstance) Config() *config.Config             { return i.config }
+func (i *testInstance) Identity() *m.Address               { return i.identity }
+func (i *testInstance) FrameBuilder() *frame.Builder       { return i.frameBuilder }
+func (i *testInstance) State() *state.State                { return i.state }
+func (i *testInstance) NetStack() *netstack.NetStack       { return nil }
+func (i *testInstance) DashboardStack() *netstack.NetStack { return i.dashboard }
+func (i *testInstance) DNS() *dns.Server                   { return nil }
+func (i *testInstance) API() *httpapi.API                  { return nil }
+func (i *testInstance) TunDevice() *tun.Device             { return i.tunDevice }
+func (i *testInstance) Switch() *switchr.Switch            { return i.switchr }
+func (i *testInstance) Peering() *peering.Peering          { return i.peering }
 
 // TestHelloFastResponse checks that a hello whose response arrives before
 // Send returns completes, as Send saves the hello's state before it sends the

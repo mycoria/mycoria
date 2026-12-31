@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -289,7 +290,7 @@ func TestLoginFlow(t *testing.T) {
 		return response{resp.StatusCode, resp.Header.Get("Location"), resp.Cookies()}
 	}
 
-	loginURL, err := api.LoginURL()
+	loginURL, err := api.LoginURL(URL(api.instance.Config(), netip.MustParseAddr(testRouterIP)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,21 +405,28 @@ func TestLoginReturns(t *testing.T) {
 }
 
 // TestURL checks that the URL of the dashboard is one that a browser on the
-// host can open, also if system.apiListen names every address.
+// host can open, also if system.apiListen names every address; and that of a
+// router whose host cannot open it, the one for other routers.
 func TestURL(t *testing.T) {
 	t.Parallel()
 
-	for listen, want := range map[string]string{
-		"":                "http://[fd00::b909]",
-		testListen:        "http://127.0.0.1:8080",
-		"0.0.0.0:8080":    "http://127.0.0.1:8080",
-		"[::]:8080":       "http://[::1]:8080",
-		"192.0.2.1:80":    "http://192.0.2.1:80",
-		"[2001:db8::1]:8": "http://[2001:db8::1]:8",
+	for _, tt := range []struct {
+		system config.System
+		want   string
+	}{
+		{config.System{}, "http://[fd00::b909]"},
+		{config.System{APIListen: testListen}, "http://" + testListen},
+		{config.System{APIListen: "0.0.0.0:8080"}, "http://" + testListen},
+		{config.System{APIListen: "[::]:8080"}, "http://[::1]:8080"},
+		{config.System{APIListen: "192.0.2.1:80"}, "http://192.0.2.1:80"},
+		{config.System{APIListen: "[2001:db8::1]:8"}, "http://[2001:db8::1]:8"},
+		{config.System{DashboardFor: []string{testOtherIP}}, "http://[fd00::b909]"},
+		{config.System{DisableTun: true, APIListen: testListen, DashboardFor: []string{testOtherIP}}, "http://" + testListen},
+		{config.System{DisableTun: true, DashboardFor: []string{testOtherIP}}, "http://[fd1f::909]:909"},
 	} {
-		got := URL(config.MakeTestConfig(config.Store{System: config.System{APIListen: listen}}))
-		if got != want {
-			t.Errorf("listening on %q: got %s, want %s", listen, got, want)
+		got := URL(config.MakeTestConfig(config.Store{System: tt.system}), netip.MustParseAddr(testRouterIP))
+		if got != tt.want {
+			t.Errorf("settings %+v: got %s, want %s", tt.system, got, tt.want)
 		}
 	}
 }

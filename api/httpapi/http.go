@@ -26,6 +26,10 @@ type API struct {
 
 	httpServer         *http.Server
 	httpServerListener net.Listener
+	// remoteServer serves the routers in system.dashboard_for, see ServeRemote; it
+	// is nil if there are none.
+	remoteServer         *http.Server
+	remoteServerListener net.Listener
 
 	handlers *http.ServeMux
 	// public holds the patterns of the handlers that need neither a visit nor a
@@ -45,6 +49,15 @@ type API struct {
 // dashboard. A code logs in on every other path too, see logIn.
 const loginPath = "/login"
 
+// remoteTimeout is how long another router may take to send a request, which is
+// longer than this device may, and to take the part of the answer that the listener
+// does not keep for it: a big page needs seconds over a slow link.
+const remoteTimeout = 10 * time.Second
+
+// maxRemoteRequest is how many bytes the header of a request of another router
+// may have, and its body, which a handler keeps in memory.
+const maxRemoteRequest = 64 << 10
+
 // instance is an interface subset of inst.Ance.
 type instance interface {
 	Version() string
@@ -53,7 +66,8 @@ type instance interface {
 	State() *state.State
 }
 
-// New returns a new HTTP API. If the config asks for a login, it uses a copy of
+// New returns a new HTTP API, which serves ln, or only other routers if that is
+// nil, see ServeRemote. If the config asks for a login, it uses a copy of
 // loginKey, see NewLogin; without one, it makes a key of its own, so that every
 // login ends with the API. All handlers must be registered before it starts.
 func New(instance instance, ln net.Listener, loginKey []byte) (*API, error) {
@@ -99,9 +113,37 @@ func (api *API) Manager() *mgr.Manager {
 	return api.mgr
 }
 
+// ServeRemote makes the API serve the routers in system.dashboard_for on ln, a
+// listener at this router's address that only they reach. A program on the device
+// of one of them, which need not be logged in, could open a connection from every
+// port and use up the memory of a small router, so ln must bound the connections
+// and what each of them keeps, also after the API closed them, as
+// netstack.NetStack.ListenTCPForRouters does. The API closes those that take
+// longer than remoteTimeout. Call it before Start.
+func (api *API) ServeRemote(ln net.Listener) {
+	api.remoteServerListener = ln
+	api.remoteServer = &http.Server{
+		Handler: http.MaxBytesHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			api.serve(w, r, true)
+		}), maxRemoteRequest),
+		ReadTimeout:    remoteTimeout,
+		WriteTimeout:   remoteTimeout,
+		MaxHeaderBytes: maxRemoteRequest,
+	}
+}
+
 // Start starts the API.
 func (api *API) Start() error {
-	api.mgr.Go("http server", api.httpServerWorker)
+	if api.httpServerListener != nil {
+		api.mgr.Go("http server", func(w *mgr.WorkerCtx) error {
+			return serveHTTP(w, api.httpServer, api.httpServerListener)
+		})
+	}
+	if api.remoteServer != nil {
+		api.mgr.Go("remote http server", func(w *mgr.WorkerCtx) error {
+			return serveHTTP(w, api.remoteServer, api.remoteServerListener)
+		})
+	}
 
 	return nil
 }
@@ -110,6 +152,12 @@ func (api *API) Start() error {
 func (api *API) Stop() error {
 	if err := api.httpServer.Close(); err != nil {
 		api.mgr.Error("failed to stop http server", "err", err)
+	}
+	if api.remoteServer != nil {
+		err := api.remoteServer.Close()
+		if err != nil {
+			api.mgr.Error("failed to stop remote http server", "err", err)
+		}
 	}
 	return nil
 }
@@ -140,46 +188,60 @@ func (api *API) SetLoginPage(page func(w http.ResponseWriter, r *http.Request, b
 	api.loginPage = page
 }
 
-// LoginURL returns a URL that logs a browser in to the dashboard, once and
-// within LoginCodeLifetime, or that of the dashboard if it needs no login.
-func (api *API) LoginURL() (string, error) {
-	c := api.instance.Config()
+// LoginURL returns a URL that logs a browser in to the dashboard at base, a URL
+// of URL or RemoteURL, once and within LoginCodeLifetime, or base if the dashboard
+// needs no login.
+func (api *API) LoginURL(base string) (string, error) {
 	if api.login == nil {
-		return URL(c), nil
+		return base, nil
 	}
 	code, err := api.login.NewCode()
 	if err != nil {
 		return "", err
 	}
-	return LoginURL(c, code), nil
+	return LoginURL(base, code), nil
 }
 
-func (api *API) httpServerWorker(w *mgr.WorkerCtx) error {
+func serveHTTP(w *mgr.WorkerCtx, server *http.Server, ln net.Listener) error {
 	// Configure server.
-	api.httpServer.ErrorLog = slog.NewLogLogger(w.Logger().Handler(), slog.LevelWarn)
+	server.ErrorLog = slog.NewLogLogger(w.Logger().Handler(), slog.LevelWarn)
 
 	// Start serving.
-	err := api.httpServer.Serve(api.httpServerListener)
+	err := server.Serve(ln)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
 }
 
-// ServeHTTP implements the HTTP server handler.
+// ServeHTTP implements the HTTP server handler, for requests of this device.
 func (api *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	api.serve(w, r, false)
+}
+
+// serve answers a request; remote is whether it is of another router, see
+// ServeRemote.
+func (api *API) serve(w http.ResponseWriter, r *http.Request, remote bool) {
 	_ = api.mgr.Do("request", func(wkr *mgr.WorkerCtx) error {
-		api.handleRequest(wkr, w, r)
+		api.handleRequest(wkr, w, r, remote)
 		return nil
 	})
 }
 
-func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http.Request) {
+func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http.Request, remote bool) {
 	// Set retrievable request context.
 	r = r.WithContext(wkr.AddToCtx(wkr.Ctx()))
 
 	// Capture status code for logging.
 	statusCodeWriter := NewStatusCodeWriter(w, r)
+
+	// By default, log what is refused or fails, but not for other routers: a program
+	// on one of their devices, which need not be logged in, could else fill the disk
+	// with the paths and hosts that it asks for. Only a panic is logged for them too.
+	refusedLevel := slog.LevelWarn
+	if remote {
+		refusedLevel = slog.LevelDebug
+	}
 
 	// Log request.
 	started := time.Now()
@@ -188,6 +250,7 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		if !logged {
 			logLevel := slog.LevelDebug
 			switch {
+			case remote:
 			case statusCodeWriter.Status >= 500:
 				logLevel = slog.LevelError
 			case statusCodeWriter.Status >= 400 &&
@@ -254,14 +317,10 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 	// Check the host before the origin, which is only compared with it. With
 	// the login, any host will do: a browser keeps the cookie for the name with
 	// which the user logged in, and sends it to no other.
-	if api.login == nil && !api.hostAllowed(r.Host) {
-		where := "http://router.myco or http://[fd00::b909] on the device that runs Mycoria"
-		if api.instance.Config().APIListen.IsValid() {
-			where = "the dashboard under its IP address, or as localhost"
-		}
-		http.Error(w, "Host Not Allowed: Open "+where+". To use another name or address, such as through an SSH tunnel, "+
-			"set system.dashboard_login to true in the config and restart Mycoria.", http.StatusForbidden)
-		wkr.Warn(
+	if api.login == nil && !api.hostAllowed(r.Host, remote) {
+		http.Error(w, "Host Not Allowed: "+api.hostHint(remote), http.StatusForbidden)
+		wkr.Log(
+			refusedLevel,
 			"request denied: host not allowed",
 			"host", r.Host,
 			"remote", r.RemoteAddr,
@@ -276,7 +335,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		// Check for omitted origin.
 		if origin == "null" {
 			http.Error(w, "Cross-Origin Request Denied: Origin Header Unset.", http.StatusForbidden)
-			wkr.Warn(
+			wkr.Log(
+				refusedLevel,
 				"request denied: origin header is omitted",
 				"remote", r.RemoteAddr,
 			)
@@ -288,7 +348,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		originURL, err := url.Parse(origin)
 		if err != nil {
 			http.Error(w, "Cross-Origin Request Denied: Invalid Origin.", http.StatusForbidden)
-			wkr.Warn(
+			wkr.Log(
+				refusedLevel,
 				"request denied: failed to parse origin header",
 				"err", err,
 				"remote", r.RemoteAddr,
@@ -309,7 +370,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		default:
 			// Origin and Host do NOT match!
 			http.Error(w, "Cross-Origin Request Denied.", http.StatusForbidden)
-			wkr.Warn(
+			wkr.Log(
+				refusedLevel,
 				"request denied: origin not allowed",
 				"origin", origin,
 				"host", r.Host,
@@ -324,7 +386,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 	}
 	if fromOtherSite(r) {
 		http.Error(w, "Cross-Origin Request Denied.", http.StatusForbidden)
-		wkr.Warn(
+		wkr.Log(
+			refusedLevel,
 			"request denied: made by a page of another site",
 			"host", r.Host,
 			"remote", r.RemoteAddr,
@@ -337,7 +400,7 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 	// request rather than compare paths, which the handlers may clean up first.
 	_, pattern := api.handlers.Handler(r)
 	_, public := api.public[pattern]
-	if !public && !api.admit(statusCodeWriter, r) {
+	if !public && !api.admit(statusCodeWriter, r, remote) {
 		return
 	}
 
@@ -364,10 +427,10 @@ func fromOtherSite(r *http.Request) bool {
 
 // admit reports whether the request may use every handler: it is logged in, or
 // part of a visit if the config asks for no login. If not, it answers the
-// request.
-func (api *API) admit(w http.ResponseWriter, r *http.Request) bool {
+// request; remote is whether that is of another router.
+func (api *API) admit(w http.ResponseWriter, r *http.Request, remote bool) bool {
 	if api.login == nil {
-		return api.visit(w, r)
+		return api.visit(w, r, remote)
 	}
 	return api.logIn(w, r)
 }
@@ -412,16 +475,42 @@ func (api *API) logIn(w http.ResponseWriter, r *http.Request) bool {
 // and every IP address are allowed too: a website can point neither at the
 // router. The address need not be the one that the API listens on, as with a
 // tunnel or a forwarded port.
-func (api *API) hostAllowed(host string) bool {
+//
+// If remote is set, the request is of another router. Then only this router's
+// address is allowed, and the names that the config resolves to it: on the other
+// device, the API's own address and domains are those of its own router.
+func (api *API) hostAllowed(host string, remote bool) bool {
 	c := api.instance.Config()
 	hostURL := url.URL{Host: host}
 	name := strings.ToLower(hostURL.Hostname()) // Without port and brackets.
 
 	ip, err := netip.ParseAddr(name)
+	if remote {
+		own := api.instance.Identity().IP
+		return ip == own || c.Resolve[name] == own
+	}
 	if err == nil {
 		return ip == config.DefaultAPIAddress || c.APIListen.IsValid()
 	}
 	return slices.Contains(config.DefaultAPIDomains, name) ||
 		c.Resolve[name] == config.DefaultAPIAddress ||
 		(name == "localhost" && c.APIListen.IsValid())
+}
+
+// hostHint returns what to do instead of opening the API under a host that it
+// refuses; for remote, see hostAllowed. With DNS rebinding, a website can read
+// it: it may tell only what that knows, such as the address that it points its
+// name at.
+func (api *API) hostHint(remote bool) string {
+	const useLogin = " To use another name or address, such as through an SSH tunnel, " +
+		"set system.dashboard_login to true in the config and restart Mycoria."
+	switch {
+	case remote:
+		own := api.instance.Identity().IP
+		return "Open " + RemoteURL(own) + ". To use a .myco name, add it to resolve in the config of that router, with its address " + own.String() + ", and restart Mycoria."
+	case api.instance.Config().APIListen.IsValid():
+		return "Open the dashboard under its IP address, or as localhost." + useLogin
+	default:
+		return "Open http://router.myco or http://[fd00::b909] on the device that runs Mycoria." + useLogin
+	}
 }

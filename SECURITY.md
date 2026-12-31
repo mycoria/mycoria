@@ -20,8 +20,8 @@ A way for another node, a peer, a local program or a website to break what Mycor
 - a node that is not the owner of an address gets traffic for it, or sends as it;
 - someone other than the two ends reads or changes the traffic of a session;
 - a remote node crashes, stalls or exhausts a router, or keeps it from routing;
-- the dashboard or the local API does something for a website, a remote node or, if the config turns the
-  login on, anyone who is not logged in.
+- the dashboard or the local API does something for a website, a remote node that the config does not let
+  in or, if the config turns the login on, anyone who is not logged in.
 
 A bug in a cryptographic primitive itself belongs to [CROP](https://github.com/mycoria/crop),
 which Mycoria uses for its cryptography; please report it there. If you are unsure, report it

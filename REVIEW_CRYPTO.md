@@ -145,9 +145,10 @@ and observers on the LAN or the path are all untrusted:
   timing of its link frames and what these carry in the clear: the header, with the receive
   rate and the ack, the sequence number and, for AES-256-GCM, the nonce. The relays of a frame
   see its header too.
-- **Local programs and websites** reach the dashboard and the API: a website's requests must
-  not read or change anything, nor may those of local programs if the config turns the login
-  on; and nothing changes state without the origin check and a request token.
+- **Local programs and websites** reach the dashboard and the API, and so do the programs on
+  the devices of the routers in `system.dashboard_for`: a website's requests must not read or
+  change anything, nor may those of programs if the config turns the login on; and nothing
+  changes state without the origin check and a request token.
 
 A router keeps its private key and session keys to itself. An attacker who can read the
 process's memory is out of scope: clearing keys only reduces how long they stay there.
@@ -481,7 +482,8 @@ trusted sources, not every one:
 
 - **peer**: another node or peer;
 - **storage**: the config, an identity file, the state file or the dashboard's key file;
-- **request**: an HTTP request to the dashboard, from a local program or any website;
+- **request**: an HTTP request to the dashboard, from a local program, any website or a
+  program on the device of a router in `system.dashboard_for`;
 - **local**: the router itself, such as its own keys, constants and what it generated.
 
 **Checked** names what the call site relies on and how it holds.

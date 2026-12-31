@@ -225,10 +225,14 @@ func (l *Login) proof(context string, payload []byte) ([]byte, error) {
 }
 
 // URL returns the URL of the dashboard and the API of a router with the config
-// c, without a slash at the end.
-func URL(c *config.Config) string {
+// c, without a slash at the end: the one for the router's device, or if that
+// cannot open it, see config.Config.DashboardOnDevice, the one for other routers,
+// for which own is the router's address.
+func URL(c *config.Config, own netip.Addr) string {
 	addr := c.APIListen
 	switch {
+	case !c.DashboardOnDevice():
+		return RemoteURL(own)
 	case !addr.IsValid():
 		return "http://[" + config.DefaultAPIAddress.String() + "]"
 	case addr.Addr().Is4() && addr.Addr().IsUnspecified():
@@ -239,8 +243,15 @@ func URL(c *config.Config) string {
 	return "http://" + addr.String()
 }
 
-// LoginURL returns the URL that logs a browser in with the code to the
-// dashboard of a router with the config c.
-func LoginURL(c *config.Config, code string) string {
-	return URL(c) + loginPath + "?" + CodeParam + "=" + code
+// RemoteURL returns the URL, without a slash at the end, at which the routers in
+// system.dashboard_for open the dashboard and the API of the router with the
+// address own.
+func RemoteURL(own netip.Addr) string {
+	return "http://" + netip.AddrPortFrom(own, config.RemoteDashboardPort).String()
+}
+
+// LoginURL returns the URL that logs a browser in with the code to the dashboard
+// at base, a URL of URL or RemoteURL.
+func LoginURL(base, code string) string {
+	return base + loginPath + "?" + CodeParam + "=" + code
 }
