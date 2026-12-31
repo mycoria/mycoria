@@ -10,16 +10,10 @@
   <div class="card-body p-0">
     
     <div class="card-text p-3 my-3">
-      <form action="/open" target="_blank" method="GET">
-        <div class="input-group">
-          <span class="input-group-text">Add: </span>
-          <input name="domain" type="text" class="form-control" placeholder="domain" aria-label="domain">
-          <span class="input-group-text">.myco</span>
-          <span class="input-group-text"><i class="bi bi-arrow-right-square-fill text-primary"></i></span>
-          <input  name="router" type="text" class="form-control" placeholder="router address" aria-label="router">
-          <button class="btn btn-primary" type="submit">Open</button>
-        </div>
-      </form>
+      {{ template "open-form.html" . }}
+      {{ if ne .Page.OpenBase "/open" }}
+      <p class="form-text mb-0">If <code>open.myco</code> does not work, <a href="/open">open the domain here</a>.</p>
+      {{ end }}
     </div>
 
     <table class="table table-hover mb-0">

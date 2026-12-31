@@ -124,7 +124,7 @@ func (l *Login) redeem(code string, now time.Time) (*http.Cookie, bool) {
 		Path:     "/",
 		Expires:  cookieEnd,
 		HttpOnly: true, // Scripts have no use for it.
-		// Links from websites to http://open.myco/open/... need the cookie;
+		// Links from websites to http://open.myco/... need the cookie;
 		// their forms and scripts do not get it.
 		SameSite: http.SameSiteLaxMode,
 	}, true

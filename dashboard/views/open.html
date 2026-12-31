@@ -1,0 +1,17 @@
+{{ template "plain.html" . }}
+
+{{ define "title" }}Mycoria Open Domain{{ end }}
+
+{{ define "content" }}
+<div class="container p-3 my-5" style="max-width: 50rem;">
+
+  <h1 class="mb-4">Open a Domain</h1>
+
+  <p>
+    Enter a <code>.myco</code> domain and the address of the router that has it. The router asks before it
+    adds the domain to yours.
+  </p>
+  {{ template "open-form.html" . }}
+
+</div>
+{{ end }}

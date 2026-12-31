@@ -47,9 +47,11 @@ func (d *Dashboard) mappingsPage(w http.ResponseWriter, r *http.Request) {
 	d.render(w, r, "mappings", struct {
 		*RequestToken
 		Mappings []storage.StoredMapping
+		OpenBase string
 	}{
 		RequestToken: rToken,
 		Mappings:     mappings,
+		OpenBase:     d.openBase(r),
 	})
 }
 
@@ -121,16 +123,94 @@ type openMappingData struct {
 	Warning string
 }
 
+const (
+	// openPath is the path of the page that opens a domain mapping, under every
+	// name and address of the dashboard but config.OpenDomain, where it is /.
+	openPath = "/open"
+	// openDomainURL is the URL of config.OpenDomain, without a slash at the end.
+	openDomainURL = "http://" + config.OpenDomain
+)
+
+// openBase returns the base of the links on the dashboard's pages that open a domain
+// mapping, for openLink, which is also the address of the form that asks for one:
+// open.myco if the browser can use it, else the same page of the dashboard under the
+// name or address of the request.
+//
+// Only a request under router.myco tells that the browser finds open.myco, and finds
+// this router there: not every device asks Mycoria for .myco names, and through a
+// tunnel or on the device of another router, open.myco is another router. It does
+// not find the dashboard there if the config sets another address for it. With the
+// login, router.myco stays as well, as the user would have to log in again under the
+// other name.
+func (d *Dashboard) openBase(r *http.Request) string {
+	c := d.instance.Config()
+	// The name is without a port, so that both are on the default one.
+	if r.Host == config.DashboardDomain && !c.DashboardNeedsLogin() && !c.APIListen.IsValid() {
+		return openDomainURL
+	}
+	return openPath
+}
+
+// serviceBase returns the base of the links that open the domains of services, as
+// openBase does; remote is whether the request is of another router. The browser
+// then looks the domains up with the router of its own device, so that one opens
+// them: here, a mapping would not help it.
+func (d *Dashboard) serviceBase(r *http.Request, remote bool) string {
+	if remote {
+		return openDomainURL
+	}
+	return d.openBase(r)
+}
+
+// openLink returns the link to the page that opens the domain for the router. base
+// is one of openBase or serviceBase, or the path of the page. It escapes both
+// values, as any website, and any router that advertises a service, can choose
+// them: with a value such as "../\evil.example", the browser would otherwise leave
+// the dashboard for a host that the value names.
+func openLink(base, domain, router string) string {
+	return base + "/" + url.PathEscape(domain) + "/" + url.PathEscape(router) + "/"
+}
+
+// openFormData is the data of the page that asks for a domain and its router.
+type openFormData struct {
+	OpenBase string // Where the form leads, under the name of the request, see mappingManualOpen.
+	URL      string // The same as a whole URL, for the page as text.
+}
+
 // mappingManualOpen sends the browser to the page that opens the mapping in the
-// query. It escapes both values, as any website can link here: with a value such
-// as "../\evil.example", the browser would otherwise leave the dashboard for a
-// host that the link names.
+// query, or shows the form that asks for one if the query has none. The form stays
+// under the name of the request, so that the page at /open works without open.myco.
 func (d *Dashboard) mappingManualOpen(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	http.Redirect(w, r,
-		"/open/"+url.PathEscape(query.Get("domain")+config.DefaultDotTLD)+"/"+url.PathEscape(query.Get("router"))+"/",
-		http.StatusTemporaryRedirect,
-	)
+	domain, router := query.Get("domain"), query.Get("router")
+	if domain == "" || router == "" {
+		data := openFormData{OpenBase: openPath, URL: "http://" + r.Host + openPath}
+		if r.Host == config.OpenDomain {
+			data = openFormData{OpenBase: openDomainURL, URL: openDomainURL}
+		}
+		d.render(w, r, "open", data)
+		return
+	}
+	// Stay under the name and on the path of the request: / or /open. The first
+	// segment that openLink adds is never empty, so that two slashes at the start
+	// cannot name a host.
+	page := openLink(strings.TrimSuffix(r.URL.Path, "/"), domain+config.DefaultDotTLD, router)
+	http.Redirect(w, r, page, http.StatusTemporaryRedirect) //nolint:gosec // A path, whose values openLink escaped.
+}
+
+// redirectToRoot sends the browser from openPath, or a link that starts with it, to
+// the same page without it, with the query. It builds the path from the values that
+// the pattern matched, as the start of the request's path can be escaped: to cut
+// that off could lead to the same path again, without an end.
+func redirectToRoot(w http.ResponseWriter, r *http.Request) {
+	page := "/"
+	domain := r.PathValue("domain")
+	if domain != "" {
+		rest := url.URL{Path: r.PathValue("path")}
+		page = openLink("", domain, r.PathValue("router")) + rest.EscapedPath()
+	}
+	query := url.URL{RawQuery: r.URL.RawQuery}
+	http.Redirect(w, r, page+query.String(), http.StatusTemporaryRedirect) //nolint:gosec // A path, whose values are escaped.
 }
 
 func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +276,7 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 		return
 	case dns.SourceMapping:
 		if routerIP == mappedRouter {
-			d.mappingOpenRedirect(w, r)
+			mappingOpenRedirect(w, r, data.MapDomainCleaned)
 			return
 		}
 		// Set already mapped router.
@@ -262,26 +342,15 @@ func (d *Dashboard) mappingOpenSet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Redirect.
-	d.mappingOpenRedirect(w, r)
+	mappingOpenRedirect(w, r, cleanedDomain)
 }
 
-func (d *Dashboard) mappingOpenRedirect(w http.ResponseWriter, r *http.Request) {
-	var url string
-
-	// TODO: Improve this.
-	parts := strings.SplitN(r.URL.Path, "/", 5)
-	switch len(parts) {
-	case 4:
-		url = "http://" + parts[2] + "/"
-	case 5:
-		url = "http://" + parts[2] + "/" + parts[4]
-	default:
-		http.Error(w, "Invalid URL.", http.StatusBadRequest)
-		return
-	}
-
-	// See Other makes the browser get the site, also after the form that saved the
-	// mapping: with Temporary Redirect, it would send the form there, with its request
-	// token.
-	http.Redirect(w, r, url, http.StatusSeeOther) //nolint:gosec // The callers checked that it is a .myco domain.
+// mappingOpenRedirect sends the browser to the domain that it opened, which must
+// be clean, see config.CleanDomain, so that it names no other host.
+//
+// See Other makes the browser get the site, also after the form that saved the
+// mapping: with Temporary Redirect, it would send the form there, with its request
+// token.
+func mappingOpenRedirect(w http.ResponseWriter, r *http.Request, domain string) {
+	http.Redirect(w, r, "http://"+domain+"/"+r.PathValue("path"), http.StatusSeeOther)
 }

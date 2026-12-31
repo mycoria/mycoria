@@ -53,7 +53,7 @@ A browser proves that the dashboard was opened itself, and not loaded by a websi
    for.
 
 A browser sends such a cookie with no request that another website makes. In the background, a
-website can neither get one nor use it. A link works, such as one to `http://open.myco/open/…`:
+website can neither get one nor use it. A link works, such as one to `http://open.myco/…`:
 the page that it opens makes the second request itself. A website that opens the dashboard so
 sees nothing of it.
 
@@ -83,7 +83,7 @@ once, within 5 minutes.
 - **Browser:** the link sets a cookie for 30 days, which also survives a restart of the router.
 - **Not logged in:** every page shows how to get a code, and a field to enter it. The browser
   then goes on to the page that it asked for, so that links from websites to
-  `http://open.myco/open/…` lead there.
+  `http://open.myco/…` lead there.
 - **SSH tunnel:** the code works under every name and address of the dashboard. Enter it at
   `http://localhost:8080`, or let a script build the link: `mycoria dashboard --code` prints
   only the code, and `--url` only the link.
@@ -167,8 +167,35 @@ laptop of who runs a server: friends by name, or addresses. It is off by default
 - **No answer is readable:** the router sends no `Access-Control-Allow-Origin`, and
   `Cross-Origin-Resource-Policy: same-origin` keeps others from embedding its images and
   scripts, by which a website could tell that Mycoria runs.
-- **Links work,** as `/open/` needs. They only show a page to the user, and change nothing: a
+- **Links work,** as `open.myco` needs. They only show a page to the user, and change nothing: a
   change needs a request token from the page.
+
+## Where domains open
+
+A page opens a `.myco` domain for a router, after it asked the user, and keeps it as a mapping.
+Websites link to it, and so do the dashboard's own pages: the form of the domains, and the services
+that other routers advertise.
+
+- **`open.myco` is that page, and nothing else:** `http://open.myco/` asks for a domain and a router,
+  and `http://open.myco/<domain>/<router>/` opens them. The rest of the dashboard is not there, only
+  what the page needs: its style and the login. A link to `http://open.myco/open/…`, as websites
+  have, leads to the same one without `/open`.
+- **Under every other name and address,** the page is at `/open`, also under `router.myco`. It works
+  without `open.myco`: its form stays there. The page of the domains links to it where its own form
+  leads to `open.myco`.
+- **The dashboard's own links lead to `open.myco`** if the page with the link was opened under
+  `router.myco`, without a port. Otherwise nothing tells that the browser finds `open.myco`, or
+  finds this router there: on Linux without the setup for the names, through a tunnel, or if the
+  config sets another address for the dashboard. They then stay under the same name or address, with
+  `/open`.
+- **With the login,** they stay on `router.myco` too, as `open.myco` needs a login of its own.
+- **On the dashboard of another router,** `open.myco` is the router of the device that shows the page.
+  The links of the services lead there, as that device looks the domain up. The form of the domains
+  stays on the router whose domains the page lists.
+- **A link leads nowhere else:** the domain and the router are escaped in every link, as a website or
+  a router that advertises a service chooses them. After the page saved a mapping, it sends the
+  browser to that domain only, with a new request, so that the site does not get the form with its
+  token.
 
 ## Known limits
 

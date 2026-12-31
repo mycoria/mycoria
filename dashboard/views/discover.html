@@ -25,7 +25,7 @@
           </p>
         </div>
         <div class="card-footer bg-body-tertiary d-flex justify-content-around">
-          <a target="_blank" href="/open/{{ .Domain }}/{{ $router.Address.IP }}/">Open Domain</a>
+          <a target="_blank" href="{{ $.Page.OpenLink .Domain $router.Address.IP }}">Open Domain</a>
           <a target="_blank" href="http://[{{ $router.Address.IP }}]/">Open IP</a>
         </div>
       </div>

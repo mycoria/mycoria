@@ -1,0 +1,4 @@
+Open a Domain
+
+Open this in a browser, with a .myco domain and the address of the router that has it:
+{{ .Page.URL }}/example.myco/fd1f::1/

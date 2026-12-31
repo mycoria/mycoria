@@ -10,6 +10,8 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/mycoria/mycoria/api/httpapi"
+	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/peering"
 	"github.com/mycoria/mycoria/router"
@@ -35,9 +37,22 @@ func (d *Dashboard) registerViews() {
 	api.HandleFunc("GET /routers", d.routersPage)
 	api.HandleFunc("POST /routers", d.routersManage)
 
-	api.HandleFunc("GET /open", d.mappingManualOpen)
-	api.HandleFunc("GET /open/{domain}/{router}/", d.mappingOpenPage)
-	api.HandleFunc("POST /open/{domain}/{router}/", d.mappingOpenSet)
+	// The page that opens a domain.
+	const mapping = "/{domain}/{router}/{path...}"
+	api.HandleFunc("GET "+openPath, d.mappingManualOpen)
+	api.HandleFunc("GET "+openPath+mapping, d.mappingOpenPage)
+	api.HandleFunc("POST "+openPath+mapping, d.mappingOpenSet)
+
+	// Under open.myco, it is at the root, and the only page. It has a mux of its own,
+	// as the pattern would conflict with the one of the assets.
+	open := http.NewServeMux()
+	open.HandleFunc("GET /{$}", d.mappingManualOpen)
+	open.HandleFunc("GET "+mapping, d.mappingOpenPage)
+	open.HandleFunc("POST "+mapping, d.mappingOpenSet)
+	// Links from before the page was at the root.
+	open.HandleFunc("GET "+openPath, redirectToRoot)
+	open.HandleFunc("GET "+openPath+mapping, redirectToRoot)
+	api.Handle(config.OpenDomain+"/", open)
 }
 
 // overviewData is the data of the overview page.
@@ -114,6 +129,17 @@ func (d *Dashboard) overviewManage(w http.ResponseWriter, r *http.Request) {
 	d.overviewPage(w, r)
 }
 
+// discoverData is the data of the page with the services of other routers.
+type discoverData struct {
+	Routers  []*storage.StoredRouter
+	openBase string // See Dashboard.serviceBase.
+}
+
+// OpenLink returns the link that opens the domain of a service for its router.
+func (data discoverData) OpenLink(domain string, router netip.Addr) string {
+	return openLink(data.openBase, domain, router.String())
+}
+
 func (d *Dashboard) discoverPage(w http.ResponseWriter, r *http.Request) {
 	ip := d.instance.Identity().IP
 	newerThan := time.Now().Add(-10 * time.Minute)
@@ -138,10 +164,9 @@ func (d *Dashboard) discoverPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	d.render(w, r, "discover", struct {
-		Routers []*storage.StoredRouter
-	}{
-		Routers: q.Result(),
+	d.render(w, r, "discover", discoverData{
+		Routers:  q.Result(),
+		openBase: d.serviceBase(r, httpapi.IsRemote(r)),
 	})
 }
 
