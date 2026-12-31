@@ -25,6 +25,7 @@ type Storage interface {
 	DatabaseModule
 	RouterStorage
 	DomainMappingStorage
+	MyRouterStorage
 }
 
 // DatabaseModule is an interface to a managed storage backend.
@@ -50,4 +51,16 @@ type DomainMappingStorage interface {
 	QueryMappings(search string) ([]StoredMapping, error)
 	SaveMapping(domain string, router netip.Addr) error
 	DeleteMapping(domain string) error
+}
+
+// MyRouterStorage keeps the other routers that the user saved. A change that
+// returns no error is kept, across restarts if the storage has a file.
+type MyRouterStorage interface {
+	// MyRouters returns the saved routers, sorted by name, then by address.
+	MyRouters() []MyRouter
+	// SaveMyRouter saves the router with the address under the name, which
+	// replaces the name that it had.
+	SaveMyRouter(address netip.Addr, name string) error
+	// DeleteMyRouter deletes the router with the address, if it is saved.
+	DeleteMyRouter(address netip.Addr) error
 }

@@ -55,6 +55,8 @@ func TestLoginPage(t *testing.T) {
 			{http.MethodGet, "/table", false},
 			{http.MethodGet, "/mappings", false},
 			{http.MethodPost, "/mappings", false},
+			{http.MethodGet, "/routers", false},
+			{http.MethodPost, "/routers", false},
 			{http.MethodGet, "/info", false},
 			{http.MethodGet, "/open/test.myco/fd00::1", false},
 			{http.MethodPost, "/open/test.myco/fd00::1", false},

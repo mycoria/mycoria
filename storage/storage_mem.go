@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"maps"
 	"net/netip"
 	"slices"
@@ -20,14 +21,18 @@ type MemStorage struct {
 
 	mappings     map[string]StoredMapping
 	mappingsLock sync.RWMutex
+
+	myRouters     map[netip.Addr]MyRouter
+	myRoutersLock sync.RWMutex
 }
 
 // NewMemStorage returns an empty storage.
 func NewMemStorage() *MemStorage {
 	return &MemStorage{
-		mgr:      mgr.New("memstorage"),
-		routers:  make(map[netip.Addr]*StoredRouter),
-		mappings: make(map[string]StoredMapping),
+		mgr:       mgr.New("memstorage"),
+		routers:   make(map[netip.Addr]*StoredRouter),
+		mappings:  make(map[string]StoredMapping),
+		myRouters: make(map[netip.Addr]MyRouter),
 	}
 }
 
@@ -121,5 +126,33 @@ func (s *MemStorage) DeleteMapping(domain string) error {
 
 	delete(s.mappings, domain)
 
+	return nil
+}
+
+// MyRouters returns the saved routers, sorted by name, then by address.
+func (s *MemStorage) MyRouters() []MyRouter {
+	s.myRoutersLock.RLock()
+	defer s.myRoutersLock.RUnlock()
+
+	return slices.SortedFunc(maps.Values(s.myRouters), func(a, b MyRouter) int {
+		return cmp.Or(strings.Compare(a.Name, b.Name), a.Address.Compare(b.Address))
+	})
+}
+
+// SaveMyRouter saves the router with the address under the name.
+func (s *MemStorage) SaveMyRouter(address netip.Addr, name string) error {
+	s.myRoutersLock.Lock()
+	defer s.myRoutersLock.Unlock()
+
+	s.myRouters[address] = MyRouter{Address: address, Name: name, Created: time.Now().UTC()}
+	return nil
+}
+
+// DeleteMyRouter deletes the router with the address, if it is saved.
+func (s *MemStorage) DeleteMyRouter(address netip.Addr) error {
+	s.myRoutersLock.Lock()
+	defer s.myRoutersLock.Unlock()
+
+	delete(s.myRouters, address)
 	return nil
 }

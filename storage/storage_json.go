@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
 )
 
@@ -24,16 +25,16 @@ const SavedFileName = "saved.json"
 // JSONFileStorage is a simple storage implementation using two json files in one
 // folder. The state file holds what the router learns by itself and can learn
 // again: it is read and replaced on start, and replaced when stopped. The file
-// SavedFileName holds what the user saves, such as domain mappings, which nothing
-// else can bring back: it is replaced with every change.
+// SavedFileName holds what the user saves, domain mappings and other routers, which
+// nothing else can bring back: it is replaced with every change.
 type JSONFileStorage struct {
 	MemStorage
 
 	filename      string
 	savedFilename string
 	// savedLock is held while the user's data changes, so that the changes reach
-	// the file one after the other. It is not mappingsLock, which would let
-	// lookups wait for the disk.
+	// the file one after the other. It is not the lock of the data itself, which
+	// would let lookups wait for the disk.
 	savedLock sync.Mutex
 }
 
@@ -53,7 +54,8 @@ type JSONStorageFormat struct {
 // release or one with a typo, stops the start: the next change would delete that
 // field.
 type JSONSavedFormat struct {
-	Mappings map[string]StoredMapping `json:"mappings,omitempty" yaml:"mappings,omitempty"`
+	Mappings  map[string]StoredMapping `json:"mappings,omitempty"   yaml:"mappings,omitempty"`
+	MyRouters map[netip.Addr]MyRouter  `json:"my_routers,omitempty" yaml:"my_routers,omitempty"`
 }
 
 // NewJSONFileStorage loads the state file at the given location and
@@ -99,10 +101,11 @@ func NewJSONFileStorage(filename string) (*JSONFileStorage, error) {
 		return nil, fmt.Errorf("read file %q: %w", s.filename, err)
 	}
 
-	s.mappings, err = loadSaved(s.savedFilename)
+	saved, err := loadSaved(s.savedFilename)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrSavedFile, err)
 	}
+	s.mappings, s.myRouters = saved.Mappings, saved.MyRouters
 
 	// Ensure maps are initialized.
 	if s.routers == nil {
@@ -111,12 +114,15 @@ func NewJSONFileStorage(filename string) (*JSONFileStorage, error) {
 	if s.mappings == nil {
 		s.mappings = make(map[string]StoredMapping)
 	}
+	if s.myRouters == nil {
+		s.myRouters = make(map[netip.Addr]MyRouter)
+	}
 
 	// Move the domain mappings of the state file to the other file. Only an older
 	// release writes them there, so if both files have a domain, the user went back
 	// to one and changed the mapping there last: that one counts.
 	if len(stored.Mappings) > 0 {
-		err = s.changeMappings(func(mappings map[string]StoredMapping) { maps.Copy(mappings, stored.Mappings) })
+		err = s.changeSaved(func(saved *JSONSavedFormat) { maps.Copy(saved.Mappings, stored.Mappings) })
 		if err != nil {
 			return nil, err
 		}
@@ -141,20 +147,20 @@ func NewJSONFileStorage(filename string) (*JSONFileStorage, error) {
 	return s, nil
 }
 
-// loadSaved returns the domain mappings in the file at path, or none if it does
-// not exist.
-func loadSaved(path string) (map[string]StoredMapping, error) {
+// loadSaved returns what the user saved in the file at path, or nothing if it
+// does not exist.
+func loadSaved(path string) (*JSONSavedFormat, error) {
+	saved := new(JSONSavedFormat)
 	data, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return nil, nil //nolint:nilnil // The user saved nothing yet.
+		return saved, nil // The user saved nothing yet.
 	case err != nil:
 		return nil, fmt.Errorf("read file: %w", err)
 	}
-	var saved JSONSavedFormat
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields() // See JSONSavedFormat.
-	err = dec.Decode(&saved)
+	err = dec.Decode(saved)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal json: %w", err)
 	}
@@ -163,7 +169,19 @@ func loadSaved(path string) (map[string]StoredMapping, error) {
 	if !errors.Is(err, io.EOF) {
 		return nil, errors.New("unmarshal json: more data after the end")
 	}
-	return saved.Mappings, checkMappings(saved.Mappings)
+	err = checkMappings(saved.Mappings)
+	if err != nil {
+		return nil, err
+	}
+	for address, router := range saved.MyRouters {
+		// The dashboard links to it, and must not lead out of the network.
+		if !m.RoutingAddressPrefix.Contains(address) {
+			return nil, fmt.Errorf("the address %q of my_routers is not a valid mycoria address", address)
+		}
+		router.Address = address
+		saved.MyRouters[address] = router
+	}
+	return saved, nil
 }
 
 // checkMappings checks the domain mappings of a file, which the user may have
@@ -207,8 +225,8 @@ func (s *JSONFileStorage) writeState() error {
 // SaveMapping saves a domain mapping, also to the file. If that fails, it returns
 // ErrNotWritable, and the storage keeps what it had. Safe for concurrent use.
 func (s *JSONFileStorage) SaveMapping(domain string, router netip.Addr) error {
-	return s.changeMappings(func(mappings map[string]StoredMapping) {
-		mappings[domain] = StoredMapping{
+	return s.changeSaved(func(saved *JSONSavedFormat) {
+		saved.Mappings[domain] = StoredMapping{
 			Domain:  domain,
 			Router:  router,
 			Created: time.Now().UTC(),
@@ -220,19 +238,36 @@ func (s *JSONFileStorage) SaveMapping(domain string, router netip.Addr) error {
 // returns ErrNotWritable, and the storage keeps what it had. Safe for concurrent
 // use.
 func (s *JSONFileStorage) DeleteMapping(domain string) error {
-	return s.changeMappings(func(mappings map[string]StoredMapping) { delete(mappings, domain) })
+	return s.changeSaved(func(saved *JSONSavedFormat) { delete(saved.Mappings, domain) })
 }
 
-// changeMappings applies change to a copy of the domain mappings, writes the
-// copy to the file, and only then uses it, so that the router never shows a
-// mapping that a restart would lose.
-func (s *JSONFileStorage) changeMappings(change func(mappings map[string]StoredMapping)) error {
+// SaveMyRouter saves the router with the address under the name, also to the
+// file. If that fails, it returns ErrNotWritable, and the storage keeps what it
+// had. Safe for concurrent use.
+func (s *JSONFileStorage) SaveMyRouter(address netip.Addr, name string) error {
+	return s.changeSaved(func(saved *JSONSavedFormat) {
+		saved.MyRouters[address] = MyRouter{Address: address, Name: name, Created: time.Now().UTC()}
+	})
+}
+
+// DeleteMyRouter deletes the router with the address, also from the file. If that
+// fails, it returns ErrNotWritable, and the storage keeps what it had. Safe for
+// concurrent use.
+func (s *JSONFileStorage) DeleteMyRouter(address netip.Addr) error {
+	return s.changeSaved(func(saved *JSONSavedFormat) { delete(saved.MyRouters, address) })
+}
+
+// changeSaved applies change to a copy of what the user saved, writes the copy to
+// the file, and only then uses it, so that the router never shows anything that a
+// restart would lose.
+func (s *JSONFileStorage) changeSaved(change func(saved *JSONSavedFormat)) error {
 	s.savedLock.Lock()
 	defer s.savedLock.Unlock()
 
-	mappings := maps.Clone(s.mappings) // Only this method replaces it.
-	change(mappings)
-	data, err := json.MarshalIndent(&JSONSavedFormat{Mappings: mappings}, "", "  ")
+	// Only this method replaces the maps, and nothing changes them.
+	saved := &JSONSavedFormat{Mappings: maps.Clone(s.mappings), MyRouters: maps.Clone(s.myRouters)}
+	change(saved)
+	data, err := json.MarshalIndent(saved, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal %s: %w", SavedFileName, err)
 	}
@@ -242,8 +277,11 @@ func (s *JSONFileStorage) changeMappings(change func(mappings map[string]StoredM
 	}
 
 	s.mappingsLock.Lock()
-	defer s.mappingsLock.Unlock()
-	s.mappings = mappings
+	s.mappings = saved.Mappings
+	s.mappingsLock.Unlock()
+	s.myRoutersLock.Lock()
+	s.myRouters = saved.MyRouters
+	s.myRoutersLock.Unlock()
 	return nil
 }
 

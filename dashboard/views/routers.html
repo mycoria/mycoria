@@ -1,0 +1,93 @@
+{{ template "base.html" . }}
+
+{{ define "title" }}My Mycoria Routers{{ end }}
+
+{{ define "content" }}
+<div class="card bg-body-tertiary border-0 text-body-emphasis m-3 overflow-hidden">
+  <div class="card-header bg-body-secondary text-body-emphasis">
+    <strong>My Routers</strong>
+  </div>
+  <div class="card-body p-0">
+
+    {{ if .Page.Saved }}
+    <table class="table table-hover mb-0">
+      <tbody>
+        {{ range .Page.Saved }}
+        <tr>
+          <th class="bg-body-tertiary">
+            <a href="{{ .URL }}/" target="_blank"
+              class="link-body-emphasis link-offset-3 link-underline-opacity-25 link-underline-opacity-100-hover">
+              {{ .Name | default "Unnamed" }}
+            </a>
+          </th>
+          <td class="bg-body-tertiary fw-light font-monospace">{{ .Address.StringExpanded }}</td>
+          <td class="bg-body-tertiary">{{ .Time.Format "02.01.06 15:04:05 MST" }}</td>
+          <td class="bg-body-tertiary">
+            <form action="" method="POST">
+              <input type="hidden" name="nonce" value="{{ $.Page.Nonce }}">
+              <input type="hidden" name="token" value="{{ $.Page.Token }}">
+              <input type="hidden" name="router" value="{{ .Address }}">
+              <input type="hidden" name="action" value="delete">
+              <button type="submit" class="btn p-2" style="margin: -0.5rem !important;" aria-label="Delete" title="Delete">
+                <i class="bi bi-trash3"></i>
+              </button>
+            </form>
+          </td>
+        </tr>
+        {{ end }}
+      </tbody>
+    </table>
+    {{ else }}
+    <div class="card-text p-3">
+      None saved yet. Open the dashboard of another router, then save it below.
+    </div>
+    {{ end }}
+
+  </div>
+</div>
+
+<div class="card bg-body-tertiary border-0 text-body-emphasis m-3 overflow-hidden">
+  <div class="card-header bg-body-secondary text-body-emphasis">
+    <strong>Recently Opened</strong>
+  </div>
+  <div class="card-body p-0">
+
+    <div class="card-text p-3">
+      The dashboards of other routers that this device opened since the router started.
+      Check the address before you save one: websites can open addresses too.
+    </div>
+
+    {{ if .Page.Opened }}
+    <table class="table table-hover mb-0">
+      <tbody>
+        {{ range .Page.Opened }}
+        <tr>
+          <td class="bg-body-tertiary fw-light font-monospace align-middle">
+            <a href="{{ .URL }}/" target="_blank"
+              class="link-body-emphasis link-offset-3 link-underline-opacity-25 link-underline-opacity-100-hover">
+              {{ .Address.StringExpanded }}
+            </a>
+          </td>
+          <td class="bg-body-tertiary align-middle">{{ .Time.Format "02.01.06 15:04:05 MST" }}</td>
+          <td class="bg-body-tertiary">
+            <form action="" method="POST">
+              <input type="hidden" name="nonce" value="{{ $.Page.Nonce }}">
+              <input type="hidden" name="token" value="{{ $.Page.Token }}">
+              <input type="hidden" name="router" value="{{ .Address }}">
+              <input type="hidden" name="action" value="save">
+              <div class="input-group">
+                <input name="name" type="text" class="form-control" placeholder="name" aria-label="name"
+                  maxlength="{{ $.Page.MaxName }}" value="{{ .Name }}">
+                <button class="btn btn-primary" type="submit">Save</button>
+              </div>
+            </form>
+          </td>
+        </tr>
+        {{ end }}
+      </tbody>
+    </table>
+    {{ end }}
+
+  </div>
+</div>
+{{ end }}

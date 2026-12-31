@@ -6,4 +6,4 @@ runs it or as root, and with the same --dir or similar options as Mycoria, run
 
   mycoria dashboard           to log a browser in
   mycoria dashboard overview  to print a page as text: overview, discover,
-                              table, mappings or info
+                              table, mappings, routers or info

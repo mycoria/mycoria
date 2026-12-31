@@ -29,18 +29,27 @@ const (
 	acceptText = "text/plain"
 )
 
+// actionSave and actionDelete are the actions of the forms that change what the
+// user saved.
+const (
+	actionSave   = "save"
+	actionDelete = "delete"
+)
+
 // testVersion is the version of a testInstance: a text that a page has only if it
 // shows the version.
 const testVersion = "v0.0.0-test"
 
 // testInstance is an instance with only a config, an identity, unless it
 // stands for one with system.disableTun, a DNS server, for the tests that
-// change mappings, a storage, and, for the tests that call New, the HTTP API.
+// change what the user saved, a storage and a router, and, for the tests that
+// call New, the HTTP API.
 type testInstance struct {
 	config   *config.Config
 	identity *m.Address
 	dns      *dns.Server
 	store    storage.Storage
+	router   *router.Router
 	api      *httpapi.API
 }
 
@@ -52,7 +61,7 @@ func (i *testInstance) State() *state.State       { return nil }
 func (i *testInstance) API() *httpapi.API         { return i.api }
 func (i *testInstance) DNS() *dns.Server          { return i.dns }
 func (i *testInstance) TunDevice() *tun.Device    { return nil }
-func (i *testInstance) Router() *router.Router    { return nil }
+func (i *testInstance) Router() *router.Router    { return i.router }
 func (i *testInstance) Peering() *peering.Peering { return nil }
 
 // TestMappingOpenPageErrors checks that the page that opens a domain mapping
@@ -293,7 +302,7 @@ func TestMappingChangeFails(t *testing.T) {
 		return post(d.mappingOpenSet, url.Values{}, "create domain mapping", domain, routerIP)
 	}
 	remove := func() *httptest.ResponseRecorder {
-		return post(d.mappingsManage, url.Values{"domain": {domain}, "action": {"delete"}}, "manage domain mapping")
+		return post(d.mappingsManage, url.Values{"domain": {domain}, "action": {actionDelete}}, "manage domain mapping")
 	}
 
 	if rec := save(); rec.Code != http.StatusTemporaryRedirect {
@@ -306,7 +315,7 @@ func TestMappingChangeFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, change := range map[string]func() *httptest.ResponseRecorder{"save": save, "delete": remove} {
+	for name, change := range map[string]func() *httptest.ResponseRecorder{actionSave: save, actionDelete: remove} {
 		rec := change()
 		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "Failed to "+name) {
 			t.Errorf("%s: got status %d with %q, want an error", name, rec.Code, rec.Body)

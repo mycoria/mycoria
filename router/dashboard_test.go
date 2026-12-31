@@ -136,6 +136,9 @@ func httpClientOf(t *testing.T, r *Router, address netip.AddrPort) *http.Client 
 // and the names that the config resolves to it: the whole answer gets through,
 // also one that takes many packets. A website that points its own name at the
 // router gets nothing, and neither does a router that the setting does not name.
+// The router that opened the dashboard notes that, for its user to save this one;
+// the others do not: neither one that got no answer, nor this one, which only
+// answered.
 func TestDashboardForOtherRouters(t *testing.T) {
 	t.Parallel()
 
@@ -205,6 +208,16 @@ func TestDashboardForOtherRouters(t *testing.T) {
 	if err == nil {
 		_ = resp.Body.Close()
 		t.Errorf("a router that the config does not name got status %d", resp.StatusCode)
+	}
+
+	opened := laptop.OpenedDashboards()
+	if len(opened) != 1 || opened[0].Router != serverIP || time.Since(opened[0].LastSeen) > time.Minute {
+		t.Errorf("the laptop opened the dashboards %v, want that of %s", opened, serverIP)
+	}
+	for name, r := range map[string]*Router{"server": server, "stranger": stranger} {
+		if opened := r.OpenedDashboards(); len(opened) != 0 {
+			t.Errorf("the %s opened the dashboards %v, want none", name, opened)
+		}
 	}
 }
 

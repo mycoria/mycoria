@@ -33,7 +33,7 @@ var (
 		Use:   "dashboard [page]",
 		Short: "Show how to open the dashboard of the router that runs on this host, or print one of its pages",
 		Long: "Print the URL of the dashboard of the router that runs on this host. " +
-			"With a page, such as overview, discover, table, mappings or info, print that page as text instead.\n\n" +
+			"With a page, such as overview, discover, table, mappings, routers or info, print that page as text instead.\n\n" +
 			"The dashboard needs a login if system.dashboard_login is true in the config, or if system.apiListen is set and system.dashboard_login is not: " +
 			"then print a URL and a code that log a browser in. " +
 			"The code works once, within 5 minutes, and under every name and address of the dashboard, such as http://localhost:8080 through an SSH tunnel.\n\n" +
@@ -348,7 +348,7 @@ func printPage(ctx context.Context, out io.Writer, url, page string, login *http
 		}
 		return fmt.Errorf("get page %s: the router refused the login: use the same --dir, --config-dir, --state-dir or --config flags as the router, and restart it if its config or state directory changed", page)
 	default:
-		return fmt.Errorf("get page %s: %s: use overview, discover, table, mappings or info", page, cleanLogText(resp.Status))
+		return fmt.Errorf("get page %s: %s: use overview, discover, table, mappings, routers or info", page, cleanLogText(resp.Status))
 	}
 
 	// Pages hold text from other routers, such as the descriptions of their

@@ -1,0 +1,10 @@
+My Routers
+
+{{ range .Page.Saved -}}
+{{ .URL }} {{ .Name }}
+{{ end }}
+Recently Opened
+
+{{ range .Page.Opened -}}
+{{ .URL }} {{ .Name }}
+{{ end }}

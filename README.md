@@ -309,11 +309,12 @@ same dashboard, and also works where `.myco` names do not, as on Linux
 It needs no login: it answers only on this device and under its own names, and refuses what other websites
 ask of it. Other users and programs on the device can use it too.
 
-The `.myco` names that you add in the dashboard are kept in `saved.json` in the state directory, which is
-`~/.mycoria` or the one of `--dir`. Include it in your backups. To keep the state on another disk, move or
-link the whole directory, not single files in it.
+The `.myco` names and the routers that you save in the dashboard are kept in `saved.json` in the state
+directory, which is `~/.mycoria` or the one of `--dir`. Include it in your backups. To keep the state on
+another disk, move or link the whole directory, not single files in it.
 
-`mycoria dashboard table` prints a page as text: `overview`, `discover`, `table`, `mappings` or `info`.
+`mycoria dashboard table` prints a page as text: `overview`, `discover`, `table`, `mappings`,
+`routers` or `info`.
 
 ### With a login
 
@@ -391,6 +392,8 @@ the link. It also works for a router without a network interface, such as a rela
 - **Who gets in:** every user and program on the laptop. They can do the same as on the server itself. To ask
   for a login too, set `dashboard_login: true`.
 - **Who does not:** other routers, the server's local network, and websites.
+- **To find it again:** the page **My Routers** in the laptop's own dashboard lists the dashboards that the
+  laptop opened since its router started. Save one to keep it there, with a name of your choice.
 - **Ping:** the laptop may also ping the server, whatever the server's `services` say. A router without a
   network interface answers no pings.
 - **To use a name,** such as `http://home.myco:909`: add the server as the friend `home` on the laptop, and let

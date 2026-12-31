@@ -32,6 +32,9 @@ func (d *Dashboard) registerViews() {
 	api.HandleFunc("GET /mappings", d.mappingsPage)
 	api.HandleFunc("POST /mappings", d.mappingsManage)
 
+	api.HandleFunc("GET /routers", d.routersPage)
+	api.HandleFunc("POST /routers", d.routersManage)
+
 	api.HandleFunc("GET /open", d.mappingManualOpen)
 	api.HandleFunc("GET /open/{domain}/{router}/", d.mappingOpenPage)
 	api.HandleFunc("POST /open/{domain}/{router}/", d.mappingOpenSet)

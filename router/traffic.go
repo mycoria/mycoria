@@ -109,6 +109,11 @@ func (r *Router) handleIncomingTraffic(w *mgr.WorkerCtx, f frame.Frame) error {
 	}
 
 	session.RecordTraffic(openedHere)
+	// Note the dashboards of other routers that answer a local program, so that the
+	// user can save them.
+	if openedHere && protocol == 6 && srcPort == config.RemoteDashboardPort {
+		r.openedDashboards.record(src, time.Now())
+	}
 
 	// Hand the packet to the dashboard's stack, if the policy lets the other
 	// router open connections to it. It does not check that of the packets of a

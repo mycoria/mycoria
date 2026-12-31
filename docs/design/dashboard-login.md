@@ -130,6 +130,10 @@ laptop of who runs a server: friends by name, or addresses. It is off by default
   web server, and it works without a TUN device, as for a relay. That stack holds nothing else:
   packets of other routers do not get into the one with the API and the DNS server of this
   device.
+- **My Routers:** a page of the other device's own dashboard lists the routers that its programs
+  got an answer from at port 909 since the start, the latest 20. It keeps one only if the user
+  saves it: a website can make the browser open any address, so a false dashboard could stay in
+  the list otherwise.
 - **Ping:** the same routers may always ping this one, to see whether it is there. The device
   answers, not that stack, so it needs the TUN device.
 - **A connection that a local program opens from port 909** to a router that the setting does not

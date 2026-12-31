@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -147,6 +148,79 @@ func checkMapped(t *testing.T, s *JSONFileStorage, want map[string]string) {
 	}
 }
 
+// checkMyRouters checks that the user's routers in the storage are those in want,
+// each as its name and address, in this order.
+func checkMyRouters(t *testing.T, s Storage, want ...string) {
+	t.Helper()
+
+	got := make([]string, 0, len(want))
+	for _, router := range s.MyRouters() {
+		got = append(got, router.Name+" "+router.Address.String())
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got the routers %q, want %q", got, want)
+	}
+}
+
+// TestMyRouters checks that both storages keep the routers that the user saved,
+// sorted by name; and that those in the file outlive a crash of the router, a
+// change that does not reach the file, and changes of the domain mappings, which
+// share the file. The steps run in order on one storage.
+func TestMyRouters(t *testing.T) {
+	t.Parallel()
+
+	file := testFiles(t, oldState, "")
+	saved := filepath.Join(filepath.Dir(file), SavedFileName)
+	for name, s := range map[string]Storage{"memory": NewMemStorage(), "file": load(t, file)} {
+		checkMyRouters(t, s)
+		err := errors.Join(
+			s.SaveMyRouter(netip.MustParseAddr("fd1f::1"), "work"),
+			s.SaveMyRouter(netip.MustParseAddr("fd1f::2"), "home"),
+			s.SaveMyRouter(netip.MustParseAddr("fd1f::4"), ""),
+			s.SaveMyRouter(netip.MustParseAddr("fd1f::3"), ""),
+			s.SaveMyRouter(netip.MustParseAddr("fd1f::1"), "attic"),
+			s.DeleteMyRouter(netip.MustParseAddr("fd1f::4")),
+			s.SaveMapping("new.myco", netip.MustParseAddr(addr1)),
+			s.DeleteMapping("moved.myco"),
+		)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		checkMyRouters(t, s, " fd1f::3", "attic fd1f::1", "home fd1f::2")
+	}
+
+	s := load(t, file)
+	checkMyRouters(t, s, " fd1f::3", "attic fd1f::1", "home fd1f::2")
+	checkMapped(t, s, map[string]string{"new.myco": addr1, otherDomain: addr3})
+
+	err := errors.Join(os.Remove(saved), os.MkdirAll(filepath.Join(saved, "x"), 0o700))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		s.SaveMyRouter(netip.MustParseAddr("fd1f::5"), "new"),
+		s.DeleteMyRouter(netip.MustParseAddr("fd1f::1")),
+	} {
+		if !errors.Is(err, ErrSavedFile) || !errors.Is(err, ErrNotWritable) {
+			t.Errorf("got error %v, want one that wraps ErrSavedFile and ErrNotWritable", err)
+		}
+	}
+	checkMyRouters(t, s, " fd1f::3", "attic fd1f::1", "home fd1f::2")
+}
+
+// TestForeignMyRouters checks that a file with a router outside of the network
+// stops the start, as the dashboard would link to it.
+func TestForeignMyRouters(t *testing.T) {
+	t.Parallel()
+
+	for _, address := range []string{"", "2001:db8::1", "192.0.2.1", "fd1f::1%eth0", "evil.example"} {
+		_, err := NewJSONFileStorage(testFiles(t, "", `{"my_routers": {"`+address+`": {"name": "home"}}}`))
+		if !errors.Is(err, ErrSavedFile) {
+			t.Errorf("%q: got error %v, want one that wraps ErrSavedFile", address, err)
+		}
+	}
+}
+
 // TestSavedFormat pins the format of saved.json, which holds what nothing else
 // can bring back: a router must load the file of every release since the first
 // one that wrote it.
@@ -160,12 +234,19 @@ func TestSavedFormat(t *testing.T) {
       "router": "fd00::1",
       "created": "2026-01-02T03:04:05.000000006Z"
     }
+  },
+  "my_routers": {
+    "fd1f::1": {
+      "name": "home",
+      "created": "2026-01-02T03:04:05Z"
+    }
   }
 }
 `
 	file := testFiles(t, "", saved)
 	s := load(t, file)
 	checkMapped(t, s, map[string]string{"test.myco": addr1})
+	checkMyRouters(t, s, "home fd1f::1")
 
 	// Written again, it is the same.
 	err := s.DeleteMapping("missing.myco")
@@ -426,7 +507,8 @@ func TestUnknownSavedFields(t *testing.T) {
 
 	for saved, want := range map[string]string{
 		`{"mapping": {}}`: "mapping",
-		`{"mappings": {"a.myco": {"router": "fd00::1", "note": "x"}}}`: "note",
+		`{"my_routers": {"fd1f::1": {"name": "home", "color": "red"}}}`: "color",
+		`{"mappings": {"a.myco": {"router": "fd00::1", "note": "x"}}}`:  "note",
 		`{} {"mappings": {}}`: "more data",
 		`{} x`:                "more data",
 	} {
@@ -529,7 +611,7 @@ func TestFilesReplaced(t *testing.T) {
 	t.Parallel()
 
 	const mode = 0o640
-	file := testFiles(t, oldState, `{"mappings": {"a.myco": {"router": "fd00::1"}}}`)
+	file := testFiles(t, oldState, `{"my_routers": {"fd1f::1": {"name": "home"}}}`)
 	dir := filepath.Dir(file)
 	err := os.Chmod(file, mode)
 	if err != nil {
@@ -607,8 +689,20 @@ func TestMappingsConcurrently(t *testing.T) {
 				t.Errorf("%s: %s", domain, err)
 			}
 		})
+		wg.Go(func() {
+			err := s.SaveMyRouter(netip.MustParseAddr(fmt.Sprintf("fd1f::%d", i)), domain)
+			if err != nil {
+				t.Error(err)
+			}
+			if len(s.MyRouters()) == 0 {
+				t.Error("no router is saved")
+			}
+		})
 	}
 	wg.Wait()
+	if saved := len(load(t, file).MyRouters()); saved != len(want) {
+		t.Errorf("the file has %d routers, want %d", saved, len(want))
+	}
 	checkMapped(t, load(t, file), want)
 
 	var saved JSONSavedFormat

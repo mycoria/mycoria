@@ -46,6 +46,9 @@ type Router struct {
 	// deniedConns holds the recent inbound connections that the policy
 	// denied, which get no entry in connStates.
 	deniedConns deniedConns
+	// openedDashboards holds the dashboards of other routers that the programs
+	// on this device opened.
+	openedDashboards openedDashboards
 
 	HelloPing      *HelloPingHandler
 	PingPong       *PingPongHandler
