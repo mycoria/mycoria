@@ -167,6 +167,10 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 	hdr.Set("X-Frame-Options", "deny")
 	hdr.Set("X-XSS-Protection", "1; mode=block")
 	hdr.Set("X-DNS-Prefetch-Control", "off")
+	// Browsers then keep what a page of another origin embeds, such as an image
+	// or a script, from it. Without an Access-Control-Allow-Origin header, they
+	// do so for what its scripts request too. Links still work.
+	hdr.Set("Cross-Origin-Resource-Policy", "same-origin")
 
 	// Add CSP Header.
 	hdr.Set(
@@ -209,9 +213,9 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		case originURL.Host == r.Host:
 			// Origin (with port) matches Host.
 		case hostname == r.Host:
-			// Origin (without port) matches Host.
-		case hostname == "localhost", hostname == "::1":
-			// Localhost
+			// Origin (without port) matches Host, as behind a proxy that leaves
+			// the port out. A page on another port of the host gets here too,
+			// but cannot read the answer, nor a request token in it.
 		default:
 			// Origin and Host do NOT match!
 			http.Error(w, "Cross-Origin Request Denied.", http.StatusForbidden)
@@ -227,28 +231,34 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 			// Note: If the Host header has a port, and the Origin does not, requests
 			// will also end up here, as we cannot properly check for equality.
 		}
-
-		// Add Cross-Site Headers now as we need them in any case now.
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Methods", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Expose-Headers", "*")
-		w.Header().Set("Access-Control-Max-Age", "60")
-		w.Header().Add("Vary", "Origin")
-
-		// If there's a Access-Control-Request-Method header this is a preflight check.
-		// In that case, we will just check if the preflighMethod is allowed and then return
-		// success here.
-		if r.Method == http.MethodOptions {
-			if r.Header.Get("Access-Control-Request-Method") != "" {
-				statusCodeWriter.WriteHeader(http.StatusOK)
-				logged = true // Do not log preflight checks.
-				return
-			}
-		}
+	}
+	if fromOtherSite(r) {
+		http.Error(w, "Cross-Origin Request Denied.", http.StatusForbidden)
+		wkr.Warn(
+			"request denied: made by a page of another site",
+			"host", r.Host,
+			"remote", r.RemoteAddr,
+		)
+		logged = true
+		return
 	}
 
 	// Handle with registered handler.
 	api.handlers.ServeHTTP(statusCodeWriter, r)
+}
+
+// fromOtherSite reports whether the browser says that a page of another origin
+// made the request, other than by a link: links must work, such as those to
+// /open/, and a page learns nothing from the answer to one. Browsers only say so
+// to hosts that they trust, which are localhost and those with HTTPS. For the
+// others, Cross-Origin-Resource-Policy keeps what a page loads from it.
+func fromOtherSite(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none": // None is the user, as with a bookmark.
+		return false
+	default:
+		return r.Method != http.MethodGet ||
+			r.Header.Get("Sec-Fetch-Mode") != "navigate" ||
+			r.Header.Get("Sec-Fetch-Dest") != "document"
+	}
 }
