@@ -3,6 +3,7 @@ package dashboard
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -121,6 +122,41 @@ func TestMappingOpenPageErrors(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestMappingManualOpen checks that a link to /open leads to the page of the
+// mapping, and never to another host, whatever values it has: any website can
+// link there, and could otherwise use the dashboard's address to lead the user
+// to a page that asks for a login code.
+func TestMappingManualOpen(t *testing.T) {
+	t.Parallel()
+
+	const router = "fd00::1"
+	for _, tt := range []struct {
+		name   string
+		domain string
+		router string
+		want   string
+	}{
+		{"mapping", "test", router, "/open/test.myco/fd00::1/"},
+		{"backslash host", `../\evil.example/x`, "y", "/open/..%2F%5Cevil.example%2Fx.myco/y/"},
+		{"slash host", "..//evil.example/x", "y", "/open/..%2F%2Fevil.example%2Fx.myco/y/"},
+		{"host in the router", "x", `../../\evil.example`, "/open/x.myco/..%2F..%2F%5Cevil.example/"},
+		{"query", "x?a=b#c", "y", "/open/x%3Fa=b%23c.myco/y/"},
+		{"parent directories", "x", "..", "/open/"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			query := url.Values{"domain": {tt.domain}, "router": {tt.router}}
+			rec := httptest.NewRecorder()
+			new(Dashboard).mappingManualOpen(rec, httptest.NewRequest(http.MethodGet, "/open?"+query.Encode(), nil))
+			got := rec.Header().Get("Location")
+			if got != tt.want {
+				t.Errorf("leads to %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
