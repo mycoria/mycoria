@@ -146,7 +146,9 @@ For other processors, see [Install](#install). To check the file first, see
 [Verifying a download](#verifying-a-download).
 
 **2. Ping one device from the other.** `config generate` printed the address of each device. The dashboard
-at `http://[fd00::b909]` shows it too, with your connections. On macOS, use `ping6` instead of `ping`.
+shows it too, with your connections: open `http://router.myco` in a browser on the device, or
+`http://[fd00::b909]` if the name does not work, see [Dashboard](#dashboard). On macOS, use `ping6` instead
+of `ping`.
 
 ```sh
 ping <address of the other device>
@@ -297,6 +299,23 @@ Go records the highest version tag of the commit in the binaries. If a release c
 release, delete the release's tag in your clone to build the release candidate.
 
 </details>
+
+## Dashboard
+
+Open `http://router.myco` in a browser on the device that runs the router. `http://[fd00::b909]` is the
+same dashboard, and also works where `.myco` names do not, as on Linux
+[without some setup](https://mycoria.org/install/#dns-on-linux).
+
+It needs no login: it answers only on this device and under its own names, and refuses what other websites
+ask of it. Other users and programs on the device can use it too.
+
+### At another address
+
+`system.apiListen`, such as `127.0.0.1:8080`, serves the dashboard there, and no longer at
+`http://router.myco`.
+
+**Everyone who can reach the address can then use the dashboard.** Websites are still kept out. It answers
+under IP addresses, `localhost`, and the router's own names.
 
 ## Container image
 

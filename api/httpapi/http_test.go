@@ -22,11 +22,129 @@ func (i *testInstance) Config() *config.Config { return i.config }
 func (i *testInstance) Identity() *m.Address   { return nil }
 func (i *testInstance) State() *state.State    { return nil }
 
+const (
+	testAnswer = "secret" // The answer of the handler of newTestAPI.
+	// testEvilHost is the name of a website.
+	testEvilHost = "evil.example"
+
+	testLink   = "/open/test.myco/fd00::1/"
+	testListen = "127.0.0.1:8080"
+)
+
+// requestCookie returns a cookie as a browser sends it.
+func requestCookie(name, value string) *http.Cookie {
+	return &http.Cookie{Name: name, Value: value} //nolint:gosec // Set-Cookie attributes; a request has none.
+}
+
+// openSystem returns the settings of a router that sets an address to listen on.
+func openSystem() config.System {
+	return config.System{APIListen: testListen}
+}
+
+// newTestAPI returns an API with a handler for / that answers with secret.
+func newTestAPI(t *testing.T, system config.System) *API {
+	t.Helper()
+
+	api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{System: system})}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(testAnswer)) })
+	return api
+}
+
+// TestHostCheck checks that the API serves a request only if its Host header is
+// the API's own address or a name that a website cannot point at the API: with
+// DNS rebinding, a website's own name resolves to the API, so that the browser
+// takes the API for the website and lets it read the dashboard and its request
+// tokens. The origin check does not stop that, as the origin and the host are
+// then the same. Nor may the host be localhost, whose cookies the browser also
+// sends to other services, unless the config sets an address to listen on.
+func TestHostCheck(t *testing.T) {
+	t.Parallel()
+
+	resolve := map[string]string{
+		"status.myco":  config.DefaultAPIAddress.String(),
+		"printer.myco": "fd00::7",
+	}
+	newAPI := func(system config.System) *API {
+		api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{System: system, ResolveConfig: resolve})}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		return api
+	}
+	byDefault := newAPI(config.System{})
+	listening := newAPI(openSystem())
+
+	for _, tt := range []struct {
+		host      string
+		byDefault bool
+		listening bool // With an address to listen on.
+	}{
+		{"[fd00::b909]", true, true},
+		{"[fd00::b909]:80", true, true},
+		{"router.myco", true, true},
+		{"router.myco:80", true, true},
+		{"Router.Myco", true, true},
+		{"open.myco", true, true},
+		{"status.myco", true, true}, // From resolve in the config.
+
+		{"127.0.0.1:8080", false, true},
+		{"[::1]:8080", false, true},
+		{"localhost:8080", false, true}, // Such as through an SSH tunnel.
+		{"LOCALHOST", false, true},
+		{"192.0.2.1", false, true},
+		{"[fd00::7]", false, true},
+
+		{testEvilHost, false, false},
+		{"evil.example:80", false, false},
+		{"evil.router.myco", false, false},
+		{"router.myco.evil.example", false, false},
+		{"localhost.evil.example", false, false},
+		{"evil.localhost", false, false},
+		{"127.0.0.1.evil.example", false, false},
+		{"127.0.0.1.nip.io", false, false}, // Resolves to 127.0.0.1.
+		{"evil.myco", false, false},
+		{"printer.myco", false, false}, // Resolves to another router.
+		{"", false, false},
+	} {
+		for name, api := range map[string]*API{"byDefault": byDefault, "listening": listening} {
+			t.Run(name+", host "+tt.host, func(t *testing.T) {
+				t.Parallel()
+
+				want := http.StatusForbidden
+				if (api == byDefault && tt.byDefault) || (api == listening && tt.listening) {
+					want = http.StatusOK
+				}
+				for _, origin := range []string{"", "http://" + tt.host} {
+					req := httptest.NewRequest(http.MethodPost, "/", nil)
+					req.Host = tt.host
+					req.Header.Set(ProgramHeader, "1")
+					if origin != "" && tt.host != "" {
+						req.Header.Set("Origin", origin)
+					}
+					rec := httptest.NewRecorder()
+					api.ServeHTTP(rec, req)
+					if rec.Code != want {
+						t.Errorf("origin %q: got status %d, want %d", origin, rec.Code, want)
+					}
+					if got := rec.Header().Get("Access-Control-Allow-Origin"); want != http.StatusOK && got != "" {
+						t.Errorf("origin %q: refused request allows the origin %q", origin, got)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestCrossSiteRequests checks that the API refuses what a page of another
 // origin requests where the browser tells of it, also a page on another port of
-// the same host; that links from other sites work, as those to /open/ need; and
-// that no answer lets a page of another origin read it, or embed it, which the
-// browser enforces where it does not tell.
+// the same host, with whose requests the browser sends the cookie of the visit;
+// that links from other sites work, as those to /open/ need; and that no answer
+// lets a page of another origin read it, or embed it, which the browser enforces
+// where it does not tell.
 func TestCrossSiteRequests(t *testing.T) {
 	t.Parallel()
 
@@ -71,12 +189,10 @@ func TestCrossSiteRequests(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{})}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			api.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+			// The user has opened the dashboard, and the browser sends the cookie.
+			api := newTestAPI(t, openSystem())
 			req := httptest.NewRequest(cmp.Or(tt.method, http.MethodGet), "http://"+tt.host+"/", nil)
+			req.AddCookie(requestCookie(visitName, api.visitToken))
 			if tt.origin != "" {
 				req.Header.Set("Origin", tt.origin)
 			}

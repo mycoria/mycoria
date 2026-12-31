@@ -12,6 +12,9 @@ in `/opt/mycoria`, which must be private, see [Install](../README.md#install):
     systemctl start mycoria
     journalctl -fu mycoria
 
+Open the [dashboard](../README.md#dashboard) at `http://router.myco`, or at `http://[fd00::b909]` if the
+name does not work.
+
 # macOS System Service
 
 Run Mycoria as a launchd service, which starts with your Mac, before anyone logs
@@ -26,6 +29,9 @@ On a Mac with an Intel processor, download `mycoria_darwin_amd64` instead:
     sudo curl -fL -o /Library/LaunchDaemons/org.mycoria.mycoria.plist https://raw.githubusercontent.com/mycoria/mycoria/master/packaging/org.mycoria.mycoria.plist
     sudo launchctl bootstrap system /Library/LaunchDaemons/org.mycoria.mycoria.plist
     sudo tail -f /opt/mycoria/mycoria.log
+
+Open the [dashboard](../README.md#dashboard) at `http://router.myco`, or at `http://[fd00::b909]` if the
+name does not work.
 
 launchd starts the router again after a crash. Restart it yourself after a change
 of the config:

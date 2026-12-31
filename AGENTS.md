@@ -38,7 +38,7 @@ network, so what they send each other cannot change in place.
 | `storage` | persisted state: `JSONFileStorage`, `MemStorage` |
 | `tun` | the TUN device, through wireguard-go |
 | `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on the router's address |
-| `api/httpapi`, `dashboard` | the local HTTP API and the dashboard, with its embedded templates |
+| `api/httpapi`, `dashboard` | the local HTTP API with what guards it (`visit.go`), and the dashboard, with its embedded templates |
 | `api/dns` | the `.myco` resolver, router advertisements, and the file in `/etc/resolver` that points macOS to the resolver |
 | `mgr` | managers, workers, tasks, events and alerts; a worker restarts after an error or a panic |
 

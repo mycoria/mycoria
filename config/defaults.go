@@ -11,6 +11,13 @@ const DefaultNetworkSize = 10_000
 // DefaultAPIAddress is the default local API address used by Mycoria.
 var DefaultAPIAddress = netip.MustParseAddr("fd00::b909")
 
+// DefaultAPIDomains are the domains of DefaultAPIAddress: the DNS server
+// resolves them to it, and the HTTP API answers to them.
+var DefaultAPIDomains = []string{
+	"router.myco", // Main UI domain.
+	"open.myco",   // For TOFU Names.
+}
+
 // DefaultTLD is the default TLD that Mycoria uses.
 var DefaultTLD = "myco"
 

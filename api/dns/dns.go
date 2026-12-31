@@ -28,7 +28,6 @@ type Server struct {
 	dnsServerBind net.PacketConn
 	replyLock     sync.Mutex
 
-	apiNames       []string
 	forbiddenNames []string
 }
 
@@ -49,10 +48,6 @@ func New(instance instance, ln net.PacketConn, mappings storage.DomainMappingSto
 		instance:      instance,
 		mappings:      mappings,
 		dnsServerBind: ln,
-		apiNames: []string{
-			"router.myco", // Main UI domain.
-			"open.myco",   // For TOFU Names.
-		},
 		forbiddenNames: []string{
 			"wpad.myco", // Windows proxy auto detect.
 			"myco.myco", // Queried by Windows for unknown reason.
@@ -180,7 +175,7 @@ func (srv *Server) handleRequest(wkr *mgr.WorkerCtx, w dns.ResponseWriter, r *dn
 // Lookup looks up a name.
 func (srv *Server) Lookup(domain string) (netip.Addr, Source) {
 	// Source 0: Internal API
-	if slices.Contains[[]string, string](srv.apiNames, domain) {
+	if slices.Contains(config.DefaultAPIDomains, domain) {
 		return config.DefaultAPIAddress, SourceInternal
 	}
 

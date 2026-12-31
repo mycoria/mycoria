@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +27,8 @@ type API struct {
 	httpServerListener net.Listener
 
 	handlers *http.ServeMux
+	// visitToken is the cookie of a visit, which guards the handlers.
+	visitToken string
 }
 
 // instance is an interface subset of inst.Ance.
@@ -43,6 +47,7 @@ func New(instance instance, ln net.Listener) (*API, error) {
 		instance:           instance,
 		httpServerListener: ln,
 		handlers:           http.NewServeMux(),
+		visitToken:         newVisitToken(),
 	}
 	api.httpServer = &http.Server{
 		Handler:      api,
@@ -180,6 +185,22 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 			"img-src 'self' data: blob:",
 	)
 
+	// Check the host before the origin, which is only compared with it.
+	if !api.hostAllowed(r.Host) {
+		where := "http://router.myco or http://[fd00::b909] on the device that runs Mycoria"
+		if api.instance.Config().APIListen.IsValid() {
+			where = "the dashboard under its IP address, or as localhost"
+		}
+		http.Error(w, "Host Not Allowed: Open "+where+".", http.StatusForbidden)
+		wkr.Warn(
+			"request denied: host not allowed",
+			"host", r.Host,
+			"remote", r.RemoteAddr,
+		)
+		logged = true
+		return
+	}
+
 	// Check Cross-Origin Requests.
 	origin := r.Header.Get("Origin")
 	if origin != "" {
@@ -243,6 +264,11 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		return
 	}
 
+	// Check the visit.
+	if !api.visit(statusCodeWriter, r) {
+		return
+	}
+
 	// Handle with registered handler.
 	api.handlers.ServeHTTP(statusCodeWriter, r)
 }
@@ -251,7 +277,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 // made the request, other than by a link: links must work, such as those to
 // /open/, and a page learns nothing from the answer to one. Browsers only say so
 // to hosts that they trust, which are localhost and those with HTTPS. For the
-// others, Cross-Origin-Resource-Policy keeps what a page loads from it.
+// others, the cookie of the visit, which they do not send with what a page
+// loads, and Cross-Origin-Resource-Policy keep other sites out.
 func fromOtherSite(r *http.Request) bool {
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "", "same-origin", "none": // None is the user, as with a bookmark.
@@ -261,4 +288,31 @@ func fromOtherSite(r *http.Request) bool {
 			r.Header.Get("Sec-Fetch-Mode") != "navigate" ||
 			r.Header.Get("Sec-Fetch-Dest") != "document"
 	}
+}
+
+// hostAllowed reports whether the API answers requests with the given Host
+// header. The header holds the name that the browser opened, with or without a
+// port. A website can point its own name at the API, which is called DNS
+// rebinding. The browser then takes the API for a part of the website, and lets
+// it read the dashboard and use its request tokens. So only the API's own
+// address and domains are allowed, and the names that the config resolves to it.
+// Domain mappings are not, as a website can propose one to the user. Nor is
+// localhost: browsers send its cookies to every port, and so to other services,
+// which could then use the dashboard.
+//
+// If the config sets an address to listen on, localhost and every IP address are
+// allowed too: a website can point neither at the router. The address need not
+// be the one that the API listens on, as with a tunnel or a forwarded port.
+func (api *API) hostAllowed(host string) bool {
+	c := api.instance.Config()
+	hostURL := url.URL{Host: host}
+	name := strings.ToLower(hostURL.Hostname()) // Without port and brackets.
+
+	ip, err := netip.ParseAddr(name)
+	if err == nil {
+		return ip == config.DefaultAPIAddress || c.APIListen.IsValid()
+	}
+	return slices.Contains(config.DefaultAPIDomains, name) ||
+		c.Resolve[name] == config.DefaultAPIAddress ||
+		(name == "localhost" && c.APIListen.IsValid())
 }

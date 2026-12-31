@@ -23,7 +23,8 @@ Read this guide before you change or review:
   signing and sealing (`frame/`), sessions (`state/session_encryption.go`,
   `state/session_signing.go`, `state/replay.go`), addresses and suites (`m/address.go`,
   `m/suite.go`), pings and announcements (`router/ping*.go`), identity files
-  (`config/storage/`) and the dashboard's request tokens (`dashboard/request_token.go`);
+  (`config/storage/`), the dashboard's visits (`api/httpapi/visit.go`) and its request tokens
+  (`dashboard/request_token.go`);
 - an update of crop or of the `go` line, whose contracts can change, or a change to the
   suites that routers support or allow.
 
@@ -144,8 +145,9 @@ and observers on the LAN or the path are all untrusted:
   timing of its link frames and what these carry in the clear: the header, with the receive
   rate and the ack, the sequence number and, for AES-256-GCM, the nonce. The relays of a frame
   see its header too.
-- **Local programs and websites** reach the dashboard and the API: their requests must not
-  change state without the origin check and a request token.
+- **Local programs and websites** reach the dashboard and the API: a website's requests must
+  not read or change anything, and nothing changes state without the origin check and a
+  request token.
 
 A router keeps its private key and session keys to itself. An attacker who can read the
 process's memory is out of scope: clearing keys only reduces how long they stay there.
@@ -459,6 +461,8 @@ holds for the new release, and a change of the `go` line calls for the same chec
 
 | Call site | Callee | Purpose | Input | Checked |
 |---|---|---|---|---|
+| `api/httpapi/visit.go` `API.visiting` | `crypto/subtle.ConstantTimeCompare` | compare the cookie of a visit | request | constant time; the length of the cookie is public, and the router's is never empty |
+| `api/httpapi/visit.go` `newVisitToken` | `crop.NewSecret` | 32-byte cookie of a visit | local | constant size; new at each start |
 | `cmd/mycoria/generate.go` `generate` | `crop.Suite.KeyPairType` | identity key pair type to generate | local | suite from `m.GetSuite` |
 | `dashboard/dashboard.go` `New` | `crypto/rand.Read` | 32-byte secret of the request tokens | local | never fails; stays in the process |
 | `dashboard/request_token.go` `Dashboard.CheckRequestToken` | `crypto/subtle.ConstantTimeCompare` | compare a request's token | request | constant time; the length of a token is public |
