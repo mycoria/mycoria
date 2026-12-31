@@ -96,6 +96,31 @@ func lockState(dir string) (*stateLock, error) {
 	return l, nil
 }
 
+// routerRuns returns whether a router runs on the state directory dir, which is
+// whether another process holds a lock that lockState takes. If none does, it takes
+// the lock itself for a moment. A known limit: a router that starts in that moment
+// finds the lock taken and fails.
+func routerRuns(dir string) (bool, error) {
+	f, err := lockDir(dir)
+	if err == nil && f == nil {
+		// Windows locks only the PID file, which a router leaves behind.
+		f, err = os.Open(filepath.Join(dir, pidFileName))
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err == nil {
+			err = lockFile(f)
+		}
+	}
+	if f != nil {
+		_ = f.Close() // Releases the lock.
+	}
+	if errors.Is(err, errLocked) {
+		return true, nil
+	}
+	return false, err
+}
+
 // lockedError returns the error for a state directory dir that the router
 // with the process ID pid holds. It points a second router to a config
 // directory of its own too, as one with the same identity would announce the

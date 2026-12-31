@@ -25,6 +25,10 @@ const (
 	acceptText = "text/plain"
 )
 
+// testVersion is the version of a testInstance: a text that a page has only if it
+// shows the version.
+const testVersion = "v0.0.0-test"
+
 // testInstance is an instance with only a config, an identity, unless it
 // stands for one with system.disableTun, a DNS server, and, for the tests
 // that call New, the HTTP API.
@@ -35,7 +39,7 @@ type testInstance struct {
 	api      *httpapi.API
 }
 
-func (i *testInstance) Version() string           { return "test" }
+func (i *testInstance) Version() string           { return testVersion }
 func (i *testInstance) Config() *config.Config    { return i.config }
 func (i *testInstance) Identity() *m.Address      { return i.identity }
 func (i *testInstance) Storage() storage.Storage  { return nil }

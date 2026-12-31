@@ -13,7 +13,9 @@ in `/opt/mycoria`, which must be private, see [Install](../README.md#install):
     journalctl -fu mycoria
 
 Open the [dashboard](../README.md#dashboard) at `http://router.myco`, or at `http://[fd00::b909]` if the
-name does not work.
+name does not work. If the config turns its login on, this prints a link that logs in:
+
+    /opt/mycoria/mycoria dashboard --dir /opt/mycoria
 
 # macOS System Service
 
@@ -31,7 +33,9 @@ On a Mac with an Intel processor, download `mycoria_darwin_amd64` instead:
     sudo tail -f /opt/mycoria/mycoria.log
 
 Open the [dashboard](../README.md#dashboard) at `http://router.myco`, or at `http://[fd00::b909]` if the
-name does not work.
+name does not work. If the config turns its login on, this prints a link that logs in:
+
+    sudo /opt/mycoria/mycoria dashboard --dir /opt/mycoria
 
 launchd starts the router again after a crash. Restart it yourself after a change
 of the config:

@@ -2,13 +2,17 @@ package mycoria
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/config"
+	configstorage "github.com/mycoria/mycoria/config/storage"
 	"github.com/mycoria/mycoria/m"
 )
 
@@ -84,6 +88,82 @@ func TestNewHints(t *testing.T) {
 			_, err := New("test", config.MakeTestConfig(store), identity)
 			if err == nil || !strings.Contains(err.Error(), tt.hint) {
 				t.Fatalf("got error %v, want one with %q", err, tt.hint)
+			}
+		})
+	}
+}
+
+// TestNewDashboardKey checks that a router with a state directory keeps the key
+// of the dashboard's login there, where `mycoria dashboard` reads it, and uses it,
+// as its codes would not work otherwise; and that it starts without one: for a library user without a state directory, and
+// where the file cannot be written, as the router works without the dashboard.
+func TestNewDashboardKey(t *testing.T) {
+	t.Parallel()
+
+	identity, _, err := m.GeneratePrivacyAddressOfType(t.Context(), m.AddressKeyToolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name    string
+		noState bool
+		blocked bool  // Whether a directory takes the key file's place.
+		login   *bool // As system.dashboard_login.
+		hasKey  bool
+		hasCode bool
+	}{
+		{name: "state directory", hasKey: true, hasCode: true},
+		{name: "no state directory", noState: true, hasCode: true},
+		{name: "key not writable", blocked: true, hasCode: true},
+		{name: "login turned off", login: new(false)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			store := config.Store{System: config.System{
+				DisableTun: true, APIListen: "127.0.0.1:0", DashboardLogin: tt.login,
+			}}
+			if !tt.noState {
+				store.System.StatePath = filepath.Join(dir, "state.json")
+			}
+			if tt.blocked {
+				err := os.MkdirAll(filepath.Join(dir, "dashboard-key", "x"), 0o700)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			instance, err := New("test", config.MakeTestConfig(store), identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			key, err := configstorage.ReadDashboardKey(dir)
+			if (err == nil) != tt.hasKey {
+				t.Fatalf("reading the key gave the error %v, want a key: %v", err, tt.hasKey)
+			}
+			if tt.hasKey {
+				login, err := httpapi.NewLogin(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodGet, "http://myserver/info", nil)
+				err = login.Authorize(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				instance.API().ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Errorf("a login with the key in the file got status %d", rec.Code)
+				}
+			}
+			link, err := instance.API().LoginURL()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(link, "code=") != tt.hasCode {
+				t.Errorf("got the link %s, want one with a code: %v", link, tt.hasCode)
 			}
 		})
 	}

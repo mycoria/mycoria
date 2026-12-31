@@ -472,3 +472,29 @@ func TestServiceURLProtocols(t *testing.T) {
 		})
 	}
 }
+
+// TestDashboardNeedsLogin checks that the dashboard asks for a login if the
+// config says so, and also with system.apiListen unless the config says no:
+// others may reach that address, and would get in without anyone having decided
+// that.
+func TestDashboardNeedsLogin(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		system System
+		want   bool
+	}{
+		{"default", System{}, false},
+		{"on", System{DashboardLogin: new(true)}, true},
+		{"off", System{DashboardLogin: new(false)}, false},
+		{"own address", System{APIListen: "127.0.0.1:8080"}, true},
+		{"own address, on", System{APIListen: "[::]:80", DashboardLogin: new(true)}, true},
+		{"own address, off", System{APIListen: "[::]:80", DashboardLogin: new(false)}, false},
+	} {
+		got := MakeTestConfig(Store{System: tt.system}).DashboardNeedsLogin()
+		if got != tt.want {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}

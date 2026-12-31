@@ -33,7 +33,7 @@ func TestNewGivesManager(t *testing.T) {
 		t.Fatal(err)
 	}
 	inst := &testInstance{config: config.MakeTestConfig(config.Store{}), identity: identity}
-	inst.api, err = httpapi.New(inst, nil)
+	inst.api, err = httpapi.New(inst, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

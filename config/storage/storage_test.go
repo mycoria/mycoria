@@ -331,3 +331,48 @@ func TestLoadYAMLAsWritten(t *testing.T) {
 			c.Router.UniverseSecret, c.Router.AutoConnect, c.System.TunName)
 	}
 }
+
+// TestDashboardLoginSetting checks that a config file tells a login that is
+// turned off from one that is not set, also after it is written again, and that
+// a setting without a value counts as not set: with system.apiListen, only an
+// explicit false opens the dashboard without a login.
+func TestDashboardLoginSetting(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		setting string // Follows another one, as YAML too: it takes JSON.
+		login   bool
+	}{
+		{"not set", ``, true},
+		{"no value", `, "dashboard_login": null`, true},
+		{"on", `, "dashboard_login": true`, true},
+		{"off", `, "dashboard_login": false`, false},
+	} {
+		for _, file := range []string{"login.yaml", "login.json"} {
+			t.Run(tt.name+", "+file, func(t *testing.T) {
+				t.Parallel()
+
+				path := filepath.Join(t.TempDir(), file)
+				data := `{"router": {"listen": ["tcp:47369"]}, "system": {"apiListen": "127.0.0.1:8080"` + tt.setting + `}}`
+				err := os.WriteFile(path, []byte(data), 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, step := range []string{"as written by the user", "as written by SaveConfig"} {
+					c, err := LoadConfig(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := c.DashboardNeedsLogin(); got != tt.login {
+						t.Errorf("%s: needs a login: %v, want %v", step, got, tt.login)
+					}
+					err = SaveConfig(c, path)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}

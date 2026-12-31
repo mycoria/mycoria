@@ -309,13 +309,64 @@ same dashboard, and also works where `.myco` names do not, as on Linux
 It needs no login: it answers only on this device and under its own names, and refuses what other websites
 ask of it. Other users and programs on the device can use it too.
 
+`mycoria dashboard table` prints a page as text: `overview`, `discover`, `table`, `mappings` or `info`.
+
+### With a login
+
+To open the dashboard from elsewhere, such as through an SSH tunnel, or to keep other users and programs on
+the device out, turn on the login in the config, and restart the router:
+
+```yaml
+system:
+    dashboard_login: true
+```
+
+The dashboard then answers under every name and address, to who logged in. To log a browser in, run this as
+the user who runs the router or as root, with the same `--dir` or similar options:
+
+```sh
+sudo ./mycoria dashboard
+```
+
+If another user runs the router, run it as that user, and name the directory:
+`sudo -u user ./mycoria dashboard --dir /home/user/.mycoria`.
+
+It prints a link and a code, which works once, within 5 minutes. The browser then stays logged in for 30
+days, under the name or address with which you opened the dashboard. Enter a code only under a name or
+address of your own router.
+
+- **From another computer:** open an SSH tunnel, and log in through it at `http://localhost:8080`:
+
+  ```sh
+  ssh -N -L '8080:[fd00::b909]:80' server
+  ```
+
+  A script can build the link: `--code` prints only the code, and `--url` only the link. In another
+  terminal, and if `sudo` asks for no password on the server, this prints the link for the tunnel to a
+  router in `/opt/mycoria`:
+
+  ```sh
+  echo "http://localhost:8080/login?code=$(ssh server sudo /opt/mycoria/mycoria dashboard --code --dir /opt/mycoria)"
+  ```
+
+  Browsers send the login to every port of `localhost`, so other services there can use it too.
+- **In a container:** `docker exec mycoria mycoria --dir /var/lib/mycoria dashboard`
+- **Log everyone out:** delete `dashboard-key` in the state directory, and restart the router.
+
 ### At another address
 
 `system.apiListen`, such as `127.0.0.1:8080`, serves the dashboard there, and no longer at
-`http://router.myco`.
+`http://router.myco`. As others may reach that address, the dashboard then needs the login.
+`dashboard_login: false` turns it off:
+
+```yaml
+system:
+    apiListen: 127.0.0.1:8080
+    dashboard_login: false
+```
 
 **Everyone who can reach the address can then use the dashboard.** Websites are still kept out. It answers
-under IP addresses, `localhost`, and the router's own names.
+under IP addresses, `localhost`, and the router's own names; other names need the login.
 
 ## Container image
 

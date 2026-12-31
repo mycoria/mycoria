@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
 	"cmp"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,6 +28,7 @@ const (
 	testAnswer = "secret" // The answer of the handler of newTestAPI.
 	// testEvilHost is the name of a website.
 	testEvilHost = "evil.example"
+	testAsset    = "asset" // The answer of a public handler.
 
 	testLink   = "/open/test.myco/fd00::1/"
 	testListen = "127.0.0.1:8080"
@@ -36,16 +39,21 @@ func requestCookie(name, value string) *http.Cookie {
 	return &http.Cookie{Name: name, Value: value} //nolint:gosec // Set-Cookie attributes; a request has none.
 }
 
-// openSystem returns the settings of a router that sets an address to listen on.
+// openSystem returns the settings of a router that sets an address to listen on
+// and turns the login off.
 func openSystem() config.System {
-	return config.System{APIListen: testListen}
+	return config.System{APIListen: testListen, DashboardLogin: new(false)}
 }
 
-// newTestAPI returns an API with a handler for / that answers with secret.
+// newTestAPI returns an API whose login, if system asks for one, uses the key of
+// testLogin(t, 1), with a handler for / that answers with secret.
 func newTestAPI(t *testing.T, system config.System) *API {
 	t.Helper()
 
-	api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{System: system})}, nil)
+	api, err := New(
+		&testInstance{config: config.MakeTestConfig(config.Store{System: system})},
+		nil, bytes.Repeat([]byte{1}, 32),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,13 +61,14 @@ func newTestAPI(t *testing.T, system config.System) *API {
 	return api
 }
 
-// TestHostCheck checks that the API serves a request only if its Host header is
-// the API's own address or a name that a website cannot point at the API: with
-// DNS rebinding, a website's own name resolves to the API, so that the browser
-// takes the API for the website and lets it read the dashboard and its request
-// tokens. The origin check does not stop that, as the origin and the host are
-// then the same. Nor may the host be localhost, whose cookies the browser also
-// sends to other services, unless the config sets an address to listen on.
+// TestHostCheck checks that the API without a login serves a request only if
+// its Host header is the API's own address or a name that a website cannot point
+// at the API: with DNS rebinding, a website's own name resolves to the API, so
+// that the browser takes the API for the website and lets it read the dashboard
+// and its request tokens. The origin check does not stop that, as the origin and
+// the host are then the same. Nor may the host be localhost, whose cookies the
+// browser also sends to other services, unless the config sets an address to
+// listen on and turns the login off.
 func TestHostCheck(t *testing.T) {
 	t.Parallel()
 
@@ -68,7 +77,7 @@ func TestHostCheck(t *testing.T) {
 		"printer.myco": "fd00::7",
 	}
 	newAPI := func(system config.System) *API {
-		api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{System: system, ResolveConfig: resolve})}, nil)
+		api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{System: system, ResolveConfig: resolve})}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +90,7 @@ func TestHostCheck(t *testing.T) {
 	for _, tt := range []struct {
 		host      string
 		byDefault bool
-		listening bool // With an address to listen on.
+		listening bool // With an address to listen on, and the login turned off.
 	}{
 		{"[fd00::b909]", true, true},
 		{"[fd00::b909]:80", true, true},
@@ -141,10 +150,10 @@ func TestHostCheck(t *testing.T) {
 
 // TestCrossSiteRequests checks that the API refuses what a page of another
 // origin requests where the browser tells of it, also a page on another port of
-// the same host, with whose requests the browser sends the cookie of the visit;
-// that links from other sites work, as those to /open/ need; and that no answer
-// lets a page of another origin read it, or embed it, which the browser enforces
-// where it does not tell.
+// the same host, with whose requests the browser sends the cookie of the login
+// or the visit; that links from other sites work,
+// as those to /open/ need; and that no answer lets a page of another origin read
+// it, or embed it, which the browser enforces where it does not tell.
 func TestCrossSiteRequests(t *testing.T) {
 	t.Parallel()
 
@@ -186,35 +195,47 @@ func TestCrossSiteRequests(t *testing.T) {
 		{name: "preflight on localhost", method: http.MethodOptions, host: router, origin: otherPort, refused: true},
 		{name: "sandboxed page", method: http.MethodPost, host: router, origin: "null", refused: true},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		for _, login := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, login %v", tt.name, login), func(t *testing.T) {
+				t.Parallel()
 
-			// The user has opened the dashboard, and the browser sends the cookie.
-			api := newTestAPI(t, openSystem())
-			req := httptest.NewRequest(cmp.Or(tt.method, http.MethodGet), "http://"+tt.host+"/", nil)
-			req.AddCookie(requestCookie(visitName, api.visitToken))
-			if tt.origin != "" {
-				req.Header.Set("Origin", tt.origin)
-			}
-			for i, value := range strings.Fields(tt.fetch) {
-				req.Header.Set([]string{"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"}[i], value)
-			}
-			rec := httptest.NewRecorder()
-			api.ServeHTTP(rec, req)
+				// The user has opened the dashboard, and the browser sends the
+				// cookie.
+				req := httptest.NewRequest(cmp.Or(tt.method, http.MethodGet), "http://"+tt.host+"/", nil)
+				var api *API
+				if login {
+					api = newTestAPI(t, config.System{DashboardLogin: new(true)})
+					err := testLogin(t, 1).Authorize(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					api = newTestAPI(t, openSystem())
+					req.AddCookie(requestCookie(visitName, api.visitToken))
+				}
+				if tt.origin != "" {
+					req.Header.Set("Origin", tt.origin)
+				}
+				for i, value := range strings.Fields(tt.fetch) {
+					req.Header.Set([]string{"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"}[i], value)
+				}
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, req)
 
-			want := http.StatusOK
-			if tt.refused {
-				want = http.StatusForbidden
-			}
-			if rec.Code != want {
-				t.Errorf("got status %d, want %d", rec.Code, want)
-			}
-			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
-				t.Errorf("scripts of %s may read the answer", got)
-			}
-			if got := rec.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
-				t.Errorf("other sites may embed the answer: got the policy %q", got)
-			}
-		})
+				want := http.StatusOK
+				if tt.refused {
+					want = http.StatusForbidden
+				}
+				if rec.Code != want {
+					t.Errorf("got status %d, want %d", rec.Code, want)
+				}
+				if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+					t.Errorf("scripts of %s may read the answer", got)
+				}
+				if got := rec.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+					t.Errorf("other sites may embed the answer: got the policy %q", got)
+				}
+			})
+		}
 	}
 }

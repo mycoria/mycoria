@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/config"
 	"github.com/mycoria/mycoria/m"
 	"github.com/mycoria/mycoria/mgr"
@@ -27,9 +28,22 @@ type API struct {
 	httpServerListener net.Listener
 
 	handlers *http.ServeMux
-	// visitToken is the cookie of a visit, which guards the handlers.
+	// public holds the patterns of the handlers that need neither a visit nor a
+	// login.
+	public map[string]struct{}
+
+	// visitToken is the cookie of a visit, which guards the handlers without
+	// the login.
 	visitToken string
+	// login guards the handlers if the config asks for it, see
+	// config.Config.DashboardNeedsLogin; else it is nil.
+	login     *Login
+	loginPage func(w http.ResponseWriter, r *http.Request, badCode bool)
 }
+
+// loginPath is the path of the links that log a browser in, and then open the
+// dashboard. A code logs in on every other path too, see logIn.
+const loginPath = "/login"
 
 // instance is an interface subset of inst.Ance.
 type instance interface {
@@ -39,16 +53,38 @@ type instance interface {
 	State() *state.State
 }
 
-// New returns a new HTTP API.
-func New(instance instance, ln net.Listener) (*API, error) {
+// New returns a new HTTP API. If the config asks for a login, it uses a copy of
+// loginKey, see NewLogin; without one, it makes a key of its own, so that every
+// login ends with the API. All handlers must be registered before it starts.
+func New(instance instance, ln net.Listener, loginKey []byte) (*API, error) {
+	var login *Login
+	if instance.Config().DashboardNeedsLogin() {
+		if len(loginKey) == 0 {
+			// crop.NewSecret returns as many random bytes, at least 32.
+			loginKey = crop.NewSecret(32)
+			defer clear(loginKey) // The login has a copy.
+		}
+		var err error
+		login, err = NewLogin(loginKey)
+		if err != nil {
+			return nil, fmt.Errorf("create login: %w", err)
+		}
+	}
+
 	// Create HTTP server.
 	api := &API{
 		mgr:                mgr.New("api"),
 		instance:           instance,
 		httpServerListener: ln,
 		handlers:           http.NewServeMux(),
+		public:             make(map[string]struct{}),
 		visitToken:         newVisitToken(),
+		login:              login,
 	}
+	// Only who is logged in gets here, see logIn.
+	api.HandleFunc("GET "+loginPath, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
 	api.httpServer = &http.Server{
 		Handler:      api,
 		ReadTimeout:  time.Second,
@@ -86,6 +122,36 @@ func (api *API) Handle(pattern string, handler http.Handler) {
 // HandleFunc registers the handler function for the given pattern.
 func (api *API) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
 	api.handlers.HandleFunc(pattern, handler)
+}
+
+// HandlePublicFunc registers the handler function for the given pattern, like
+// HandleFunc, but it also gets the requests without a visit or a login: those
+// of any program on the host and any website. It must neither reveal anything
+// about the router nor change it.
+func (api *API) HandlePublicFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
+	api.handlers.HandleFunc(pattern, handler)
+	api.public[pattern] = struct{}{}
+}
+
+// SetLoginPage sets the function that answers who is not logged in with the
+// page that asks for a code; badCode is whether the request had one that is
+// not valid. The page must reveal nothing about the router.
+func (api *API) SetLoginPage(page func(w http.ResponseWriter, r *http.Request, badCode bool)) {
+	api.loginPage = page
+}
+
+// LoginURL returns a URL that logs a browser in to the dashboard, once and
+// within LoginCodeLifetime, or that of the dashboard if it needs no login.
+func (api *API) LoginURL() (string, error) {
+	c := api.instance.Config()
+	if api.login == nil {
+		return URL(c), nil
+	}
+	code, err := api.login.NewCode()
+	if err != nil {
+		return "", err
+	}
+	return LoginURL(c, code), nil
 }
 
 func (api *API) httpServerWorker(w *mgr.WorkerCtx) error {
@@ -185,13 +251,16 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 			"img-src 'self' data: blob:",
 	)
 
-	// Check the host before the origin, which is only compared with it.
-	if !api.hostAllowed(r.Host) {
+	// Check the host before the origin, which is only compared with it. With
+	// the login, any host will do: a browser keeps the cookie for the name with
+	// which the user logged in, and sends it to no other.
+	if api.login == nil && !api.hostAllowed(r.Host) {
 		where := "http://router.myco or http://[fd00::b909] on the device that runs Mycoria"
 		if api.instance.Config().APIListen.IsValid() {
 			where = "the dashboard under its IP address, or as localhost"
 		}
-		http.Error(w, "Host Not Allowed: Open "+where+".", http.StatusForbidden)
+		http.Error(w, "Host Not Allowed: Open "+where+". To use another name or address, such as through an SSH tunnel, "+
+			"set system.dashboard_login to true in the config and restart Mycoria.", http.StatusForbidden)
 		wkr.Warn(
 			"request denied: host not allowed",
 			"host", r.Host,
@@ -264,8 +333,11 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 		return
 	}
 
-	// Check the visit.
-	if !api.visit(statusCodeWriter, r) {
+	// Check the visit or the login. Ask for the handler that will serve the
+	// request rather than compare paths, which the handlers may clean up first.
+	_, pattern := api.handlers.Handler(r)
+	_, public := api.public[pattern]
+	if !public && !api.admit(statusCodeWriter, r) {
 		return
 	}
 
@@ -277,8 +349,8 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 // made the request, other than by a link: links must work, such as those to
 // /open/, and a page learns nothing from the answer to one. Browsers only say so
 // to hosts that they trust, which are localhost and those with HTTPS. For the
-// others, the cookie of the visit, which they do not send with what a page
-// loads, and Cross-Origin-Resource-Policy keep other sites out.
+// others, the cookie of the visit or the login, which they do not send with what
+// a page loads, and Cross-Origin-Resource-Policy keep other sites out.
 func fromOtherSite(r *http.Request) bool {
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "", "same-origin", "none": // None is the user, as with a bookmark.
@@ -290,19 +362,56 @@ func fromOtherSite(r *http.Request) bool {
 	}
 }
 
+// admit reports whether the request may use every handler: it is logged in, or
+// part of a visit if the config asks for no login. If not, it answers the
+// request.
+func (api *API) admit(w http.ResponseWriter, r *http.Request) bool {
+	if api.login == nil {
+		return api.visit(w, r)
+	}
+	return api.logIn(w, r)
+}
+
+// logIn reports whether the request is logged in. If it has a valid code in the
+// query, it logs the browser in with it, and sends it to the page that it asked
+// for, so that links from websites, such as those to /open/, lead there. Without
+// a code and a login, it answers with the login page.
+func (api *API) logIn(w http.ResponseWriter, r *http.Request) bool {
+	query := r.URL.Query()
+	code := query.Get(CodeParam)
+	now := time.Now()
+	// Use the code first, even if the browser is logged in already: the code
+	// would otherwise stay in the address, and log in whoever sees it there.
+	cookie, ok := api.login.redeem(code, now)
+	switch {
+	case ok:
+		http.SetCookie(w, cookie)
+		query.Del(CodeParam)
+		http.Redirect(w, r, pageURL(r, query), http.StatusSeeOther) //nolint:gosec // pageURL stays on the host.
+	case api.login.loggedIn(r, now):
+		return true
+	case api.loginPage != nil:
+		api.loginPage(w, r, code != "")
+	default:
+		http.Error(w, "Not logged in: run `mycoria dashboard`.", http.StatusForbidden)
+	}
+	return false
+}
+
 // hostAllowed reports whether the API answers requests with the given Host
-// header. The header holds the name that the browser opened, with or without a
-// port. A website can point its own name at the API, which is called DNS
-// rebinding. The browser then takes the API for a part of the website, and lets
-// it read the dashboard and use its request tokens. So only the API's own
-// address and domains are allowed, and the names that the config resolves to it.
-// Domain mappings are not, as a website can propose one to the user. Nor is
-// localhost: browsers send its cookies to every port, and so to other services,
-// which could then use the dashboard.
+// header if it asks for no login. The header holds the name that the browser
+// opened, with or without a port. A website can point its own name at the API,
+// which is called DNS rebinding. The browser then takes the API for a part of
+// the website, and lets it read the dashboard and use its request tokens. So
+// only the API's own address and domains are allowed, and the names that the
+// config resolves to it. Domain mappings are not, as a website can propose one
+// to the user. Nor is localhost: browsers send its cookies to every port, and so
+// to other services, which could then use the dashboard.
 //
-// If the config sets an address to listen on, localhost and every IP address are
-// allowed too: a website can point neither at the router. The address need not
-// be the one that the API listens on, as with a tunnel or a forwarded port.
+// If the config sets an address to listen on and turns the login off, localhost
+// and every IP address are allowed too: a website can point neither at the
+// router. The address need not be the one that the API listens on, as with a
+// tunnel or a forwarded port.
 func (api *API) hostAllowed(host string) bool {
 	c := api.instance.Config()
 	hostURL := url.URL{Host: host}

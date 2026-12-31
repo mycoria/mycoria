@@ -143,6 +143,16 @@ type System struct { //nolint:maligned
 	DisableTun bool   `json:"disableTun,omitempty" yaml:"disableTun,omitempty"`
 
 	APIListen string `json:"apiListen,omitempty" yaml:"apiListen,omitempty"`
+	// DashboardLogin makes the dashboard and the API ask for a login, with a
+	// code from `mycoria dashboard`, and then answer under every name and
+	// address, such as through an SSH tunnel. Without the login, they serve
+	// everyone who can reach the address that they listen on, but only under
+	// their own names and, with APIListen, IP addresses and localhost.
+	//
+	// If it is not set, only APIListen turns the login on: the default address
+	// exists on the router's device alone, but others may reach that one. See
+	// Config.DashboardNeedsLogin.
+	DashboardLogin *bool `json:"dashboard_login,omitempty" yaml:"dashboard_login,omitempty"`
 	// StatePath is the file in which the router keeps its state: state.json
 	// in the state directory (--state-dir), which storage.UseStateDir sets.
 	// The setting system.statePath is deprecated: it sets the state

@@ -556,6 +556,17 @@ func (c *Config) NetworkSize() int {
 	return c.Router.NetworkSize
 }
 
+// DashboardNeedsLogin reports whether the dashboard and the API ask for a
+// login: as system.dashboard_login says, or if it is not set, with
+// system.apiListen, whose address other devices, or other services on
+// localhost, may reach.
+func (c *Config) DashboardNeedsLogin() bool {
+	if c.System.DashboardLogin != nil {
+		return *c.System.DashboardLogin
+	}
+	return c.APIListen.IsValid()
+}
+
 // DevMode returns if the development mode is enabled.
 func (c *Config) DevMode() bool {
 	return c.devMode.Load()

@@ -11,15 +11,16 @@ import (
 	"github.com/mycoria/crop"
 )
 
-// The API serves only the device that the router runs on: it listens on an
-// address that exists on that device alone, unless the config sets another one,
-// and hostAllowed refuses every name that a website could point at it. A visit
-// then keeps out the websites that the user opens, whose requests come from the
-// same device as the user's own: a browser first gets a page without data, which
-// sets a cookie and loads itself again, and only then the page that it asked for.
-// It sends the cookie with no request that another website makes, and does not
-// take it for what a website loads in the background. A link from a website works,
-// as the page that it opens makes the second request itself.
+// Without the login, the API serves only the device that the router runs on: it
+// listens on an address that exists on that device alone, unless the config sets
+// another one and turns the login off, and hostAllowed refuses every name that a
+// website could point at it. A visit then keeps out the websites that the user
+// opens, whose requests come from the same device as the user's own: a browser
+// first gets a page without data, which sets a cookie and loads itself again, and
+// only then the page that it asked for. It sends the cookie with no request that
+// another website makes, and does not take it for what a website loads in the
+// background. A link from a website works, as the page that it opens makes the
+// second request itself.
 //
 // To a browser, a page on another port of the same host is no other website.
 // handleRequest refuses its requests where the browser tells of the port. It
@@ -28,7 +29,7 @@ import (
 // request token, which a change needs.
 //
 // It does not keep out other programs that reach the address, which can do all
-// that a browser does.
+// that a browser does. That takes the login.
 
 const (
 	// ProgramHeader is the header with which a program that is not a browser
@@ -73,7 +74,9 @@ func (api *API) visit(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "Open the page again, and repeat the change: this request belongs to no visit of the dashboard.", http.StatusForbidden)
 	case !strings.Contains(r.Header.Get("Accept"), "text/html"):
 		// A program, or something that a website loads.
-		http.Error(w, "This is for browsers. In a program, add the header "+ProgramHeader+": 1.", http.StatusForbidden)
+		http.Error(w, "This is for browsers. In a program, add the header "+ProgramHeader+": 1, such as with\n\n"+
+			"  curl -H '"+ProgramHeader+": 1' '"+URL(api.instance.Config())+"/table'\n\n"+
+			"or run `mycoria dashboard table`.", http.StatusForbidden)
 	default:
 		api.startVisit(w, page, second)
 	}

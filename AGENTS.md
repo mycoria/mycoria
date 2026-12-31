@@ -26,9 +26,9 @@ network, so what they send each other cannot change in place.
 | Package | What it holds |
 |---|---|
 | root (`instance.go`) | `Instance`: builds the modules, then starts and stops them through `mgr.Group` |
-| `cmd/mycoria` | the CLI (`run`, `config generate`, `version`) and `build`, which sets the version |
+| `cmd/mycoria` | the CLI (`run`, `config generate`, `dashboard`, `version`) and `build`, which sets the version |
 | `config` | the settings (`Store`, as a config file holds them) and their parsed form, `Config`; no file access, so that a library user sets up a `Config` without files |
-| `config/storage` | reading and writing config files (YAML or JSON) and identity files (`identity.go`), the key file mode checks (`secret.go`), the state directory; only `cmd/mycoria` and the root package import it |
+| `config/storage` | reading and writing config files (YAML or JSON) and identity files (`identity.go`), the key of the dashboard's login (`dashboard.go`), the key file mode checks (`secret.go`), the state directory; only `cmd/mycoria` and the root package import it |
 | `m` | the shared model: addresses and their verification (`address.go`), address ranges and geo markers, the routing table (`table.go`), switch labels, peering URLs |
 | `frame` | frames: the `FrameV2` layout, sealing and signing (`frame_v2_crypto.go`), message types, the pooled `Builder` |
 | `peering` | links to peers: listeners, the handshake (`init.go`), link encryption (`link_frame.go`) |
@@ -38,7 +38,7 @@ network, so what they send each other cannot change in place.
 | `storage` | persisted state: `JSONFileStorage`, `MemStorage` |
 | `tun` | the TUN device, through wireguard-go |
 | `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on the router's address |
-| `api/httpapi`, `dashboard` | the local HTTP API with what guards it (`visit.go`), and the dashboard, with its embedded templates |
+| `api/httpapi`, `dashboard` | the local HTTP API with what guards it (`visit.go`, and `login.go` if the config asks for a login), and the dashboard, with its embedded templates |
 | `api/dns` | the `.myco` resolver, router advertisements, and the file in `/etc/resolver` that points macOS to the resolver |
 | `mgr` | managers, workers, tasks, events and alerts; a worker restarts after an error or a panic |
 
@@ -155,7 +155,8 @@ Other nodes run older releases, and routers keep their config and state across u
   version, a message type, a key exchange type — and the old format keeps working until the
   maintainer ends the transition.
 - **Config files and stored state keep loading**: new fields are optional, and a renamed field
-  still reads its old name.
+  still reads its old name. New fields have names in snake_case, such as `dashboard_login`; the
+  older ones in camelCase stay as they are.
 - **Known-answer tests pin the formats**, such as `TestOldAddresses` (`m/address_test.go`). A
   test that fails on its expected bytes means the format changed — fix the code, never the
   expected bytes.

@@ -16,6 +16,7 @@ import (
 
 	"github.com/leekchan/gtf"
 
+	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/api/dns"
 	"github.com/mycoria/mycoria/api/httpapi"
 	"github.com/mycoria/mycoria/config"
@@ -64,11 +65,15 @@ type instance interface {
 
 // New adds a dashboard to the given instance.
 func New(instance instance) (*Dashboard, error) {
+	etag, err := filesETag(assetsFS)
+	if err != nil {
+		return nil, fmt.Errorf("load assets: %w", err)
+	}
 	d := &Dashboard{
 		mgr:         mgr.New("dashboard"),
 		instance:    instance,
 		assetServer: http.FileServerFS(assetsFS),
-		assetsEtag:  fmt.Sprintf(`"%x"`, instance.Config().Started().UnixNano()),
+		assetsEtag:  etag,
 	}
 	d.registerRoutes()
 
@@ -76,7 +81,7 @@ func New(instance instance) (*Dashboard, error) {
 	// crashes the program instead. The secret keys the request tokens, and
 	// stays in this process.
 	d.tokenSecret = make([]byte, tokenSecretSize)
-	_, err := rand.Read(d.tokenSecret)
+	_, err = rand.Read(d.tokenSecret)
 	if err != nil {
 		return nil, fmt.Errorf("generate token secret: %w", err)
 	}
@@ -106,9 +111,40 @@ func (d *Dashboard) Stop() error {
 }
 
 func (d *Dashboard) registerRoutes() {
-	d.instance.API().HandleFunc("/assets/", d.serveAssets)
+	// The login page needs the assets. They and their ETag are the same for
+	// every router of a release, so they tell nothing about this one.
+	d.instance.API().HandlePublicFunc("/assets/", d.serveAssets)
+	d.instance.API().SetLoginPage(d.loginPage)
 
 	d.registerViews()
+}
+
+// filesETag returns an ETag for the files, which changes with their names and
+// content only.
+func filesETag(files fs.FS) (string, error) {
+	// crop.NewValueHasher writes every field with its position, type and length,
+	// so that no two sets of files hash the same input. It needs a hash that is
+	// not nil: crop.Hash.New returns nil only for an unknown name, and BLAKE3 is
+	// a constant. Sum, called once, appends the digest to nil: a new slice. The
+	// files are part of the program, and the hash protects nothing: it only
+	// tells the files of one release from those of another.
+	vh := crop.NewValueHasher(crop.BLAKE3.New())
+	err := fs.WalkDir(files, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := fs.ReadFile(files, name)
+		if err != nil {
+			return err
+		}
+		vh.AddString(name)
+		vh.Add(data)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`"%x"`, vh.Sum(nil)), nil
 }
 
 func (d *Dashboard) serveAssets(w http.ResponseWriter, r *http.Request) {

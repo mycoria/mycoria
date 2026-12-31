@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"path/filepath"
 	"strings"
 
 	"github.com/mycoria/mycoria/api/dns"
@@ -128,8 +129,21 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 	if apiListener != nil {
 		slog.Info("creating api and dashboard")
 
+		// Load the key of the login, if the config asks for one. Without a state
+		// directory, as for a library user, the API makes its own; see
+		// httpapi.API.LoginURL.
+		var loginKey []byte
+		if c.System.StatePath != "" && c.DashboardNeedsLogin() {
+			loginKey, err = configstorage.DashboardKey(filepath.Dir(c.System.StatePath))
+			if err != nil {
+				// Not fatal, as the router works without the dashboard.
+				slog.Warn("`mycoria dashboard` cannot log in to the dashboard: let the router write to its state directory", "err", err)
+			}
+		}
+
 		// Create API server.
-		instance.api, err = httpapi.New(instance, apiListener)
+		instance.api, err = httpapi.New(instance, apiListener, loginKey)
+		clear(loginKey) // The API has a copy.
 		if err != nil {
 			return nil, fmt.Errorf("create local http API: %w", err)
 		}

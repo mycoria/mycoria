@@ -282,3 +282,49 @@ func readOnlyDir(t *testing.T, dir string) {
 		t.Skip("a read-only directory is writable here")
 	}
 }
+
+// TestRouterRuns checks that `mycoria dashboard` sees whether a router runs, also
+// one whose PID file was deleted, which only Unix allows, and that the check leaves
+// the state directory to the next router. Without a router, another program could
+// get the login of the dashboard.
+func TestRouterRuns(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	check := func(step string, want bool) {
+		t.Helper()
+		runs, err := routerRuns(dir)
+		if err != nil || runs != want {
+			t.Errorf("%s: got %v with error %v, want %v", step, runs, err, want)
+		}
+	}
+
+	check("never started", false)
+	lock, err := lockState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("running", true)
+	if !onWindows {
+		err = os.Remove(filepath.Join(dir, pidFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("running without its PID file", true)
+	}
+	err = lock.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("stopped", false)
+	lock, err = lockState(dir)
+	if err != nil {
+		t.Fatalf("the check keeps the next router from starting: %v", err)
+	}
+	_ = lock.Close()
+
+	_, err = routerRuns(filepath.Join(dir, "missing"))
+	if (err == nil) != onWindows {
+		t.Errorf("without a state directory, got error %v", err)
+	}
+}
