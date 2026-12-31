@@ -39,8 +39,9 @@ fuzz:
 
 # Run go vet on the whole tree, for every supported platform
 vet:
-    @go vet ./...
+    @GOOS=linux go vet ./...
     @GOOS=windows go vet ./...
+    @GOOS=darwin go vet ./...
 
 # Report known vulnerabilities the code can reach, for every supported platform, with govulncheck pinned in tools/govulncheck/go.mod
 vuln:
@@ -63,6 +64,10 @@ release:
 test-release-scripts:
     @sh scripts/test-release-scripts.sh
 
+# Test the router on a real interface, on macOS only; needs root, so sudo may ask for the password
+test-macos:
+    @sh scripts/test-macos.sh
+
 # Format the code with the formatters that lint checks, as .golangci.yml configures them
 fmt:
     @echo "Formatting code..."
@@ -78,6 +83,6 @@ clean:
     @echo "Cleaning..."
     @rm -rf coverage.out coverage.html cmd/mycoria/dist
 
-# Run everything CI runs, without changing files: lint (with the format check), vet, tests, fuzz smoke test, vulnerability scan, module checks, the tests of the release scripts and the release build
+# Run what CI runs, but the container image check and the tests on Windows and macOS, without changing files: lint (with the format check), vet, tests, fuzz smoke test, vulnerability scan, module checks, the tests of the release scripts and the release build
 check: lint vet cover fuzz vuln modules test-release-scripts release
     @echo "All checks passed!"

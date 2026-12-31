@@ -72,7 +72,7 @@ The [quick start](#quick-start) shows how to get there. Read more on [mycoria.or
 - **Your address is your key.** A router creates a key pair and derives its address from the public key.
   Nobody assigns the address, there is no account, and routers can verify each other by it.
 - **Your apps stay the same.** To your device, Mycoria is a normal IPv6 network. SSH, browsers, web servers
-  and any other program that supports IPv6 work with it unchanged, on Linux and Windows.
+  and any other program that supports IPv6 work with it unchanged, on Linux, macOS and Windows.
 - **Encrypted end to end.** Traffic is encrypted between the routers at its two ends, by default with
   [post-quantum cryptography](#cryptography).
 - **Closed by default.** Anyone can join the network, but that gives them no access to your devices. Incoming
@@ -86,8 +86,8 @@ The [quick start](#quick-start) shows how to get there. Read more on [mycoria.or
 the addresses of both ends, and others can learn which routers yours is connected to. Private addresses
 that change are planned, but not available yet.
 
-**Status:** Mycoria is young and its network is small. It runs on Linux and Windows, but not on macOS or
-phones. Two devices are all you need to get started.
+**Status:** Mycoria is young and its network is small. It runs on Linux, macOS and Windows, but not
+on phones. Two devices are all you need to get started.
 
 ## Resilience
 
@@ -111,8 +111,8 @@ router that others can connect to adds routes for everyone.
 
 Set up two devices, and they can reach each other.
 
-**1. Start a router on each device.** On Linux, it needs root for its network interface. Replace `DE`
-with your country code, or in the US with your state, such as `US-DC`:
+**1. Start a router on each device.** On Linux and macOS, it needs root for its network interface. Replace
+`DE` with your country code, or in the US with your state, such as `US-DC`. On Linux:
 
 ```sh
 curl -fL -o mycoria https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_amd64
@@ -120,6 +120,18 @@ chmod +x mycoria
 sudo ./mycoria config generate DE
 sudo ./mycoria run
 ```
+
+On a Mac with an Apple chip:
+
+```sh
+curl -fL -o mycoria https://github.com/mycoria/mycoria/releases/latest/download/mycoria_darwin_arm64
+chmod +x mycoria
+sudo ./mycoria config generate DE
+sudo ./mycoria run
+```
+
+Use `curl` there, not a browser: the file is not signed by Apple, so macOS blocks it if a browser
+downloaded it.
 
 On Windows, download
 [`mycoria_windows_amd64.exe`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_windows_amd64.exe),
@@ -134,7 +146,7 @@ For other processors, see [Install](#install). To check the file first, see
 [Verifying a download](#verifying-a-download).
 
 **2. Ping one device from the other.** `config generate` printed the address of each device. The dashboard
-at `http://[fd00::b909]` shows it too, with your connections.
+at `http://[fd00::b909]` shows it too, with your connections. On macOS, use `ping6` instead of `ping`.
 
 ```sh
 ping <address of the other device>
@@ -163,8 +175,9 @@ both routers and run `ssh home.myco`. On Linux, `.myco` names
 
 - **Country:** it is part of your address, which keeps routing scalable. A wrong country makes your own
   routes worse. If you leave it out, `config generate` looks it up at reallyfreegeoip.org.
-- **Config and key:** they are stored in `~/.mycoria` of the user who runs the commands, here root. To
-  use another directory, pass `--dir` to both commands. Keep the key private: it controls your address.
+- **Config and key:** they are stored in `~/.mycoria`. With `sudo`, that is root's home directory on Linux,
+  and your own on macOS, where the files then belong to root. To use another directory, pass `--dir` to
+  both commands. Keep the key private: it controls your address.
 - **First connection:** it goes to `bootstrap.mycoria.org`. The router then finds others automatically.
 
 ## Features
@@ -172,7 +185,7 @@ both routers and run `ssh home.myco`. On Linux, `.myco` names
 | Feature | What it does |
 |---|---|
 | Network interface | Lets any program that supports IPv6 reach other devices at their Mycoria address. |
-| `.myco` domains | Resolves names to Mycoria addresses. Linux [needs some setup](https://mycoria.org/install/#dns-on-linux). |
+| `.myco` domains | Resolves names to Mycoria addresses. Linux [needs some setup](https://mycoria.org/install/#dns-on-linux), macOS [none](#install). |
 | Services | Offers your services to everyone, to friends or to single routers. All other incoming connections are blocked. |
 | Service discovery | Lists the services that others advertise, on the dashboard. To advertise one of yours, set `public` and `advertise` on it. |
 | Dashboard | Shows your connections and manages `.myco` names, see the [screenshots](https://mycoria.org/#dashboard-impressions). |
@@ -188,11 +201,20 @@ The [configuration guide](https://mycoria.org/configure/) explains the main sett
 | System | Processors | File |
 |---|---|---|
 | Linux | amd64, arm64, arm/v7 | [`mycoria_linux_amd64`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_amd64), [`_arm64`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_arm64), [`_armv7`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_linux_armv7) |
+| macOS 13 or later | arm64 (Apple chips), amd64 (Intel) | [`mycoria_darwin_arm64`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_darwin_arm64), [`_amd64`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_darwin_amd64) |
 | Windows | amd64, arm64 | [`mycoria_windows_amd64.exe`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_windows_amd64.exe), [`_arm64.exe`](https://github.com/mycoria/mycoria/releases/latest/download/mycoria_windows_arm64.exe) |
 | Linux, as a container | amd64, arm64, arm/v7 | [`ghcr.io/mycoria/mycoria`](#container-image) |
 
-To run Mycoria as a systemd service on Linux, see [`packaging/`](packaging/README.md). To keep the address
-from the quick start, move the files from root's `~/.mycoria` instead of generating new ones.
+Download the macOS files with `curl`, as in the [quick start](#quick-start): macOS blocks them if a browser
+downloaded them.
+
+To run Mycoria as a service, with systemd on Linux or launchd on macOS, see
+[`packaging/`](packaging/README.md). To keep the address from the quick start, stop that router and move
+its files instead of generating new ones:
+
+```sh
+sudo sh -c 'mv ~/.mycoria/* /opt/mycoria/'
+```
 
 Every router needs two things:
 
@@ -225,6 +247,22 @@ Every router needs two things:
 
 </details>
 
+<details>
+<summary>More about <code>.myco</code> names on macOS</summary>
+
+- The router writes the file `/etc/resolver/myco` when it starts, and removes it when it stops. To set the
+  names up yourself, or to turn them off, put your own file there: the router keeps a file that it did not
+  write.
+- After a crash, the file stays until the router starts again. Until then, each lookup of a `.myco` name
+  takes 30 seconds to fail, and it leaves your Mac on the normal network. If you don't start the router
+  again, delete the file.
+- If a configuration profile sets up encrypted DNS on your Mac, such as the one of NextDNS, macOS asks that
+  service for `.myco` names too, and finds none. Exclude the domain `myco` in the profile.
+- While the file exists, Chrome no longer encrypts its DNS lookups by itself, for all names.
+- Two routers on one Mac share the file: the first one that stops ends the names for both.
+
+</details>
+
 ### Verifying a download
 
 Since v0.6.1, each release comes with `SHA256SUMS`, the checksums of its binaries, and with a signed
@@ -235,6 +273,9 @@ binary, keep the binary's original name, and check both:
 sha256sum --ignore-missing -c SHA256SUMS
 gh attestation verify mycoria_linux_amd64 --repo mycoria/mycoria
 ```
+
+On macOS, use `shasum -a 256` instead of `sha256sum`: the one of macOS reports no error if it finds no file
+to check.
 
 The statement is a build provenance attestation, which the workflow run signs through
 [Sigstore](https://www.sigstore.dev/).
@@ -355,7 +396,8 @@ To create an identity of another suite, which has a new address, use `mycoria co
 Install the Go version in [`go.mod`](go.mod), then run `./build` in `cmd/mycoria`.
 
 [`just`](https://github.com/casey/just) runs the other tasks: `just release` builds for every supported
-platform, and `just check` runs everything CI runs.
+platform, and `just check` runs what CI runs, but the tests on Windows and macOS and the check of the
+container image.
 
 ## Contributing
 

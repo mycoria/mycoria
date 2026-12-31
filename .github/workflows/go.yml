@@ -109,8 +109,9 @@ jobs:
       - name: Run go vet
         if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
         run: |
-          go vet ./...
+          GOOS=linux go vet ./...
           GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
 
       # Test in the same job, so that Go and the modules are only set up once.
       # Run the tests even if linting fails, but not on an unverified cache.
@@ -169,8 +170,8 @@ jobs:
       - name: Check that the modules are tidy and match go.sum
         run: sh scripts/check-modules.sh
 
-      # Fails only on vulnerabilities that the code can reach, on Linux or on
-      # Windows. Run it even if the module check fails.
+      # Fails only on vulnerabilities that the code can reach, on Linux,
+      # Windows or macOS. Run it even if the module check fails.
       - name: Run govulncheck
         if: ${{ !cancelled() }}
         run: sh scripts/vuln.sh
@@ -252,7 +253,7 @@ jobs:
   # config/storage, with the CLI and config code around them, which handle
   # paths and file modes; their tests skip what only Unix file modes can show.
   # The Windows code of tun needs a device, and the other packages build the
-  # same for both platforms, which go vet checks for Windows in the lint job.
+  # same for every platform, which go vet checks for Windows in the lint job.
   windows:
     name: Test on Windows
     runs-on: windows-latest
@@ -275,15 +276,47 @@ jobs:
       - name: Run the tests of the packages with Windows code
         run: go test ./cmd/... ./config/...
 
+  # Runs all tests on macOS, as code of several packages differs there, and
+  # then the router on a real interface, which needs root and so cannot be a
+  # Go test. Without a coverage floor: it counts the files that build on
+  # Linux, in the lint job.
+  macos:
+    name: Test on macOS
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # No cache, for the same reason as in the Windows job.
+          cache: false
+
+      - name: Run the tests
+        run: go test ./...
+
+      # With the same script as `just test-macos`. Run it even if a test
+      # fails, as it shows another part of the router.
+      - name: Test the router on a real interface
+        if: ${{ !cancelled() }}
+        run: sh scripts/test-macos.sh
+
   # Publishes the release files of a version tag with
-  # scripts/publish-release.sh, once the lint, supply chain, Windows test and
-  # build jobs have passed. It is the only job that may write to the
-  # repository, so it only builds and uploads. Two runs for one tag, such as a re-run while the first
-  # still runs, take turns, as both could find no release and create one.
+  # scripts/publish-release.sh, once the lint, supply chain, Windows test,
+  # macOS test and build jobs have passed. It is the only job that may write
+  # to the repository, so it only builds and uploads. Two runs for one tag,
+  # such as a re-run while the first still runs, take turns, as both could
+  # find no release and create one.
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [golangci, supply-chain, windows, build]
+    needs: [golangci, supply-chain, windows, macos, build]
     runs-on: ubuntu-latest
     concurrency:
       group: release-${{ github.ref }}

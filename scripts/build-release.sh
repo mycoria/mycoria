@@ -24,6 +24,8 @@ build() {
 build linux amd64
 build linux arm64
 build linux arm 7
+build darwin amd64
+build darwin arm64
 build windows amd64
 build windows arm64
 
@@ -31,7 +33,7 @@ cd dist
 if command -v sha256sum >/dev/null; then
 	sum="sha256sum"
 else
-	sum="shasum -a 256" # macOS has no sha256sum.
+	sum="shasum -a 256" # Older macOS has no sha256sum.
 fi
 # shellcheck disable=SC2086 # One argument per binary, whose names hold no spaces.
 $sum $binaries >SHA256SUMS

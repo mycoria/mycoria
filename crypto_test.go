@@ -340,7 +340,7 @@ func goList(goos string, args ...string) ([]listedPackage, error) {
 
 // supportedOS are the operating systems that Mycoria supports. The code is
 // type-checked for each, so that the tests see the files of all of them.
-var supportedOS = []string{"linux", "windows"}
+var supportedOS = []string{"linux", "windows", "darwin"}
 
 // checkedPackage is a package of the main module, type-checked from source:
 // its non-test files for one of supportedOS, and what the type check found

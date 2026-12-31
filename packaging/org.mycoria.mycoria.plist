@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.mycoria.mycoria</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/mycoria/mycoria</string>
+		<string>run</string>
+		<string>--dir</string>
+		<string>/opt/mycoria</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Restart it after a failure, but not after a clean stop. -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<!-- Seconds to stop before launchd kills it: it saves its state last. -->
+	<key>ExitTimeOut</key>
+	<integer>90</integer>
+	<!-- In the private directory, as the log names the routers it talks to. -->
+	<key>StandardOutPath</key>
+	<string>/opt/mycoria/mycoria.log</string>
+	<key>StandardErrorPath</key>
+	<string>/opt/mycoria/mycoria.log</string>
+</dict>
+</plist>

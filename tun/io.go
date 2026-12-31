@@ -23,12 +23,12 @@ func (d *Device) tunReader(w *mgr.WorkerCtx) error {
 		for i := 0; i < readSegments; i++ {
 			if sizes[i] == 0 {
 				sizes[i] = mtu
-				slices[i] = builder.GetPooledSlice(mtu)
+				slices[i] = builder.GetPooledSlice(readOffset + mtu)
 			}
 		}
 
 		// Read from tun device.
-		segments, err := d.Read(slices, sizes, 0)
+		segments, err := d.Read(slices, sizes, readOffset)
 		if err != nil {
 			// Check if we are done before handling the error.
 			if w.IsDone() {
@@ -66,7 +66,11 @@ func (d *Device) tunReader(w *mgr.WorkerCtx) error {
 			// )
 
 			// Get data from return values.
+			// Move the packet to the start of the slice: the pool takes a slice
+			// back only whole, and data cannot grow to the front. This does
+			// nothing if readOffset is 0.
 			data := slices[i][:sizes[i]]
+			copy(data, slices[i][readOffset:])
 			sizes[i] = 0
 			slices[i] = nil
 
@@ -132,7 +136,7 @@ writeLoop:
 					len(packetData),
 				)
 			}
-		case "windows":
+		default:
 			// written is total bufs written.
 			if written != 1 {
 				w.Error(

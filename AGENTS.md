@@ -39,31 +39,32 @@ network, so what they send each other cannot change in place.
 | `tun` | the TUN device, through wireguard-go |
 | `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on the router's address |
 | `api/httpapi`, `dashboard` | the local HTTP API and the dashboard, with its embedded templates |
-| `api/dns` | the `.myco` resolver and router advertisements |
+| `api/dns` | the `.myco` resolver, router advertisements, and the file in `/etc/resolver` that points macOS to the resolver |
 | `mgr` | managers, workers, tasks, events and alerts; a worker restarts after an error or a panic |
 
-Platform-specific code is split by file name suffix (`_linux`, `_windows`); Mycoria supports
-Linux and Windows. `tools/` and `tools/govulncheck/` are separate Go modules that pin the
-development tools; `scripts/` holds the shell scripts that CI runs, which the `Justfile` runs
-too, all but `publish-release.sh` and `image-tags.sh`: only the release jobs run those, and
-`test-release-scripts.sh` tests them.
+Platform-specific code is split by file name suffix (`_linux`, `_windows`, `_darwin`); Mycoria
+supports Linux, Windows and macOS. `tools/` and `tools/govulncheck/` are separate Go modules
+that pin the development tools; `scripts/` holds the shell scripts that CI runs, which the
+`Justfile` runs too, all but `publish-release.sh` and `image-tags.sh`: only the release jobs
+run those, and `test-release-scripts.sh` tests them.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `just check` | Everything CI runs but the container image check and the tests on Windows: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release script tests, release build |
+| `just check` | Everything CI runs but the container image check and the tests on Windows and macOS: lint (including the format check), vet, tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks, release script tests, release build |
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
 | `just lint` | golangci-lint, in the version pinned in `tools/go.mod`, on the code changed since `new-from-rev` |
 | `just lint-all` | Every lint finding, also in older code |
-| `just vet` | go vet on the whole tree, for Linux and Windows |
+| `just vet` | go vet on the whole tree, for Linux, Windows and macOS |
 | `just cover` | Tests with the race detector; fails below the coverage floor in `scripts/coverage.sh` |
 | `just fuzz` | Every fuzz target for 10s (`FUZZTIME=1m just fuzz` for longer) |
-| `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod`, for Linux and Windows |
+| `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod`, for Linux, Windows and macOS |
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
 | `just release` | The binaries for every supported platform, into `cmd/mycoria/dist` |
 | `just test-release-scripts` | The scripts of the release jobs, against a stub of `gh`; needs `jq` and `sha256sum` |
+| `just test-macos` | The router on a real interface, on macOS only; needs root, through `sudo` |
 
 Without `just`, run the commands from the `Justfile` directly. The `Justfile` sets
 `GOWORK=off`: CI checks this module on its own, and a `go.work` in a parent directory would

@@ -196,8 +196,8 @@ func stateHint(path string, err error) string {
 // tunHint is the hint for a TUN device that cannot be created. It names every
 // cause, as the TUN library does not wrap the error of a missing
 // /dev/net/tun.
-const tunHint = "creating a TUN device needs root (Administrator on Windows), or on Linux the capability CAP_NET_ADMIN " +
-	"and the device /dev/net/tun, which a container must be given; " +
+const tunHint = "creating a TUN device needs root, such as with sudo on macOS (Administrator on Windows), " +
+	"or on Linux the capability CAP_NET_ADMIN and the device /dev/net/tun, which a container must be given; " +
 	"if another router on this host uses the device's name, set system.tunName to another one; " +
 	"a router that only forwards for others can set system.disableTun instead"
 

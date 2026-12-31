@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strings"
 
 	"golang.zx2c4.com/wireguard/tun"
 
@@ -15,15 +14,12 @@ import (
 	"github.com/mycoria/mycoria/state"
 )
 
-// DefaultTunName is the default interface name for the tunnel interface.
-const DefaultTunName = "mycoria"
-
 // Device represents a tun device.
 type Device struct {
 	mgr *mgr.Manager
 
 	linkName  string
-	linkIndex int //nolint:structcheck,unused // Used on linux.
+	linkIndex int //nolint:structcheck,unused // Used on Linux and macOS.
 
 	tun tun.Device
 
@@ -54,6 +50,10 @@ func Create(instance instance) (*Device, error) {
 	linkName := instance.Config().System.TunName
 	if linkName == "" {
 		linkName = DefaultTunName
+	}
+	err := checkTunName(linkName)
+	if err != nil {
+		return nil, err
 	}
 	primaryAddress := netip.PrefixFrom(instance.Identity().IP, 8)
 	if !primaryAddress.IsValid() {
@@ -159,7 +159,7 @@ func (d *Device) applyChromiumWorkaround(mgr *mgr.Manager) error {
 	case err == nil:
 		// Global IPv6 connectivity seems to be available.
 		_ = conn.Close()
-	case strings.Contains(err.Error(), "unreachable"):
+	case isNoRoute(err):
 		// If not route exists, fake it.
 		if err := d.AddRoute(workaroundNet, false); err != nil {
 			return fmt.Errorf("add route: %w", err)

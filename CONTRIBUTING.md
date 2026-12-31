@@ -15,7 +15,8 @@ any node can send it data, so changes are held to a high bar — these files say
    before you write the code.
 2. Install the Go version in `go.mod` and, optionally, [`just`](https://github.com/casey/just).
 3. Make one change per pull request, with tests (see _Tests_ in `AGENTS.md`).
-4. Run `just check` — the same checks as CI — and fix what it reports.
+4. Run `just check` — the checks of CI, but the tests on Windows and macOS and the check of the
+   container image — and fix what it reports.
 5. Open the pull request with the description that `REVIEW.md` asks for.
 
 AI-assisted contributions are welcome. Whoever opens the pull request is responsible for every

@@ -86,12 +86,14 @@ func (srv *Server) Start() error {
 			"err", err,
 		)
 	}
+	srv.addToSystem()
 
 	return nil
 }
 
 // Stop stops the API.
 func (srv *Server) Stop() error {
+	srv.removeFromSystem()
 	if err := srv.dnsServer.Shutdown(); err != nil {
 		srv.mgr.Error("failed to stop dns server", "err", err)
 	}
