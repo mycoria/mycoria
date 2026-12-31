@@ -36,7 +36,7 @@ change in place.
 | `switchr` | switches frames between links by switch label |
 | `router` | frame dispatch, routing, pings (`ping*.go`: hello with the session key exchange, announcements, pong, errors), TUN traffic, connection policy |
 | `state` | per-router sessions: signing, encryption and its key exchange (`session_encryption.go`), replay checks |
-| `storage` | persisted state: `JSONFileStorage`, `MemStorage` |
+| `storage` | persisted state: `JSONFileStorage`, with what the router learns in `state.json` and what the user saves in `saved.json`, and `MemStorage` |
 | `tun` | the TUN device, through wireguard-go |
 | `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on `fd00::b909`, and another one that serves the dashboard on the router's address to the routers in `system.dashboard_for` |
 | `api/httpapi`, `dashboard` | the local HTTP API with what guards it (`visit.go`, and `login.go` if the config asks for a login), and the dashboard, with its embedded templates |

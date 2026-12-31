@@ -102,7 +102,7 @@ func New(instance instance, ln net.Listener, loginKey []byte) (*API, error) {
 	api.httpServer = &http.Server{
 		Handler:      api,
 		ReadTimeout:  time.Second,
-		WriteTimeout: time.Second,
+		WriteTimeout: 10 * time.Second, // A handler that saves something waits for the disk.
 	}
 
 	return api, nil

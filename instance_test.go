@@ -1,6 +1,7 @@
 package mycoria
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,17 +18,27 @@ import (
 	"github.com/mycoria/mycoria/config"
 	configstorage "github.com/mycoria/mycoria/config/storage"
 	"github.com/mycoria/mycoria/m"
+	"github.com/mycoria/mycoria/storage"
 	"github.com/mycoria/mycoria/testutil"
 )
 
+// onWindows is whether the test runs on Windows, which has no Unix file modes.
+const onWindows = runtime.GOOS == "windows"
+
 // TestNewHints checks that a state file that does not load and an API
 // address that does not listen stop the start with a hint: a broken state
-// file, which the router must not replace with an empty state, as it holds
-// the domain mappings; one that the router may not read, here as its mode
-// denies its owner access, which gets the access hint, also for that case
-// and for Windows; one that it may read but not write back, which gets the
-// hint to make it writable, also on Windows, rather than the hint to move it
-// away or to run the router as its owner; and an API address in use.
+// file, which the router must not replace with an empty state, as that of an
+// older release holds the domain mappings; a broken file with what the user
+// saved, which the router must not replace either; one that the router may not
+// read, which gets the access hint and not the one to move it away, as that loses
+// what it holds; domain mappings that the
+// router cannot move to that file; a state file that the router may not read,
+// here as its mode denies its owner access, which gets the access hint, also
+// for that case and for Windows; one that it may read but not write back, which
+// gets the hint to make it writable, also on Windows, rather than the hint to
+// move it away or to run the router as its owner, and so does one in a directory
+// where the router may create no files, which names the directory of the file
+// that a symbolic link points to; and an API address in use.
 func TestNewHints(t *testing.T) {
 	t.Parallel()
 
@@ -47,16 +58,28 @@ func TestNewHints(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		state     string // The state file's content; none if empty.
+		saved     string // The content of saved.json; none if empty.
 		noAccess  bool   // Whether the router may not read the state file.
+		noSaved   bool   // Whether the router may not read saved.json.
 		readOnly  bool   // Whether the router may read but not write it.
+		closedDir bool   // Whether the router may create no files next to it.
+		linked    bool   // Whether the state file is a link into the directory disk.
 		apiListen string
 		hint      string
 	}{
-		{name: "broken state", state: "{", hint: "or move it away to start with an empty state, which loses the domain mappings"},
+		{name: "broken state", state: "{", hint: "or move it away to start with an empty state, which loses the domain mappings in it if an older release wrote it"},
+		{name: "broken saved file", state: "{}", saved: "{", hint: "saved.json, or move it away to start without what you saved in the dashboard"},
+		{name: "unreadable saved file", state: "{}", saved: "{}", noSaved: true, hint: "and give that user access with chmod u+r on it"},
 		{name: "unreadable state", state: "{}", noAccess: true, hint: "and give that user access with chmod u+rw on it, and let that user search the directories that hold it; " +
 			"on Windows, give that user access in its security settings and clear its read-only attribute"},
-		{name: "read-only state", state: "{}", readOnly: true, hint: "back when it stops: make it writable for the user who runs the router, such as with chmod u+w or chown, " +
+		{name: "read-only state", state: "{}", readOnly: true, hint: "when it starts and stops: make it writable for the user who runs the router, such as with chmod u+w or chown, " +
 			"or on Windows by clearing its read-only attribute or giving that user write access in its security settings"},
+		{
+			name: "mappings to move, closed directory", closedDir: true, hint: "let the user who runs the router create files in ",
+			state: `{"mappings": {"a.myco": {"Domain": "a.myco", "Router": "fd00::1", "Created": "2026-01-02T03:04:05Z"}}}`,
+		},
+		{name: "closed directory", state: "{}", closedDir: true, hint: "let that user create files in "},
+		{name: "closed directory of a linked file", state: "{}", closedDir: true, linked: true, hint: "disk, and if the file is mounted by itself"},
 		{name: "API address in use", apiListen: busy.Addr().String(), hint: "set system.apiListen to a free port"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -64,28 +87,68 @@ func TestNewHints(t *testing.T) {
 
 			store := config.Store{System: config.System{DisableTun: true, APIListen: tt.apiListen}}
 			if tt.state != "" {
-				store.System.StatePath = filepath.Join(t.TempDir(), "state.json")
-				err := os.WriteFile(store.System.StatePath, []byte(tt.state), 0o600)
+				dir := t.TempDir()
+				store.System.StatePath = filepath.Join(dir, "state.json")
+				file := store.System.StatePath
+				if tt.linked {
+					file = filepath.Join(dir, "disk", "state.json")
+					err := errors.Join(os.Mkdir(filepath.Dir(file), 0o700), os.Symlink(file, store.System.StatePath))
+					if err != nil {
+						t.Skipf("cannot create a symbolic link here: %v", err) // Windows needs a privilege for it.
+					}
+				}
+				err := os.WriteFile(file, []byte(tt.state), 0o600)
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			if tt.noAccess || tt.readOnly {
-				if runtime.GOOS == "windows" {
-					t.Skip("no Unix file modes")
-				}
-				mode := os.FileMode(0o000)
-				if tt.readOnly {
-					mode = 0o400
-				}
-				err := os.Chmod(store.System.StatePath, mode)
+			if tt.saved != "" {
+				err := os.WriteFile(filepath.Join(filepath.Dir(store.System.StatePath), storage.SavedFileName), []byte(tt.saved), 0o600)
 				if err != nil {
 					t.Fatal(err)
 				}
-				f, err := os.OpenFile(store.System.StatePath, os.O_RDWR, 0)
+			}
+			if tt.noAccess || tt.noSaved || tt.readOnly {
+				if onWindows {
+					t.Skip("no Unix file modes")
+				}
+				mode, file := os.FileMode(0o000), store.System.StatePath
+				if tt.readOnly {
+					mode = 0o400
+				}
+				if tt.noSaved {
+					file = filepath.Join(filepath.Dir(file), storage.SavedFileName)
+				}
+				err := os.Chmod(file, mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f, err := os.OpenFile(file, os.O_RDWR, 0)
 				if err == nil {
 					_ = f.Close() // Only a probe.
 					t.Skip("the file opens here, as for root")
+				}
+			}
+
+			if tt.closedDir {
+				if onWindows {
+					t.Skip("no Unix file modes")
+				}
+				dir := filepath.Dir(store.System.StatePath)
+				if tt.linked {
+					dir = filepath.Join(dir, "disk")
+				}
+				err := os.Chmod(dir, 0o500) //nolint:gosec // A directory, which needs x.
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = os.Chmod(dir, 0o700) //nolint:gosec // A directory; the test's cleanup removes it.
+				})
+				f, err := os.CreateTemp(dir, "")
+				if err == nil {
+					_ = f.Close() // Only a probe.
+					t.Skip("a read-only directory takes files here, as for root")
 				}
 			}
 

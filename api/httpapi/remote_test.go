@@ -301,6 +301,46 @@ func TestRemoteTimeouts(t *testing.T) {
 	}
 }
 
+// TestSlowHandlerAnswers checks that a request of this device gets its answer also
+// if the handler takes seconds, as one that saves something on a slow disk does:
+// the browser would show an error for a change that was saved.
+func TestSlowHandlerAnswers(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ln := &pipeListener{conn: make(chan net.Conn, 1), closed: make(chan struct{})}
+		api, err := New(&testInstance{config: config.MakeTestConfig(config.Store{})}, ln, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(5 * time.Second)
+			_, _ = w.Write([]byte(testAnswer))
+		})
+		err = api.Start()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		server, client := net.Pipe()
+		ln.conn <- server
+		_, err = io.WriteString(client, "GET / HTTP/1.1\r\nHost: router.myco\r\n"+ProgramHeader+": 1\r\nConnection: close\r\n\r\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer, err := io.ReadAll(client)
+		if err != nil || !strings.HasSuffix(string(answer), testAnswer) {
+			t.Errorf("got the answer %q with error %v, want one that ends with %q", answer, err, testAnswer)
+		}
+
+		err = api.Stop()
+		if err != nil {
+			t.Error(err)
+		}
+		api.mgr.Cancel()
+	})
+}
+
 // TestRemoteFailuresNotLogged checks that a request of another router that is
 // refused or fails is not logged at the default level, whatever the reason: a
 // program on one of their devices, which need not be logged in, could else fill

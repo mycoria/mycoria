@@ -257,7 +257,7 @@ func (d *Dashboard) mappingOpenSet(w http.ResponseWriter, r *http.Request) {
 	// Save new mapping.
 	err = d.instance.Storage().SaveMapping(cleanedDomain, routerIP)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to save domain mapping: %s", err), http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("Failed to save domain mapping: %s", err), http.StatusInternalServerError)
 		return
 	}
 

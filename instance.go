@@ -211,21 +211,34 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 	return instance, nil
 }
 
-// stateHint returns the hint for a state file at path that does not load
-// with the error err. Only a file that does not parse gets the hint to move
-// it away, as that loses its domain mappings.
+// stateHint returns the hint for a state file at path that does not load, or for
+// the file with what the user saves next to it, with the error err. Only a file
+// that does not parse gets the hint to move it away, as that loses what it holds.
 func stateHint(path string, err error) string {
+	dir := filepath.Dir(path)
+	saved := filepath.Join(dir, storage.SavedFileName)
 	switch {
+	case errors.Is(err, storage.ErrSavedFile) && errors.Is(err, storage.ErrNotWritable):
+		return "the router moves the domain mappings of " + path + " there: let the user who runs the router create files in " + dir +
+			", and check that its disk is not full"
+	case errors.Is(err, storage.ErrSavedFile) && errors.Is(err, fs.ErrPermission):
+		return configstorage.AccessHint(saved, "u+r")
+	case errors.Is(err, storage.ErrSavedFile):
+		return "repair " + saved + ", or move it away to start without what you saved in the dashboard, such as domain mappings"
 	case errors.Is(err, storage.ErrNotWritable):
 		// Also on a read-only file system, whose error is not
 		// fs.ErrPermission, and for a read-only file of the router's user.
-		return "the router writes " + path + " back when it stops: make it writable for the user who runs the router, " +
+		target, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			dir = filepath.Dir(target) // The router replaces the file that a link points to.
+		}
+		return "the router replaces " + path + " when it starts and stops: make it writable for the user who runs the router, " +
 			"such as with chmod u+w or chown, or on Windows by clearing its read-only attribute or giving that user write access in its security settings, " +
-			"and on a writable file system"
+			"let that user create files in " + dir + ", and if the file is mounted by itself, such as into a container, mount that directory instead"
 	case errors.Is(err, fs.ErrPermission):
 		return configstorage.AccessHint(path, "u+rw") // Stop writes it back.
 	default:
-		return "repair " + path + ", or move it away to start with an empty state, which loses the domain mappings in it"
+		return "repair " + path + ", or move it away to start with an empty state, which loses the domain mappings in it if an older release wrote it"
 	}
 }
 

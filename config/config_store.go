@@ -164,7 +164,8 @@ type System struct { //nolint:maligned
 	// services say.
 	DashboardFor []string `json:"dashboard_for,omitempty" yaml:"dashboard_for,omitempty"`
 	// StatePath is the file in which the router keeps its state: state.json
-	// in the state directory (--state-dir), which storage.UseStateDir sets.
+	// in the state directory (--state-dir), which storage.UseStateDir sets. What
+	// the user saves in the dashboard is in saved.json next to it.
 	// The setting system.statePath is deprecated: it sets the state
 	// directory to its folder, cannot be set together with --state-dir or
 	// --dir, and must name a file called state.json.

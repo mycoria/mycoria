@@ -1,9 +1,12 @@
 package dashboard
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -31,19 +34,20 @@ const (
 const testVersion = "v0.0.0-test"
 
 // testInstance is an instance with only a config, an identity, unless it
-// stands for one with system.disableTun, a DNS server, and, for the tests
-// that call New, the HTTP API.
+// stands for one with system.disableTun, a DNS server, for the tests that
+// change mappings, a storage, and, for the tests that call New, the HTTP API.
 type testInstance struct {
 	config   *config.Config
 	identity *m.Address
 	dns      *dns.Server
+	store    storage.Storage
 	api      *httpapi.API
 }
 
 func (i *testInstance) Version() string           { return testVersion }
 func (i *testInstance) Config() *config.Config    { return i.config }
 func (i *testInstance) Identity() *m.Address      { return i.identity }
-func (i *testInstance) Storage() storage.Storage  { return nil }
+func (i *testInstance) Storage() storage.Storage  { return i.store }
 func (i *testInstance) State() *state.State       { return nil }
 func (i *testInstance) API() *httpapi.API         { return i.api }
 func (i *testInstance) DNS() *dns.Server          { return i.dns }
@@ -248,6 +252,64 @@ func TestMappingOpenPageLookup(t *testing.T) {
 					t.Errorf("page notes the ASCII form: %v, want %v:\n%s", !wantIDN, wantIDN, body)
 				}
 			})
+		}
+	}
+}
+
+// TestMappingChangeFails checks that the dashboard reports a domain mapping that
+// it cannot save or delete, as when the disk is full, instead of going on as if
+// it had; the user would find out only after the next start of the router. The
+// steps run in order on one storage.
+func TestMappingChangeFails(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store, err := storage.NewJSONFileStorage(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Dashboard{mgr: mgr.New("dashboard"), instance: &testInstance{store: store}}
+	err = d.loadTemplates(templateFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const domain = "test.myco"
+	routerIP := m.RoutingAddressPrefix.Addr().Next().String()
+	post := func(handler http.HandlerFunc, form url.Values, actions ...string) *httptest.ResponseRecorder {
+		token, err := d.CreateRequestToken(actions...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		form.Set("nonce", token.Nonce)
+		form.Set("token", token.Token)
+		req := httptest.NewRequest(http.MethodPost, "/open/"+domain+"/"+routerIP+"/?"+form.Encode(), nil)
+		req.SetPathValue("domain", domain)
+		req.SetPathValue("router", routerIP)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+	save := func() *httptest.ResponseRecorder {
+		return post(d.mappingOpenSet, url.Values{}, "create domain mapping", domain, routerIP)
+	}
+	remove := func() *httptest.ResponseRecorder {
+		return post(d.mappingsManage, url.Values{"domain": {domain}, "action": {"delete"}}, "manage domain mapping")
+	}
+
+	if rec := save(); rec.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("saving got status %d: %s", rec.Code, rec.Body)
+	}
+	// A directory that is not empty takes the file's place, which no rename
+	// replaces.
+	saved := filepath.Join(dir, storage.SavedFileName)
+	err = errors.Join(os.Remove(saved), os.MkdirAll(filepath.Join(saved, "x"), 0o700))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func() *httptest.ResponseRecorder{"save": save, "delete": remove} {
+		rec := change()
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "Failed to "+name) {
+			t.Errorf("%s: got status %d with %q, want an error", name, rec.Code, rec.Body)
 		}
 	}
 }

@@ -309,6 +309,10 @@ same dashboard, and also works where `.myco` names do not, as on Linux
 It needs no login: it answers only on this device and under its own names, and refuses what other websites
 ask of it. Other users and programs on the device can use it too.
 
+The `.myco` names that you add in the dashboard are kept in `saved.json` in the state directory, which is
+`~/.mycoria` or the one of `--dir`. Include it in your backups. To keep the state on another disk, move or
+link the whole directory, not single files in it.
+
 `mycoria dashboard table` prints a page as text: `overview`, `discover`, `table`, `mappings` or `info`.
 
 ### With a login

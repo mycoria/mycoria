@@ -12,8 +12,12 @@ var (
 	ErrNotFound = errors.New("not found")
 
 	// ErrNotWritable is the error for a storage file that the storage
-	// cannot write back when it stops.
+	// cannot write, or could not write back when it stops.
 	ErrNotWritable = errors.New("not writable")
+
+	// ErrSavedFile is the error for the file SavedFileName, which holds what
+	// the user saves. If it is not writable, the error is ErrNotWritable too.
+	ErrSavedFile = errors.New("file " + SavedFileName)
 )
 
 // Storage includes all storage interfaces.
@@ -39,7 +43,8 @@ type RouterStorage interface {
 	SaveRouters(routers []*StoredRouter)
 }
 
-// DomainMappingStorage is an interface to a domain mapping storage.
+// DomainMappingStorage is an interface to a domain mapping storage. A change
+// that returns no error is kept, across restarts if the storage has a file.
 type DomainMappingStorage interface {
 	GetMapping(domain string) (router netip.Addr, err error)
 	QueryMappings(search string) ([]StoredMapping, error)

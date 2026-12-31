@@ -147,7 +147,7 @@ func closeDir(l *stateLock) {
 
 // stateDirAccess is the access that the router needs on its state
 // directory: to read it, which locks it, to write it, which creates
-// mycoria.pid and state.json, and to search it, which opens them.
+// mycoria.pid, state.json and saved.json, and to search it, which opens them.
 const stateDirAccess = "u+rwx"
 
 // pidFileError returns the error for a PID file at path that does not open,
