@@ -86,7 +86,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		slog.Info("creating custom listener")
 		apiListener, err = net.Listen("tcp", c.APIListen.String())
 		if err != nil {
-			return nil, fmt.Errorf("listen on %s for API: %w: set system.apiListen to a free port of an address of this host, "+
+			return nil, fmt.Errorf("listen on %s for API: %w: set system.api_listen to a free port of an address of this host, "+
 				"of 1024 or above unless the router runs as root, or stop the program that uses it", c.APIListen, err)
 		}
 	}
@@ -247,8 +247,8 @@ func stateHint(path string, err error) string {
 // /dev/net/tun.
 const tunHint = "creating a TUN device needs root, such as with sudo on macOS (Administrator on Windows), " +
 	"or on Linux the capability CAP_NET_ADMIN and the device /dev/net/tun, which a container must be given; " +
-	"if another router on this host uses the device's name, set system.tunName to another one; " +
-	"a router that only forwards for others can set system.disableTun instead"
+	"if another router on this host uses the device's name, set system.tun_name to another one; " +
+	"a router that only forwards for others can set system.disable_tun instead"
 
 // Version returns the version.
 func (i *Instance) Version() string {

@@ -124,7 +124,7 @@ type peeringRequest struct {
 // offers, so that the other router keeps them until this one shows that it has
 // the new ones; see handlePeeringResponse.
 //
-// The router that is dialled, with router.autoConnect any that announces an
+// The router that is dialled, with router.auto_connect any that announces an
 // address, may be a relay that sends the request of a third router as its own.
 // So the dialing router always sends the ID, which is random if it has no keys
 // with the other one, and looks random to a relay if it has. A relay learns from

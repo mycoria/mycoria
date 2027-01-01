@@ -405,7 +405,7 @@ func TestLoginReturns(t *testing.T) {
 }
 
 // TestURL checks that the URL of the dashboard is one that a browser on the
-// host can open, also if system.apiListen names every address; and that of a
+// host can open, also if system.api_listen names every address; and that of a
 // router whose host cannot open it, the one for other routers.
 func TestURL(t *testing.T) {
 	t.Parallel()

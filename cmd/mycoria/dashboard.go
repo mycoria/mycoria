@@ -34,7 +34,7 @@ var (
 		Short: "Show how to open the dashboard of the router that runs on this host, or print one of its pages",
 		Long: "Print the URL of the dashboard of the router that runs on this host. " +
 			"With a page, such as overview, discover, table, mappings, routers or info, print that page as text instead.\n\n" +
-			"The dashboard needs a login if system.dashboard_login is true in the config, or if system.apiListen is set and system.dashboard_login is not: " +
+			"The dashboard needs a login if system.dashboard_login is true in the config, or if system.api_listen is set and system.dashboard_login is not: " +
 			"then print a URL and a code that log a browser in. " +
 			"The code works once, within 5 minutes, and under every name and address of the dashboard, such as http://localhost:8080 through an SSH tunnel.\n\n" +
 			"If system.dashboard_for names other routers, they can open the dashboard too, at the address that this command prints for them.\n\n" +
@@ -57,7 +57,7 @@ const (
 
 	// openHint tells who set an address to listen on and turned the login off
 	// what that means.
-	openHint = "Everyone who can reach the address in system.apiListen can use the dashboard, as system.dashboard_login is false."
+	openHint = "Everyone who can reach the address in system.api_listen can use the dashboard, as system.dashboard_login is false."
 )
 
 func dashboard(cmd *cobra.Command, args []string) error {
@@ -91,7 +91,7 @@ func dashboard(cmd *cobra.Command, args []string) error {
 	case len(args) == 1 && (dashboardCodeOnly || dashboardURLOnly):
 		return errors.New("--code and --url print no page: drop them, or the page")
 	case len(args) == 1 && !c.DashboardOnDevice():
-		return fmt.Errorf("only the routers in system.dashboard_for can open the dashboard, at %s: to open it on this device too, set system.apiListen, such as to 127.0.0.1:8080", httpapi.RemoteURL(own))
+		return fmt.Errorf("only the routers in system.dashboard_for can open the dashboard, at %s: to open it on this device too, set system.api_listen, such as to 127.0.0.1:8080", httpapi.RemoteURL(own))
 	case len(args) == 1:
 		err = printPage(cmd.Context(), os.Stdout, httpapi.URL(c, own), args[0], login)
 		return defaultPageError(err, known, p.configFile)
@@ -174,7 +174,7 @@ func ownAddress(c *config.Config, p paths, identityFile string) (netip.Addr, err
 func loadLogin(c *config.Config, p paths) (*httpapi.Login, error) {
 	switch {
 	case !c.DashboardOnDevice() && len(c.DashboardFor) == 0:
-		return nil, errors.New("this router has no dashboard, as system.disableTun turns it off: set system.apiListen, such as to 127.0.0.1:8080, " +
+		return nil, errors.New("this router has no dashboard, as system.disable_tun turns it off: set system.api_listen, such as to 127.0.0.1:8080, " +
 			"or system.dashboard_for to the routers that may open it")
 	case !c.DashboardNeedsLogin():
 		return nil, nil //nolint:nilnil // No login is no error.

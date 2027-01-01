@@ -26,8 +26,8 @@ const (
 	pingURL = "icmp6:"
 )
 
-// TestSuiteSettings checks that router.encryptionSuites and
-// router.identitySuites take any supported suites, in the order given, and
+// TestSuiteSettings checks that router.encryption_suites and
+// router.identity_suites take any supported suites, in the order given, and
 // default to every suite, the post-quantum ones preferred; and that a config
 // with a suite that routers do not support, a suite listed twice or an empty
 // list fails to load, so that a typo fails at startup instead of every key
@@ -111,7 +111,7 @@ func TestEncryptionSuitesCopied(t *testing.T) {
 	}
 }
 
-// TestNetworkSize checks that router.networkSize sets how many routers the
+// TestNetworkSize checks that router.network_size sets how many routers the
 // router keeps state of, that it defaults to DefaultNetworkSize, and that a
 // negative one is refused at startup.
 func TestNetworkSize(t *testing.T) {
@@ -130,14 +130,14 @@ func TestNetworkSize(t *testing.T) {
 
 			c := MakeTestConfig(Store{Router: Router{NetworkSize: test.set}})
 			if got := c.NetworkSize(); got != test.want {
-				t.Errorf("router.networkSize %d: got %d, want %d", test.set, got, test.want)
+				t.Errorf("router.network_size %d: got %d, want %d", test.set, got, test.want)
 			}
 		})
 	}
 
 	_, err := Store{Router: Router{NetworkSize: -1}}.parse(true)
 	if err == nil {
-		t.Error("negative router.networkSize accepted")
+		t.Error("negative router.network_size accepted")
 	}
 }
 
@@ -475,7 +475,7 @@ func TestServiceURLProtocols(t *testing.T) {
 }
 
 // TestDashboardNeedsLogin checks that the dashboard asks for a login if the
-// config says so, and also with system.apiListen unless the config says no:
+// config says so, and also with system.api_listen unless the config says no:
 // others may reach that address, and would get in without anyone having decided
 // that.
 func TestDashboardNeedsLogin(t *testing.T) {

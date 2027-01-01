@@ -157,8 +157,8 @@ Other nodes run older releases, and routers keep their config and state across u
   version, a message type, a key exchange type — and the old format keeps working until the
   maintainer ends the transition.
 - **Config files and stored state keep loading**: new fields are optional, and a renamed field
-  still reads its old name. New fields have names in snake_case, such as `dashboard_login`; the
-  older ones in camelCase stay as they are.
+  still reads its old name. Settings have names in snake_case, such as `dashboard_login`;
+  `oldNames` in `config/old_names.go` holds the old names of those that had another one.
 - **Known-answer tests pin the formats**, such as `TestOldAddresses` (`m/address_test.go`). A
   test that fails on its expected bytes means the format changed — fix the code, never the
   expected bytes.

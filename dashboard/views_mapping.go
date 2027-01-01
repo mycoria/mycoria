@@ -244,10 +244,10 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Domain mappings resolve through the DNS server, which runs on the TUN
-	// device that system.disableTun leaves out.
+	// device that system.disable_tun leaves out.
 	dnsServer := d.instance.DNS()
 	if dnsServer == nil {
-		data.Error = "Domain mappings need the TUN device, which system.disableTun turns off."
+		data.Error = "Domain mappings need the TUN device, which system.disable_tun turns off."
 		d.renderStatus(w, r, mappingOpenTemplate, http.StatusServiceUnavailable, data)
 		return
 	}

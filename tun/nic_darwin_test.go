@@ -48,7 +48,7 @@ func TestCheckTunName(t *testing.T) {
 				t.Errorf("refused %q: %v", tt.name, err)
 			case !tt.ok && err == nil:
 				t.Errorf("accepted %q", tt.name)
-			case !tt.ok && !strings.Contains(err.Error(), "system.tunName"):
+			case !tt.ok && !strings.Contains(err.Error(), "system.tun_name"):
 				t.Errorf("the error for %q does not name the setting: %v", tt.name, err)
 			}
 		})
@@ -67,7 +67,7 @@ func TestCreateChecksTunName(t *testing.T) {
 		_ = d.Close()
 		t.Fatal("created a device named utun5a")
 	}
-	if !strings.Contains(err.Error(), "system.tunName") {
+	if !strings.Contains(err.Error(), "system.tun_name") {
 		t.Errorf("the error does not name the setting: %v", err)
 	}
 }

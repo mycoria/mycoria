@@ -118,19 +118,19 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 	// Basic field checks.
 	if c.System.TunName != "" &&
 		!tunNameRegex.MatchString(c.System.TunName) {
-		return nil, fmt.Errorf("system.tunName %q is invalid - it may only contain A-z and 0-9", c.System.TunName)
+		return nil, fmt.Errorf("system.tun_name %q is invalid - it may only contain A-z and 0-9", c.System.TunName)
 	}
 	if c.System.TunMTU != 0 {
 		if c.System.TunMTU < MinTunMTU || c.System.TunMTU > MaxTunMTU {
-			return nil, fmt.Errorf("system.tunMTU %d is invalid - it must be from %d to %d", c.System.TunMTU, MinTunMTU, MaxTunMTU)
+			return nil, fmt.Errorf("system.tun_mtu %d is invalid - it must be from %d to %d", c.System.TunMTU, MinTunMTU, MaxTunMTU)
 		}
 		c.SetTunMTU(c.System.TunMTU)
 	}
-	err := checkSuites("router.encryptionSuites", c.Router.EncryptionSuites)
+	err := checkSuites("router.encryption_suites", c.Router.EncryptionSuites)
 	if err != nil {
 		return nil, err
 	}
-	err = checkSuites("router.identitySuites", c.Router.IdentitySuites)
+	err = checkSuites("router.identity_suites", c.Router.IdentitySuites)
 	if err != nil {
 		return nil, err
 	}
@@ -141,16 +141,16 @@ func (s Store) parse(test bool) (*Config, error) { //nolint:maintidx // Function
 		}
 	}
 	if c.Router.NetworkSize < 0 {
-		return nil, errors.New("router.networkSize must not be negative")
+		return nil, errors.New("router.network_size must not be negative")
 	}
 	if !test && c.System.StatePath != "" && !filepath.IsAbs(c.System.StatePath) {
-		return nil, errors.New("system.statePath must be an absolute path")
+		return nil, errors.New("system.state_path must be an absolute path")
 	}
 	if c.System.APIListen != "" {
 		var err error
 		c.APIListen, err = netip.ParseAddrPort(c.System.APIListen)
 		if err != nil {
-			return nil, errors.New("system.apiListen ist not a valid IP and port")
+			return nil, errors.New("system.api_listen ist not a valid IP and port")
 		}
 	}
 
@@ -571,7 +571,7 @@ func checkSuites(name string, suites []string) error {
 }
 
 // EncryptionSuites returns the suites with which the router sets up encryption
-// with other routers, by preference: router.encryptionSuites, or
+// with other routers, by preference: router.encryption_suites, or
 // m.DefaultEncryptionSuites if it is not set. The caller may change the
 // returned slice.
 func (c *Config) EncryptionSuites() []string {
@@ -583,7 +583,7 @@ func (c *Config) EncryptionSuites() []string {
 
 // AcceptsIdentity returns whether the router accepts other routers' identities
 // of the key pair type t: whether it is the key pair type of a suite of
-// router.identitySuites, or of any supported suite if that is not set.
+// router.identity_suites, or of any supported suite if that is not set.
 func (c *Config) AcceptsIdentity(t crop.KeyPairType) bool {
 	suite, ok := m.SuiteOfKeyPairType(t)
 	if !ok {
@@ -593,7 +593,7 @@ func (c *Config) AcceptsIdentity(t crop.KeyPairType) bool {
 }
 
 // NetworkSize returns how many routers the router keeps state of:
-// router.networkSize, or DefaultNetworkSize if it is not set.
+// router.network_size, or DefaultNetworkSize if it is not set.
 func (c *Config) NetworkSize() int {
 	if c.Router.NetworkSize == 0 {
 		return DefaultNetworkSize
@@ -603,7 +603,7 @@ func (c *Config) NetworkSize() int {
 
 // DashboardNeedsLogin reports whether the dashboard and the API ask for a
 // login: as system.dashboard_login says, or if it is not set, with
-// system.apiListen, whose address other devices, or other services on
+// system.api_listen, whose address other devices, or other services on
 // localhost, may reach.
 func (c *Config) DashboardNeedsLogin() bool {
 	if c.System.DashboardLogin != nil {
@@ -614,7 +614,7 @@ func (c *Config) DashboardNeedsLogin() bool {
 
 // DashboardOnDevice reports whether the device that runs the router can open the
 // dashboard: at the router's own address for it, which needs the TUN device, or
-// at system.apiListen. The routers in DashboardFor open it elsewhere.
+// at system.api_listen. The routers in DashboardFor open it elsewhere.
 func (c *Config) DashboardOnDevice() bool {
 	return !c.System.DisableTun || c.APIListen.IsValid()
 }

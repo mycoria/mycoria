@@ -69,7 +69,7 @@ func (p paths) withConfigDefaults() (paths, error) {
 
 // stateDirOrDefault returns the state directory, ~/.mycoria if no flag sets
 // it. It is looked up only when needed, so that a config that sets the
-// deprecated system.statePath runs without HOME.
+// deprecated system.state_path runs without HOME.
 func (p paths) stateDirOrDefault() (string, error) {
 	if p.stateDir != "" {
 		return p.stateDir, nil
@@ -79,9 +79,13 @@ func (p paths) stateDirOrDefault() (string, error) {
 	return defaultDir("state", "--state-dir")
 }
 
+// statePathSetting names the setting in messages that send the user to it in the
+// config. It is deprecated, so most of the configs that have it have its old name.
+const statePathSetting = "system.state_path (or statePath)"
+
 // stateDirOf returns the state directory: the one that --state-dir or --dir
 // sets, else the folder of statePath, the config's deprecated
-// system.statePath, if it is set, else ~/.mycoria. A statePath together with
+// system.state_path, if it is set, else ~/.mycoria. A statePath together with
 // a directory flag is an error, as is one whose file is not named
 // state.json, the state directory's state file, as the router would start
 // without its state, such as its domain mappings, and leave it behind.
@@ -90,22 +94,22 @@ func (p paths) stateDirOf(statePath string) (string, error) {
 	case statePath == "":
 		return p.stateDirOrDefault()
 	case p.stateDir != "":
-		hint := "remove system.statePath from the config"
+		hint := "remove " + statePathSetting + " from the config"
 		target := filepath.Join(p.stateDir, stateFileName)
 		abs, err := filepath.Abs(target)
 		if err != nil || abs != filepath.Clean(statePath) {
 			hint += fmt.Sprintf(", and to keep the router's state, such as its domain mappings, move %s to %s first, and saved.json next to it if there is one", statePath, target)
 		}
-		return "", fmt.Errorf("system.statePath %s and --state-dir or --dir both set the state directory: %s", statePath, hint)
+		return "", fmt.Errorf("system.state_path %s and --state-dir or --dir both set the state directory: %s", statePath, hint)
 	case filepath.Base(statePath) != stateFileName:
 		// Not a rename in place: another router's statePath may name
 		// state.json in the same folder.
-		return "", fmt.Errorf("system.statePath %s: the router keeps its state in %s in the state directory: "+
-			"move the file to %s in a directory of its own, and replace system.statePath with --state-dir and that directory",
+		return "", fmt.Errorf(statePathSetting+" %s: the router keeps its state in %s in the state directory: "+
+			"move the file to %s in a directory of its own, and replace system.state_path with --state-dir and that directory",
 			statePath, stateFileName, stateFileName)
 	}
 	dir := filepath.Dir(statePath)
-	slog.Warn("system.statePath is deprecated: it sets the state directory to "+dir+": remove it from the config and pass --state-dir "+dir, "statePath", statePath)
+	slog.Warn(statePathSetting+" is deprecated: it sets the state directory to "+dir+": remove it from the config and pass --state-dir "+dir, "statePath", statePath)
 	return dir, nil
 }
 

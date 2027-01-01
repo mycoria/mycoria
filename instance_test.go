@@ -80,7 +80,7 @@ func TestNewHints(t *testing.T) {
 		},
 		{name: "closed directory", state: "{}", closedDir: true, hint: "let that user create files in "},
 		{name: "closed directory of a linked file", state: "{}", closedDir: true, linked: true, hint: "disk, and if the file is mounted by itself"},
-		{name: "API address in use", apiListen: busy.Addr().String(), hint: "set system.apiListen to a free port"},
+		{name: "API address in use", apiListen: busy.Addr().String(), hint: "set system.api_listen to a free port"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

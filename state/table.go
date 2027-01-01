@@ -50,7 +50,7 @@ const (
 var ErrTableFull = errors.New("router table is full")
 
 // ErrIdentityNotAccepted is returned for a router whose identity is of a
-// suite that the config does not accept (router.identitySuites), by AddRouter
+// suite that the config does not accept (router.identity_suites), by AddRouter
 // and by the checks that refuse such a router before verifying it; see
 // IdentityNotAccepted.
 var ErrIdentityNotAccepted = errors.New("identity of a suite that is not accepted")
@@ -103,7 +103,7 @@ func newPins(cfg *config.Config) map[netip.Addr]struct{} {
 // pastLimit is set: for the peer of a handshake on a connection that this
 // router opened, and for a router that answers a hello that this router sent.
 // It returns ErrTableFull if not. It refuses a router whose identity is of a
-// suite that router.identitySuites leaves out, with ErrIdentityNotAccepted.
+// suite that router.identity_suites leaves out, with ErrIdentityNotAccepted.
 // It is safe for concurrent use.
 func (state *State) AddRouter(address *m.PublicAddress, pastLimit bool) error {
 	if !state.instance.Config().AcceptsIdentity(address.Type) {

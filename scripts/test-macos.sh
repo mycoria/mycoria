@@ -86,7 +86,7 @@ trap 'exit 1' HUP INT TERM
 cat >"$work/config.yaml" <<'EOF'
 router:
     listen: ["tcp://127.0.0.1:47369"]
-    autoConnect: false
+    auto_connect: false
 EOF
 "$mycoria" run --dir "$work" --log debug >"$work/log" 2>&1 &
 router=$!

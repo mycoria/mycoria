@@ -41,7 +41,7 @@ const (
 const testVersion = "v0.0.0-test"
 
 // testInstance is an instance with only a config, an identity, unless it
-// stands for one with system.disableTun, a DNS server, for the tests that
+// stands for one with system.disable_tun, a DNS server, for the tests that
 // change what the user saved, a storage and a router, and, for the tests that
 // call New, the HTTP API, and a state for the one that lists routers.
 type testInstance struct {
@@ -66,7 +66,7 @@ func (i *testInstance) Router() *router.Router    { return i.router }
 func (i *testInstance) Peering() *peering.Peering { return nil }
 
 // TestMappingOpenPageErrors checks that the page that opens a domain mapping
-// answers each invalid request, and a router whose system.disableTun leaves
+// answers each invalid request, and a router whose system.disable_tun leaves
 // out the DNS server that mappings need, with the error, the HTTP status of
 // the error and a complete page without the form, as HTML and as text; and,
 // for a domain that does not clean, also an internationalized one, without

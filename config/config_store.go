@@ -6,7 +6,10 @@ import (
 	"github.com/mycoria/mycoria/m"
 )
 
-// Store holds all configuration in a storable format.
+// Store holds all configuration in a storable format. It also reads the names
+// that settings had in v0.6.2, see oldNames, but writes only those here. Decode
+// it with encoding/json or go.yaml.in/yaml/v3: another library for YAML may
+// ignore the old names without an error, or fail.
 type Store struct {
 	Router Router `json:"router,omitempty" yaml:"router,omitempty"`
 	System System `json:"system,omitempty" yaml:"system,omitempty"`
@@ -37,7 +40,7 @@ type Router struct { //nolint:maligned
 
 	// Universe holds the "universe" the router is in.
 	Universe       string `json:"universe,omitempty"       yaml:"universe,omitempty"`
-	UniverseSecret string `json:"universeSecret,omitempty" yaml:"universeSecret,omitempty"`
+	UniverseSecret string `json:"universe_secret,omitempty" yaml:"universe_secret,omitempty"`
 
 	// Isolate constrains outgoing traffic to friends: the connections that
 	// local programs open to other routers, except those on a service's port
@@ -66,13 +69,13 @@ type Router struct { //nolint:maligned
 
 	// AutoConnect specifies whether the router should automatically peer with
 	// other routers (based on live usage data) to improve network flow.
-	AutoConnect bool `json:"autoConnect,omitempty" yaml:"autoConnect,omitempty"`
+	AutoConnect bool `json:"auto_connect,omitempty" yaml:"auto_connect,omitempty"`
 
 	// MinAutoConnect specifies the minimum amount of connections that the router
 	// should automatically connect to in order to improve network flow.
 	// Enables AutoConnect if defined.
 	// Minimum is 1, Defaults to 2.
-	MinAutoConnect int `json:"minAutoConnect,omitempty" yaml:"minAutoConnect,omitempty"`
+	MinAutoConnect int `json:"min_auto_connect,omitempty" yaml:"min_auto_connect,omitempty"`
 
 	// Bootstrap holds peering URLs that the router uses to bootstrap to the network.
 	Bootstrap []string `json:"bootstrap,omitempty" yaml:"bootstrap,omitempty"`
@@ -99,20 +102,20 @@ type Router struct { //nolint:maligned
 	// no suite with another's cannot set up encryption with it: peering with
 	// it fails, and its hellos get no response, so that traffic to it is
 	// dropped.
-	EncryptionSuites []string `json:"encryptionSuites,omitempty" yaml:"encryptionSuites,omitempty"`
+	EncryptionSuites []string `json:"encryption_suites,omitempty" yaml:"encryption_suites,omitempty"`
 
 	// IdentitySuites lists the suites of other routers' identities that the
 	// router accepts: it refuses routers whose identity is of another suite,
 	// and forgets them at startup. The router's own identity need not be of
 	// one of them. It is every supported suite if not set.
-	IdentitySuites []string `json:"identitySuites,omitempty" yaml:"identitySuites,omitempty"`
+	IdentitySuites []string `json:"identity_suites,omitempty" yaml:"identity_suites,omitempty"`
 
 	// NetworkSize is how many routers the router keeps state of, in memory
 	// and in the state file: set it to at least the number of routers in the
 	// network. When it is reached, the router forgets the routers that matter
 	// least, and refuses new ones while all are recent. It is 10,000 if not
 	// set.
-	NetworkSize int `json:"networkSize,omitempty" yaml:"networkSize,omitempty"`
+	NetworkSize int `json:"network_size,omitempty" yaml:"network_size,omitempty"`
 }
 
 // FriendConfig is a trusted router in the network.
@@ -140,11 +143,11 @@ type ServiceConfig struct { //nolint:maligned
 
 // System defines all configuration regarding the system.
 type System struct { //nolint:maligned
-	TunName    string `json:"tunName,omitempty"    yaml:"tunName,omitempty"`
-	TunMTU     int    `json:"tunMTU,omitempty"     yaml:"tunMTU,omitempty"`
-	DisableTun bool   `json:"disableTun,omitempty" yaml:"disableTun,omitempty"`
+	TunName    string `json:"tun_name,omitempty"    yaml:"tun_name,omitempty"`
+	TunMTU     int    `json:"tun_mtu,omitempty"     yaml:"tun_mtu,omitempty"`
+	DisableTun bool   `json:"disable_tun,omitempty" yaml:"disable_tun,omitempty"`
 
-	APIListen string `json:"apiListen,omitempty" yaml:"apiListen,omitempty"`
+	APIListen string `json:"api_listen,omitempty" yaml:"api_listen,omitempty"`
 	// DashboardLogin makes the dashboard and the API ask for a login, with a
 	// code from `mycoria dashboard`, and then answer under every name and
 	// address, such as through an SSH tunnel. Without the login, they serve
@@ -166,12 +169,12 @@ type System struct { //nolint:maligned
 	// StatePath is the file in which the router keeps its state: state.json
 	// in the state directory (--state-dir), which storage.UseStateDir sets. What
 	// the user saves in the dashboard is in saved.json next to it.
-	// The setting system.statePath is deprecated: it sets the state
+	// The setting system.state_path is deprecated: it sets the state
 	// directory to its folder, cannot be set together with --state-dir or
 	// --dir, and must name a file called state.json.
-	StatePath string `json:"statePath,omitempty" yaml:"statePath,omitempty"`
+	StatePath string `json:"state_path,omitempty" yaml:"state_path,omitempty"`
 
-	DisableChromiumWorkaround bool `json:"disableChromiumWorkaround,omitempty" yaml:"disableChromiumWorkaround,omitempty"`
+	DisableChromiumWorkaround bool `json:"disable_chromium_workaround,omitempty" yaml:"disable_chromium_workaround,omitempty"`
 }
 
 // Clone returns a full copy the store.
