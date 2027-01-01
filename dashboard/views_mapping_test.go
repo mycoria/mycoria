@@ -1,8 +1,12 @@
 package dashboard
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -25,25 +29,39 @@ const (
 	acceptText = "text/plain"
 )
 
+// actionSave and actionDelete are the actions of the forms that change what the
+// user saved.
+const (
+	actionSave   = "save"
+	actionDelete = "delete"
+)
+
+// testVersion is the version of a testInstance: a text that a page has only if it
+// shows the version.
+const testVersion = "v0.0.0-test"
+
 // testInstance is an instance with only a config, an identity, unless it
-// stands for one with system.disableTun, a DNS server, and, for the tests
-// that call New, the HTTP API.
+// stands for one with system.disableTun, a DNS server, for the tests that
+// change what the user saved, a storage and a router, and, for the tests that
+// call New, the HTTP API.
 type testInstance struct {
 	config   *config.Config
 	identity *m.Address
 	dns      *dns.Server
+	store    storage.Storage
+	router   *router.Router
 	api      *httpapi.API
 }
 
-func (i *testInstance) Version() string           { return "test" }
+func (i *testInstance) Version() string           { return testVersion }
 func (i *testInstance) Config() *config.Config    { return i.config }
 func (i *testInstance) Identity() *m.Address      { return i.identity }
-func (i *testInstance) Storage() storage.Storage  { return nil }
+func (i *testInstance) Storage() storage.Storage  { return i.store }
 func (i *testInstance) State() *state.State       { return nil }
 func (i *testInstance) API() *httpapi.API         { return i.api }
 func (i *testInstance) DNS() *dns.Server          { return i.dns }
 func (i *testInstance) TunDevice() *tun.Device    { return nil }
-func (i *testInstance) Router() *router.Router    { return nil }
+func (i *testInstance) Router() *router.Router    { return i.router }
 func (i *testInstance) Peering() *peering.Peering { return nil }
 
 // TestMappingOpenPageErrors checks that the page that opens a domain mapping
@@ -117,6 +135,41 @@ func TestMappingOpenPageErrors(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestMappingManualOpen checks that a link to /open leads to the page of the
+// mapping, and never to another host, whatever values it has: any website can
+// link there, and could otherwise use the dashboard's address to lead the user
+// to a page that asks for a login code.
+func TestMappingManualOpen(t *testing.T) {
+	t.Parallel()
+
+	const router = "fd00::1"
+	for _, tt := range []struct {
+		name   string
+		domain string
+		router string
+		want   string
+	}{
+		{"mapping", "test", router, "/open/test.myco/fd00::1/"},
+		{"backslash host", `../\evil.example/x`, "y", "/open/..%2F%5Cevil.example%2Fx.myco/y/"},
+		{"slash host", "..//evil.example/x", "y", "/open/..%2F%2Fevil.example%2Fx.myco/y/"},
+		{"host in the router", "x", `../../\evil.example`, "/open/x.myco/..%2F..%2F%5Cevil.example/"},
+		{"query", "x?a=b#c", "y", "/open/x%3Fa=b%23c.myco/y/"},
+		{"parent directories", "x", "..", "/open/"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			query := url.Values{"domain": {tt.domain}, "router": {tt.router}}
+			rec := httptest.NewRecorder()
+			new(Dashboard).mappingManualOpen(rec, httptest.NewRequest(http.MethodGet, "/open?"+query.Encode(), nil))
+			got := rec.Header().Get("Location")
+			if got != tt.want {
+				t.Errorf("leads to %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -208,6 +261,64 @@ func TestMappingOpenPageLookup(t *testing.T) {
 					t.Errorf("page notes the ASCII form: %v, want %v:\n%s", !wantIDN, wantIDN, body)
 				}
 			})
+		}
+	}
+}
+
+// TestMappingChangeFails checks that the dashboard reports a domain mapping that
+// it cannot save or delete, as when the disk is full, instead of going on as if
+// it had; the user would find out only after the next start of the router. The
+// steps run in order on one storage.
+func TestMappingChangeFails(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store, err := storage.NewJSONFileStorage(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Dashboard{mgr: mgr.New("dashboard"), instance: &testInstance{store: store}}
+	err = d.loadTemplates(templateFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const domain = "test.myco"
+	routerIP := m.RoutingAddressPrefix.Addr().Next().String()
+	post := func(handler http.HandlerFunc, form url.Values, actions ...string) *httptest.ResponseRecorder {
+		token, err := d.CreateRequestToken(actions...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		form.Set("nonce", token.Nonce)
+		form.Set("token", token.Token)
+		req := httptest.NewRequest(http.MethodPost, "/open/"+domain+"/"+routerIP+"/?"+form.Encode(), nil)
+		req.SetPathValue("domain", domain)
+		req.SetPathValue("router", routerIP)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+	save := func() *httptest.ResponseRecorder {
+		return post(d.mappingOpenSet, url.Values{}, "create domain mapping", domain, routerIP)
+	}
+	remove := func() *httptest.ResponseRecorder {
+		return post(d.mappingsManage, url.Values{"domain": {domain}, "action": {actionDelete}}, "manage domain mapping")
+	}
+
+	if rec := save(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("saving got status %d, want one that makes the browser get the site: %s", rec.Code, rec.Body)
+	}
+	// A directory that is not empty takes the file's place, which no rename
+	// replaces.
+	saved := filepath.Join(dir, storage.SavedFileName)
+	err = errors.Join(os.Remove(saved), os.MkdirAll(filepath.Join(saved, "x"), 0o700))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func() *httptest.ResponseRecorder{actionSave: save, actionDelete: remove} {
+		rec := change()
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "Failed to "+name) {
+			t.Errorf("%s: got status %d with %q, want an error", name, rec.Code, rec.Body)
 		}
 	}
 }

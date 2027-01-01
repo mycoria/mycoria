@@ -352,10 +352,10 @@ func writeGenerated(w io.Writer, p paths, stateDir, identityPath, suite string, 
 	// conflicts with a directory flag and else sets the state directory.
 	switch {
 	case written:
-		_, _ = fmt.Fprintf(w, "The router keeps its state in %s\n", statePath)
+		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, and what you save in the dashboard in saved.json next to it\n", statePath)
 	case p.stateDir != "":
 		_, _ = fmt.Fprintf(w, "The router keeps its state in %s; if the config sets system.statePath, "+
-			"move the file that it names to %s, unless it names that file already, to keep the router's state, such as its domain mappings, then remove system.statePath\n", statePath, statePath)
+			"move the file that it names to %s, and saved.json next to it if there is one, unless it names that file already, to keep the router's state, such as its domain mappings, then remove system.statePath\n", statePath, statePath)
 	default:
 		_, _ = fmt.Fprintf(w, "The router keeps its state in %s, unless the config sets system.statePath, whose folder is then the state directory\n", statePath)
 	}

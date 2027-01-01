@@ -24,6 +24,7 @@ type Ance interface {
 	State() *state.State
 	TunDevice() *tun.Device
 	NetStack() *netstack.NetStack
+	DashboardStack() *netstack.NetStack
 	API() *httpapi.API
 	DNS() *dns.Server
 
@@ -39,11 +40,12 @@ type AnceStub struct {
 	IdentityStub     *m.Address
 	FrameBuilderStub *frame.Builder
 
-	StateStub     *state.State
-	TunDeviceStub *tun.Device
-	NetStackStub  *netstack.NetStack
-	APIStub       *httpapi.API
-	DNSStub       *dns.Server
+	StateStub          *state.State
+	TunDeviceStub      *tun.Device
+	NetStackStub       *netstack.NetStack
+	DashboardStackStub *netstack.NetStack
+	APIStub            *httpapi.API
+	DNSStub            *dns.Server
 
 	PeeringStub *peering.Peering
 	SwitchStub  *switchr.Switch
@@ -87,6 +89,12 @@ func (stub *AnceStub) TunDevice() *tun.Device {
 // NetStack returns the local API netstack.
 func (stub *AnceStub) NetStack() *netstack.NetStack {
 	return stub.NetStackStub
+}
+
+// DashboardStack returns the netstack that serves the dashboard to other
+// routers.
+func (stub *AnceStub) DashboardStack() *netstack.NetStack {
+	return stub.DashboardStackStub
 }
 
 // API returns the local http API.

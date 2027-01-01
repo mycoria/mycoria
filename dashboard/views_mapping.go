@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"unicode"
 
@@ -120,9 +121,14 @@ type openMappingData struct {
 	Warning string
 }
 
+// mappingManualOpen sends the browser to the page that opens the mapping in the
+// query. It escapes both values, as any website can link here: with a value such
+// as "../\evil.example", the browser would otherwise leave the dashboard for a
+// host that the link names.
 func (d *Dashboard) mappingManualOpen(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
 	http.Redirect(w, r,
-		fmt.Sprintf("/open/%s.myco/%s/", r.URL.Query().Get("domain"), r.URL.Query().Get("router")),
+		"/open/"+url.PathEscape(query.Get("domain")+config.DefaultDotTLD)+"/"+url.PathEscape(query.Get("router"))+"/",
 		http.StatusTemporaryRedirect,
 	)
 }
@@ -251,7 +257,7 @@ func (d *Dashboard) mappingOpenSet(w http.ResponseWriter, r *http.Request) {
 	// Save new mapping.
 	err = d.instance.Storage().SaveMapping(cleanedDomain, routerIP)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to save domain mapping: %s", err), http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("Failed to save domain mapping: %s", err), http.StatusInternalServerError)
 		return
 	}
 
@@ -274,5 +280,8 @@ func (d *Dashboard) mappingOpenRedirect(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	http.Redirect(w, r, url, http.StatusTemporaryRedirect)
+	// See Other makes the browser get the site, also after the form that saved the
+	// mapping: with Temporary Redirect, it would send the form there, with its request
+	// token.
+	http.Redirect(w, r, url, http.StatusSeeOther) //nolint:gosec // The callers checked that it is a .myco domain.
 }

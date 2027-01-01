@@ -3,6 +3,7 @@
 package storage
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -24,7 +25,8 @@ func (i ownedInfo) Sys() any { return i.sys }
 // that another user, who could read or replace the key whatever its mode,
 // does not own it; that a file whose owner is unknown fails, so that the
 // check fails closed; and that any owner passes in a container, where a
-// bind-mounted secret keeps its owner on the host.
+// bind-mounted secret keeps its owner on the host. The error for another user is
+// ErrForeignKeyFile, by which `mycoria dashboard` gives a hint of its own.
 func TestCheckKeyFileOwner(t *testing.T) {
 	t.Parallel()
 
@@ -63,6 +65,10 @@ func TestCheckKeyFileOwner(t *testing.T) {
 			err := checkKeyFileOwner(test.info, test.container)
 			if (err == nil) != test.ok {
 				t.Fatalf("got %v, want ok %v", err, test.ok)
+			}
+			foreign := test.name == "other user"
+			if errors.Is(err, ErrForeignKeyFile) != foreign {
+				t.Errorf("got %v, want ErrForeignKeyFile: %v", err, foreign)
 			}
 		})
 	}

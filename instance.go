@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"path/filepath"
 	"strings"
 
 	"github.com/mycoria/mycoria/api/dns"
@@ -38,8 +39,10 @@ type Instance struct {
 	state     *state.State
 	tunDevice *tun.Device
 	netstack  *netstack.NetStack
-	api       *httpapi.API
-	dns       *dns.Server
+	// dashboardStack serves the dashboard to other routers.
+	dashboardStack *netstack.NetStack
+	api            *httpapi.API
+	dns            *dns.Server
 
 	peering *peering.Peering
 	switchr *switchr.Switch
@@ -99,7 +102,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		}
 
 		// Create internal network stack.
-		instance.netstack, err = netstack.New(instance, instance.tunDevice)
+		instance.netstack, err = netstack.New(instance, config.DefaultAPIAddress, instance.tunDevice)
 		if err != nil {
 			return nil, fmt.Errorf("create local API netstack: %w", err)
 		}
@@ -123,15 +126,47 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		}
 	}
 
+	// Listen for the routers that may open the dashboard, at this router's address.
+	// They get a network stack of their own, not the host's: so the port is open to
+	// nobody else, and no packet of another router gets into the stack that serves
+	// this device.
+	var remoteListener net.Listener
+	if len(c.DashboardFor) > 0 {
+		instance.dashboardStack, err = netstack.New(instance, identity.IP, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create netstack for the dashboard: %w", err)
+		}
+		remoteListener, err = instance.dashboardStack.ListenTCPForRouters(config.RemoteDashboardPort)
+		if err != nil {
+			return nil, fmt.Errorf("listen for the routers in system.dashboard_for: %w", err)
+		}
+	}
+
 	// Create API server and dashboard, if there is a listener.
 	var dash *dashboard.Dashboard
-	if apiListener != nil {
+	if apiListener != nil || remoteListener != nil {
 		slog.Info("creating api and dashboard")
 
+		// Load the key of the login, if the config asks for one. Without a state
+		// directory, as for a library user, the API makes its own; see
+		// httpapi.API.LoginURL.
+		var loginKey []byte
+		if c.System.StatePath != "" && c.DashboardNeedsLogin() {
+			loginKey, err = configstorage.DashboardKey(filepath.Dir(c.System.StatePath))
+			if err != nil {
+				// Not fatal, as the router works without the dashboard.
+				slog.Warn("`mycoria dashboard` cannot log in to the dashboard: let the router write to its state directory", "err", err)
+			}
+		}
+
 		// Create API server.
-		instance.api, err = httpapi.New(instance, apiListener)
+		instance.api, err = httpapi.New(instance, apiListener, loginKey)
+		clear(loginKey) // The API has a copy.
 		if err != nil {
 			return nil, fmt.Errorf("create local http API: %w", err)
+		}
+		if remoteListener != nil {
+			instance.api.ServeRemote(remoteListener)
 		}
 		// Create dashboard.
 		dash, err = dashboard.New(instance)
@@ -162,6 +197,7 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 		instance.state,
 		instance.tunDevice,
 		instance.netstack,
+		instance.dashboardStack,
 		instance.api,
 		instance.dns,
 
@@ -175,21 +211,34 @@ func New(version string, c *config.Config, identity *m.Address) (*Instance, erro
 	return instance, nil
 }
 
-// stateHint returns the hint for a state file at path that does not load
-// with the error err. Only a file that does not parse gets the hint to move
-// it away, as that loses its domain mappings.
+// stateHint returns the hint for a state file at path that does not load, or for
+// the file with what the user saves next to it, with the error err. Only a file
+// that does not parse gets the hint to move it away, as that loses what it holds.
 func stateHint(path string, err error) string {
+	dir := filepath.Dir(path)
+	saved := filepath.Join(dir, storage.SavedFileName)
 	switch {
+	case errors.Is(err, storage.ErrSavedFile) && errors.Is(err, storage.ErrNotWritable):
+		return "the router moves the domain mappings of " + path + " there: let the user who runs the router create files in " + dir +
+			", and check that its disk is not full"
+	case errors.Is(err, storage.ErrSavedFile) && errors.Is(err, fs.ErrPermission):
+		return configstorage.AccessHint(saved, "u+r")
+	case errors.Is(err, storage.ErrSavedFile):
+		return "repair " + saved + ", or move it away to start without what you saved in the dashboard, such as domain mappings"
 	case errors.Is(err, storage.ErrNotWritable):
 		// Also on a read-only file system, whose error is not
 		// fs.ErrPermission, and for a read-only file of the router's user.
-		return "the router writes " + path + " back when it stops: make it writable for the user who runs the router, " +
+		target, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			dir = filepath.Dir(target) // The router replaces the file that a link points to.
+		}
+		return "the router replaces " + path + " when it starts and stops: make it writable for the user who runs the router, " +
 			"such as with chmod u+w or chown, or on Windows by clearing its read-only attribute or giving that user write access in its security settings, " +
-			"and on a writable file system"
+			"let that user create files in " + dir + ", and if the file is mounted by itself, such as into a container, mount that directory instead"
 	case errors.Is(err, fs.ErrPermission):
 		return configstorage.AccessHint(path, "u+rw") // Stop writes it back.
 	default:
-		return "repair " + path + ", or move it away to start with an empty state, which loses the domain mappings in it"
+		return "repair " + path + ", or move it away to start with an empty state, which loses the domain mappings in it if an older release wrote it"
 	}
 }
 
@@ -241,6 +290,12 @@ func (i *Instance) TunDevice() *tun.Device {
 // NetStack returns the local API netstack.
 func (i *Instance) NetStack() *netstack.NetStack {
 	return i.netstack
+}
+
+// DashboardStack returns the netstack that serves the dashboard to other routers,
+// or nil if system.dashboard_for names none.
+func (i *Instance) DashboardStack() *netstack.NetStack {
+	return i.dashboardStack
 }
 
 // API returns the local http API.

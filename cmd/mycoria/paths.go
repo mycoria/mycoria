@@ -94,7 +94,7 @@ func (p paths) stateDirOf(statePath string) (string, error) {
 		target := filepath.Join(p.stateDir, stateFileName)
 		abs, err := filepath.Abs(target)
 		if err != nil || abs != filepath.Clean(statePath) {
-			hint += fmt.Sprintf(", and to keep the router's state, such as its domain mappings, move %s to %s first", statePath, target)
+			hint += fmt.Sprintf(", and to keep the router's state, such as its domain mappings, move %s to %s first, and saved.json next to it if there is one", statePath, target)
 		}
 		return "", fmt.Errorf("system.statePath %s and --state-dir or --dir both set the state directory: %s", statePath, hint)
 	case filepath.Base(statePath) != stateFileName:

@@ -1,0 +1,9 @@
+{{ if .Page.BadCode }}This code is wrong, too old or was used already. Get a new one.
+
+{{ end -}}
+The dashboard needs a login. On the device that runs Mycoria, as the user who
+runs it or as root, and with the same --dir or similar options as Mycoria, run
+
+  mycoria dashboard           to log a browser in
+  mycoria dashboard overview  to print a page as text: overview, discover,
+                              table, mappings, routers or info

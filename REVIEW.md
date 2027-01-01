@@ -17,8 +17,8 @@ they report. Spend the review on what tools cannot see.
 
 Ask of every changed line: _what can another node, a peer, a local program or a website make
 this code do?_ Any node can send a router frames, pings and announcements; a peer also sends
-peering messages; the dashboard and the local API are reachable from the local machine, and
-from every website its browser opens.
+peering messages; the dashboard and the local API are reachable from the local machine, from
+every website its browser opens and, if the config names some, from other routers.
 
 - **Cryptography goes through crop.** Keys, signatures, key exchanges, key derivation, MACs
   and challenges use [crop](https://github.com/mycoria/crop), with the suite the code names.

@@ -1,0 +1,39 @@
+{{ template "plain.html" . }}
+
+{{ define "title" }}Mycoria Login{{ end }}
+
+{{ define "content" }}
+<div class="container p-3 my-5" style="max-width: 40rem;">
+
+  <h1 class="mb-4">Log in</h1>
+
+  {{ if .Page.BadCode }}
+  <div class="alert alert-danger" role="alert">
+    This code is wrong, too old or was used already. Get a new one.
+  </div>
+  {{ end }}
+
+  <p>
+    Run this command on the device that runs Mycoria, as the user who runs it or as root:
+  </p>
+  <pre class="p-3 bg-body-tertiary">mycoria dashboard</pre>
+  <p>
+    If Mycoria runs with <code>--dir</code> or similar options, add them to the command.
+    Then open the link that it prints, or enter the code:
+  </p>
+
+  <!-- Without an action, the form asks for this page again. -->
+  <form method="GET" class="input-group">
+    {{ range $name, $values := .Page.Query }}{{ range $values }}
+    <input type="hidden" name="{{ $name }}" value="{{ . }}">
+    {{ end }}{{ end }}
+    <input type="text" name="code" class="form-control font-monospace" aria-label="Code"
+      placeholder="Code" autocomplete="off" spellcheck="false" required autofocus>
+    <button type="submit" class="btn btn-success">Log in</button>
+  </form>
+  <p class="mt-3 text-body-tertiary">
+    If this page shows again after a new code, allow cookies for this address.
+  </p>
+
+</div>
+{{ end }}

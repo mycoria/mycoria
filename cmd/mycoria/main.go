@@ -14,7 +14,7 @@ var (
 
 	dirFlag       = pflag.String("dir", "", "set both --config-dir and --state-dir")
 	configDirFlag = pflag.String("config-dir", "", "set the directory of config.yaml and the identity files (default ~/.mycoria)")
-	stateDirFlag  = pflag.String("state-dir", "", "set the state directory, which holds state.json and mycoria.pid (default ~/.mycoria)")
+	stateDirFlag  = pflag.String("state-dir", "", "set the state directory, which holds state.json, saved.json with what you save in the dashboard, mycoria.pid and, if the dashboard needs a login, dashboard-key (default ~/.mycoria)")
 	identityFlag  = pflag.String("identity", "", "set the identity file, instead of the one that router.suite or the config directory selects")
 	configFile    = pflag.String("config", "", "deprecated: set the config file, and --config-dir to its folder")
 	logLevel      = pflag.String("log", "", "set log level")

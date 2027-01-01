@@ -16,29 +16,30 @@ and encrypted end to end; the cryptography comes from [crop](https://github.com/
 
 **Any node can send a router input.** Frames, pings and announcements reach a router from
 nodes it has never met, before anything is authenticated; peers send handshake messages; the
-dashboard and the API are reachable from local programs and from every website that the local
-browser opens. A bug here becomes a stalled router, a hijacked address or traffic that someone
-else can read, on every node that runs the release. Nodes of different releases share one
-network, so what they send each other cannot change in place.
+dashboard and the API are reachable from local programs, from every website that the local
+browser opens and, if the config names some, from other routers. A bug here becomes a stalled
+router, a hijacked address or traffic that someone else can read, on every node that runs the
+release. Nodes of different releases share one network, so what they send each other cannot
+change in place.
 
 ## Layout
 
 | Package | What it holds |
 |---|---|
 | root (`instance.go`) | `Instance`: builds the modules, then starts and stops them through `mgr.Group` |
-| `cmd/mycoria` | the CLI (`run`, `config generate`, `version`) and `build`, which sets the version |
+| `cmd/mycoria` | the CLI (`run`, `config generate`, `dashboard`, `version`) and `build`, which sets the version |
 | `config` | the settings (`Store`, as a config file holds them) and their parsed form, `Config`; no file access, so that a library user sets up a `Config` without files |
-| `config/storage` | reading and writing config files (YAML or JSON) and identity files (`identity.go`), the key file mode checks (`secret.go`), the state directory; only `cmd/mycoria` and the root package import it |
+| `config/storage` | reading and writing config files (YAML or JSON) and identity files (`identity.go`), the key of the dashboard's login (`dashboard.go`), the key file mode checks (`secret.go`), the state directory; only `cmd/mycoria` and the root package import it |
 | `m` | the shared model: addresses and their verification (`address.go`), address ranges and geo markers, the routing table (`table.go`), switch labels, peering URLs |
 | `frame` | frames: the `FrameV2` layout, sealing and signing (`frame_v2_crypto.go`), message types, the pooled `Builder` |
 | `peering` | links to peers: listeners, the handshake (`init.go`), link encryption (`link_frame.go`) |
 | `switchr` | switches frames between links by switch label |
 | `router` | frame dispatch, routing, pings (`ping*.go`: hello with the session key exchange, announcements, pong, errors), TUN traffic, connection policy |
 | `state` | per-router sessions: signing, encryption and its key exchange (`session_encryption.go`), replay checks |
-| `storage` | persisted state: `JSONFileStorage`, `MemStorage` |
+| `storage` | persisted state: `JSONFileStorage`, with what the router learns in `state.json` and what the user saves in `saved.json`, and `MemStorage` |
 | `tun` | the TUN device, through wireguard-go |
-| `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on the router's address |
-| `api/httpapi`, `dashboard` | the local HTTP API and the dashboard, with its embedded templates |
+| `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on `fd00::b909`, and another one that serves the dashboard on the router's address to the routers in `system.dashboard_for` |
+| `api/httpapi`, `dashboard` | the local HTTP API with what guards it (`visit.go`, and `login.go` if the config asks for a login), and the dashboard, with its embedded templates |
 | `api/dns` | the `.myco` resolver, router advertisements, and the file in `/etc/resolver` that points macOS to the resolver |
 | `mgr` | managers, workers, tasks, events and alerts; a worker restarts after an error or a panic |
 
@@ -155,7 +156,8 @@ Other nodes run older releases, and routers keep their config and state across u
   version, a message type, a key exchange type — and the old format keeps working until the
   maintainer ends the transition.
 - **Config files and stored state keep loading**: new fields are optional, and a renamed field
-  still reads its old name.
+  still reads its old name. New fields have names in snake_case, such as `dashboard_login`; the
+  older ones in camelCase stay as they are.
 - **Known-answer tests pin the formats**, such as `TestOldAddresses` (`m/address_test.go`). A
   test that fails on its expected bytes means the format changed — fix the code, never the
   expected bytes.

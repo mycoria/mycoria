@@ -40,6 +40,10 @@ func keyFileMask(f *os.File) fs.FileMode {
 // router's private key; it takes the file's path.
 const keyFileOwnerHint = "chown %s to the user who runs the router, or to root"
 
+// ErrForeignKeyFile is returned for a file with the router's private key that
+// belongs to neither the user who asks nor root.
+var ErrForeignKeyFile = errors.New("it belongs to another user")
+
 // checkKeyFileOwner returns an error if the owner of the file of which info
 // is the Stat may not hold the router's private key. The owner must be the
 // user that the router runs as, or root, as sshd's StrictModes requires of a
@@ -60,7 +64,7 @@ func checkKeyFileOwner(info fs.FileInfo, container bool) error {
 	case !ok:
 		return errors.New("its owner is unknown")
 	case uid != 0 && uid != int64(os.Geteuid()):
-		return fmt.Errorf("it belongs to user %d, who may read or replace it whatever its mode, not to the user who runs the router (%d) or root", uid, os.Geteuid())
+		return fmt.Errorf("%w, %d, who may read or replace it whatever its mode, not to the user who runs the router (%d) or root", ErrForeignKeyFile, uid, os.Geteuid())
 	}
 	return nil
 }

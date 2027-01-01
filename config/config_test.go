@@ -19,10 +19,11 @@ const (
 	solidV1   = "SolidV1"
 )
 
-// The URLs of two websites on one port.
+// The URLs of two websites on one port, and of a ping service.
 const (
-	siteA = "http://a.myco"
-	siteB = "http://b.myco"
+	siteA   = "http://a.myco"
+	siteB   = "http://b.myco"
+	pingURL = "icmp6:"
 )
 
 // TestSuiteSettings checks that router.encryptionSuites and
@@ -239,7 +240,7 @@ func TestServicesSharingPort(t *testing.T) {
 		{
 			name: "public ping",
 			services: []ServiceConfig{
-				{URL: "icmp6:", Public: true},
+				{URL: pingURL, Public: true},
 				{URL: "ping6://b.myco", Public: true},
 			},
 		},
@@ -457,7 +458,7 @@ func TestServiceURLProtocols(t *testing.T) {
 		{"udp://:53", []string{"17-53"}},
 		{"http://", []string{"6-80", "17-80"}},
 		{"https://:8443", []string{"6-8443", "17-8443"}},
-		{"icmp6:", []string{"58-0"}},
+		{pingURL, []string{"58-0"}},
 	} {
 		t.Run(tc.url, func(t *testing.T) {
 			t.Parallel()
@@ -468,6 +469,147 @@ func TestServiceURLProtocols(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("policy keys %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDashboardNeedsLogin checks that the dashboard asks for a login if the
+// config says so, and also with system.apiListen unless the config says no:
+// others may reach that address, and would get in without anyone having decided
+// that.
+func TestDashboardNeedsLogin(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		system System
+		want   bool
+	}{
+		{"default", System{}, false},
+		{"on", System{DashboardLogin: new(true)}, true},
+		{"off", System{DashboardLogin: new(false)}, false},
+		{"own address", System{APIListen: "127.0.0.1:8080"}, true},
+		{"own address, on", System{APIListen: "[::]:80", DashboardLogin: new(true)}, true},
+		{"own address, off", System{APIListen: "[::]:80", DashboardLogin: new(false)}, false},
+	} {
+		got := MakeTestConfig(Store{System: tt.system}).DashboardNeedsLogin()
+		if got != tt.want {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestDashboardFor checks that system.dashboard_for opens only the dashboard's
+// port and ping, only for the routers that it names, and nothing if it is not
+// set; and that a config is refused whose entry names no router, or whose service
+// uses the same port, as the service's policy would else open the dashboard to
+// others.
+func TestDashboardFor(t *testing.T) {
+	t.Parallel()
+
+	const name, laptop, phone, other = "laptop", "fd1f::1", "fd1f::2", "fd1f::3"
+	friends := []FriendConfig{{Name: name, IP: laptop}, {Name: "other", IP: other}}
+
+	c := MakeTestConfig(Store{System: System{DashboardFor: []string{name, phone}}, FriendConfigs: friends})
+	off := MakeTestConfig(Store{FriendConfigs: friends})
+	for _, tt := range []struct {
+		name     string
+		protocol uint8
+		port     uint16
+		src      string
+		want     bool
+	}{
+		{"friend's name", 6, RemoteDashboardPort, laptop, true},
+		{"address", 6, RemoteDashboardPort, phone, true},
+		{"friend that is not named", 6, RemoteDashboardPort, other, false},
+		{"stranger", 6, RemoteDashboardPort, "fd1f::4", false},
+		{"UDP", 17, RemoteDashboardPort, laptop, false},
+		{"ping of a friend", 58, 0, laptop, true},
+		{"ping of an address", 58, 0, phone, true},
+		{"ping of a friend that is not named", 58, 0, other, false},
+		{"ping of a stranger", 58, 0, "fd1f::4", false},
+		{"other port", 6, 80, laptop, false},
+	} {
+		src := netip.MustParseAddr(tt.src)
+		if got := c.CheckInboundTrafficPolicy(tt.protocol, tt.port, src); got != tt.want {
+			t.Errorf("%s: allowed %v, want %v", tt.name, got, tt.want)
+		}
+		if off.CheckInboundTrafficPolicy(tt.protocol, tt.port, src) {
+			t.Errorf("%s: allowed without system.dashboard_for", tt.name)
+		}
+	}
+
+	const onThePort = "tcp://:909"
+	listen := Router{Listen: []string{"tcp:47369"}}
+	for _, tt := range []struct {
+		name  string
+		store Store
+		hint  string // Of the error; empty if the config is valid.
+	}{
+		{"unknown name", Store{System: System{DashboardFor: []string{name, "phone"}}}, "#2 is neither friend name nor IP"},
+		{"empty entry", Store{System: System{DashboardFor: []string{""}}}, "neither friend name nor IP"},
+		{"address outside of Mycoria", Store{System: System{DashboardFor: []string{"2001:db8::1"}}}, "not a valid mycoria address"},
+		{"IPv4 address", Store{System: System{DashboardFor: []string{"192.0.2.1"}}}, "not a valid mycoria address"},
+		{"public service on the port", Store{
+			System:         System{DashboardFor: []string{name}},
+			ServiceConfigs: []ServiceConfig{{Name: "x", URL: onThePort, Public: true}},
+		}, "system.dashboard_for needs TCP port 909"},
+		{"service on the port for the same routers", Store{
+			System:         System{DashboardFor: []string{name}},
+			ServiceConfigs: []ServiceConfig{{Name: "x", URL: onThePort, For: []string{name}}},
+		}, "system.dashboard_for needs TCP port 909"},
+		{"service on the port without the setting", Store{
+			ServiceConfigs: []ServiceConfig{{Name: "x", URL: onThePort, Public: true}},
+		}, ""},
+		{"service on another port", Store{
+			System:         System{DashboardFor: []string{name}},
+			ServiceConfigs: []ServiceConfig{{Name: "x", URL: "http://x.myco", Public: true}},
+		}, ""},
+	} {
+		tt.store.Router, tt.store.FriendConfigs = listen, friends
+		_, err := tt.store.Parse()
+		if (err == nil) != (tt.hint == "") || (err != nil && !strings.Contains(err.Error(), tt.hint)) {
+			t.Errorf("%s: got error %v, want one with %q", tt.name, err, tt.hint)
+		}
+	}
+}
+
+// TestDashboardForPing checks that the routers in system.dashboard_for may ping
+// with every kind of ping service, and that the setting takes nothing from those
+// that the service allows, nor lets others in.
+func TestDashboardForPing(t *testing.T) {
+	t.Parallel()
+
+	const laptop, friend, named, stranger = "fd1f::1", "fd1f::2", "fd1f::3", "fd1f::4"
+	for _, tt := range []struct {
+		name    string
+		service *ServiceConfig // Who may use the ping service; nil if there is none.
+		allowed []string       // Besides the laptop.
+	}{
+		{"no service", nil, nil},
+		{"public", &ServiceConfig{Public: true}, []string{friend, named, stranger}},
+		{"friends", &ServiceConfig{Friends: true}, []string{friend}},
+		{"one router", &ServiceConfig{For: []string{named}}, []string{named}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := Store{
+				System:        System{DashboardFor: []string{laptop}},
+				FriendConfigs: []FriendConfig{{Name: "friend", IP: friend}},
+			}
+			if tt.service != nil {
+				service := *tt.service
+				service.Name, service.URL = "ping", pingURL
+				store.ServiceConfigs = []ServiceConfig{service}
+			}
+			c := MakeTestConfig(store)
+			for _, src := range []string{laptop, friend, named, stranger} {
+				want := src == laptop || slices.Contains(tt.allowed, src)
+				if got := c.CheckInboundTrafficPolicy(58, 0, netip.MustParseAddr(src)); got != want {
+					t.Errorf("ping of %s: allowed %v, want %v", src, got, want)
+				}
 			}
 		})
 	}

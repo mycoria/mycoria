@@ -41,14 +41,16 @@ type Router struct { //nolint:maligned
 
 	// Isolate constrains outgoing traffic to friends: the connections that
 	// local programs open to other routers, except those on a service's port
-	// that the services' policy lets the other router open. Known limits for
+	// that the services' policy lets the other router open, and those on
+	// RemoteDashboardPort to the routers in System.DashboardFor, as the answers
+	// of the dashboard come from that port. Known limits for
 	// a service of a protocol without ports, such as ICMPv6, that routers
-	// that are not friends may use: once such a router sent a packet of the
-	// protocol, also after a local program's packet to it was refused, local
-	// programs can send it to that router for as long as packets flow in
-	// either direction; and while the router keeps as many
-	// entries of connections that other routers may open as it allows, it
-	// drops its replies to such packets.
+	// that are not friends may use, as the routers in System.DashboardFor may:
+	// once such a router sent a packet of the protocol, also after a local
+	// program's packet to it was refused, local programs can send it to that
+	// router for as long as packets flow in either direction; and while the
+	// router keeps as many entries of connections that other routers may open
+	// as it allows, it drops its replies to such packets.
 	Isolate bool `json:"isolate,omitempty" yaml:"isolate,omitempty"`
 
 	// Listen holds the peering URLs to listen on.
@@ -143,8 +145,27 @@ type System struct { //nolint:maligned
 	DisableTun bool   `json:"disableTun,omitempty" yaml:"disableTun,omitempty"`
 
 	APIListen string `json:"apiListen,omitempty" yaml:"apiListen,omitempty"`
+	// DashboardLogin makes the dashboard and the API ask for a login, with a
+	// code from `mycoria dashboard`, and then answer under every name and
+	// address, such as through an SSH tunnel. Without the login, they serve
+	// everyone who can reach the address that they listen on, but only under
+	// their own names and, with APIListen, IP addresses and localhost; and the
+	// routers in DashboardFor.
+	//
+	// If it is not set, only APIListen turns the login on: the default address
+	// exists on the router's device alone, but others may reach that one. See
+	// Config.DashboardNeedsLogin.
+	DashboardLogin *bool `json:"dashboard_login,omitempty" yaml:"dashboard_login,omitempty"`
+	// DashboardFor lists the other routers that may open the dashboard and the
+	// API, at this router's address and RemoteDashboardPort: names of friends, or
+	// addresses. Every user and program on their devices then may, unless
+	// DashboardLogin asks for a login too. It works without a TUN device. With
+	// one, whose system answers, they may also ping this router, whatever the
+	// services say.
+	DashboardFor []string `json:"dashboard_for,omitempty" yaml:"dashboard_for,omitempty"`
 	// StatePath is the file in which the router keeps its state: state.json
-	// in the state directory (--state-dir), which storage.UseStateDir sets.
+	// in the state directory (--state-dir), which storage.UseStateDir sets. What
+	// the user saves in the dashboard is in saved.json next to it.
 	// The setting system.statePath is deprecated: it sets the state
 	// directory to its folder, cannot be set together with --state-dir or
 	// --dir, and must name a file called state.json.

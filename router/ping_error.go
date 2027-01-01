@@ -304,7 +304,7 @@ func (h *ErrorPingHandler) Handle(w *mgr.WorkerCtx, f frame.Frame, hdr *PingHead
 		// A peering handshake with the router sets up new keys in the session
 		// itself, which dropping it would burn, so that the handshake fails:
 		// anyone can make the router send the error at that time, with a frame
-		// in this router's name that does not open. As in handleTun, the
+		// in this router's name that does not open. As in sendPacket, the
 		// handshake is in progress only from its step 2.
 		if h.r.HelloPing.handshakeInProgress(f.SrcIP()) {
 			w.Debug(

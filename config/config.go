@@ -28,6 +28,8 @@ type Config struct {
 	Store
 
 	APIListen netip.AddrPort
+	// DashboardFor holds the addresses of the routers in system.dashboard_for.
+	DashboardFor []netip.Addr
 
 	Friends       []Friend
 	FriendsByName map[string]Friend
@@ -305,6 +307,31 @@ Configure at least one of these settings:
 		}
 	}
 
+	// Parse who may open the dashboard, after the services, so that the error for
+	// a port that both use names this setting.
+	for i, entry := range c.System.DashboardFor {
+		friend, ok := c.FriendsByName[entry]
+		if ok {
+			c.DashboardFor = append(c.DashboardFor, friend.IP)
+			continue
+		}
+		ip, err := netip.ParseAddr(entry)
+		if err != nil {
+			return nil, fmt.Errorf("system.dashboard_for #%d is neither friend name nor IP: %w", i+1, err)
+		}
+		if !m.RoutingAddressPrefix.Contains(ip) {
+			return nil, fmt.Errorf("system.dashboard_for #%d: IP is not a valid mycoria address", i+1)
+		}
+		c.DashboardFor = append(c.DashboardFor, ip)
+	}
+	if len(c.DashboardFor) > 0 {
+		err := c.addInPolicyKey(makePolicyKey(6, RemoteDashboardPort), false, false, c.DashboardFor)
+		if err != nil {
+			return nil, fmt.Errorf("system.dashboard_for needs TCP port %d, which a service uses too: give the service another port: %w", RemoteDashboardPort, err)
+		}
+		c.allowPing(c.DashboardFor)
+	}
+
 	// Parse resolving.
 	c.Resolve = make(map[string]netip.Addr, len(c.ResolveConfig))
 	for domain, ip := range c.ResolveConfig {
@@ -392,6 +419,24 @@ func (c *Config) addInPolicyKey(policyKey string, public bool, friends bool, for
 	c.inPolicy[policyKey] = ipPolicy
 
 	return nil
+}
+
+// allowPing lets the routers in ips ping this one, in addition to those that a
+// service allows it. As every service of ICMPv6 does, it allows them all of
+// ICMPv6, which has no ports to tell a ping from the rest.
+func (c *Config) allowPing(ips []netip.Addr) {
+	ping := makePolicyKey(58, 0)
+	allowed, ok := c.inPolicy[ping]
+	if ok && allowed == nil {
+		return // A service allows everyone.
+	}
+	if !ok {
+		allowed = make(map[netip.Addr]struct{}, len(ips))
+		c.inPolicy[ping] = allowed
+	}
+	for _, ip := range ips {
+		allowed[ip] = struct{}{}
+	}
 }
 
 // CheckInboundTrafficPolicy checks if the given inbound traffic is allowed.
@@ -554,6 +599,24 @@ func (c *Config) NetworkSize() int {
 		return DefaultNetworkSize
 	}
 	return c.Router.NetworkSize
+}
+
+// DashboardNeedsLogin reports whether the dashboard and the API ask for a
+// login: as system.dashboard_login says, or if it is not set, with
+// system.apiListen, whose address other devices, or other services on
+// localhost, may reach.
+func (c *Config) DashboardNeedsLogin() bool {
+	if c.System.DashboardLogin != nil {
+		return *c.System.DashboardLogin
+	}
+	return c.APIListen.IsValid()
+}
+
+// DashboardOnDevice reports whether the device that runs the router can open the
+// dashboard: at the router's own address for it, which needs the TUN device, or
+// at system.apiListen. The routers in DashboardFor open it elsewhere.
+func (c *Config) DashboardOnDevice() bool {
+	return !c.System.DisableTun || c.APIListen.IsValid()
 }
 
 // DevMode returns if the development mode is enabled.

@@ -46,6 +46,9 @@ type Router struct {
 	// deniedConns holds the recent inbound connections that the policy
 	// denied, which get no entry in connStates.
 	deniedConns deniedConns
+	// openedDashboards holds the dashboards of other routers that the programs
+	// on this device opened.
+	openedDashboards openedDashboards
 
 	HelloPing      *HelloPingHandler
 	PingPong       *PingPongHandler
@@ -66,6 +69,7 @@ type instance interface {
 
 	State() *state.State
 	NetStack() *netstack.NetStack
+	DashboardStack() *netstack.NetStack
 	API() *httpapi.API
 
 	TunDevice() *tun.Device
@@ -178,6 +182,11 @@ func (r *Router) Start() error {
 	r.mgr.Go("clean conn states", r.cleanConnStatesWorker)
 	r.mgr.Go("clean ping handlers", r.cleanPingHandlersWorker)
 	r.mgr.Go("clean routing table", r.cleanRoutingTableWorker)
+
+	if r.instance.DashboardStack() != nil {
+		// Only one worker, so that the packets of a connection keep their order.
+		r.mgr.Go("dashboard handler", r.handleDashboardStack)
+	}
 
 	for i := 0; i < runtime.NumCPU(); i++ {
 		r.mgr.Go("router", r.frameHandler)

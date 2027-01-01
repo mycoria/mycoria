@@ -23,7 +23,8 @@ Read this guide before you change or review:
   signing and sealing (`frame/`), sessions (`state/session_encryption.go`,
   `state/session_signing.go`, `state/replay.go`), addresses and suites (`m/address.go`,
   `m/suite.go`), pings and announcements (`router/ping*.go`), identity files
-  (`config/storage/`) and the dashboard's request tokens (`dashboard/request_token.go`);
+  (`config/storage/`), the dashboard's login and visits (`api/httpapi/login.go`,
+  `api/httpapi/visit.go`, `config/storage/dashboard.go`) and its request tokens (`dashboard/request_token.go`);
 - an update of crop or of the `go` line, whose contracts can change, or a change to the
   suites that routers support or allow.
 
@@ -144,8 +145,10 @@ and observers on the LAN or the path are all untrusted:
   timing of its link frames and what these carry in the clear: the header, with the receive
   rate and the ack, the sequence number and, for AES-256-GCM, the nonce. The relays of a frame
   see its header too.
-- **Local programs and websites** reach the dashboard and the API: their requests must not
-  change state without the origin check and a request token.
+- **Local programs and websites** reach the dashboard and the API, and so do the programs on
+  the devices of the routers in `system.dashboard_for`: a website's requests must not read or
+  change anything, nor may those of programs if the config turns the login on; and nothing
+  changes state without the origin check and a request token.
 
 A router keeps its private key and session keys to itself. An attacker who can read the
 process's memory is out of scope: clearing keys only reduces how long they stay there.
@@ -178,8 +181,9 @@ too, for the whole process. What a router accepts is the config's to decide:
 
 ### Domain separation
 
-These labels keep the uses of a key or a hash apart. All but that of the private key check,
-which stays in the router, are wire formats:
+These labels keep the uses of a key or a hash apart. All but those of the private key check
+and of the dashboard, which stay on the router's device and in the browsers that use its
+dashboard, are wire formats:
 
 | Label | Used as | For |
 |---|---|---|
@@ -190,6 +194,9 @@ which stays in the router, are wire formats:
 | `mycoria <suite> session - <purpose> - <class>` (`state/session_encryption.go`) | key context of a session cipher, with the two routers' addresses as the parties | the keys of each suite, purpose, class, pair of routers and direction |
 | `mycoria <suite> session - <purpose> - keys id` (`state/session_encryption.go`) | key context, without a party | the secret of the ID of a session's keys |
 | `mycoria session keys id v1` (`state/session_encryption.go`) | key context under that secret, with a BLAKE3 `ValueHasher` digest of the client's offers as the party | the ID of the keys for these offers |
+| `mycoria dashboard login code` (`api/httpapi/login.go`) | key context of the dashboard key's key maker, with the code's end and nonce as the party | the proof in a login code |
+| `mycoria dashboard login cookie` (`api/httpapi/login.go`) | the same, with the cookie's end and nonce as the party | the proof in a login cookie |
+| `mycoria dashboard login cookie name` (`api/httpapi/login.go`) | the same, without a party | the name of the login cookie |
 
 The purposes are `frames` for the frames between two routers and `link frames` for a link,
 and the classes `priority` and `regular`. crop adds labels of its own to what it derives. The
@@ -382,6 +389,35 @@ key fits it. `WriteIdentity` writes with mode 0600, and over an existing file on
 to replace it. The dashboard shows the config with the private key and the universe secret
 redacted (`dashboard/views.go`).
 
+### The dashboard's login
+
+With `system.dashboard_login: true`, or with `system.apiListen` unless `system.dashboard_login` is
+`false`, who may read the state directory may use the dashboard and the API
+(`api/httpapi/login.go`), and nobody else.
+The router keeps 32 random bytes in `dashboard-key` there, with mode 0600
+(`config/storage/dashboard.go`). It replaces a key file that is open to others by the rules of
+an identity file, without those for provided secrets, and one that holds no key.
+
+- **Codes and cookies** are the same kind of token: an end time, a 16-byte nonce and a 32-byte
+  proof, which `Login.proof` derives from the key with crop's key maker. The context of the
+  derivation says whether it is a code or a cookie, so that neither passes as the other; the end
+  and the nonce, of a fixed size, are the party.
+- **The check** (`Login.checkToken`) bounds the size, compares the proof in constant time and
+  only then reads the end. `Login.markUsed` takes each code once; it holds used codes until they
+  end, and only valid ones, so that nobody without the key can fill it. It forgets them at a
+  restart: a code then works again until it ends, 5 minutes after it was made.
+- **Every handler** needs the login unless it was registered with `API.HandlePublicFunc`, as
+  the assets are.
+- **A cookie** lasts 30 days and cannot be revoked alone: deleting the key file and restarting
+  the router ends every login.
+
+Without the login, everyone who can reach the address may use both. `API.hostAllowed` refuses
+the host names that a website could point at the router, and a visit (`api/httpapi/visit.go`)
+keeps out what websites make a browser request: its cookie holds 32 random bytes, the same for
+every browser until the router restarts, which `API.visiting` compares in constant time. It is no
+secret from programs that reach the address, which can get one as a browser does: it shows that a
+browser loaded a page of the dashboard before, not who asks.
+
 ### The universe secret
 
 `router.universe` separates networks, and `router.universeSecret` keeps others out of one.
@@ -445,8 +481,9 @@ that are missing, with their first two columns, which stay as they are.
 trusted sources, not every one:
 
 - **peer**: another node or peer;
-- **storage**: the config, an identity file or the state file;
-- **request**: an HTTP request to the dashboard, from a local program or any website;
+- **storage**: the config, an identity file, the state file or the dashboard's key file;
+- **request**: an HTTP request to the dashboard, from a local program, any website or a
+  program on the device of a router in `system.dashboard_for`;
 - **local**: the router itself, such as its own keys, constants and what it generated.
 
 **Checked** names what the call site relies on and how it holds.
@@ -459,8 +496,17 @@ holds for the new release, and a change of the `go` line calls for the same chec
 
 | Call site | Callee | Purpose | Input | Checked |
 |---|---|---|---|---|
+| `api/httpapi/http.go` `New` | `crop.NewSecret` | 32-byte key of the login, without a state directory | local | constant size; stays in the process |
+| `api/httpapi/login.go` `Login.checkToken` | `crypto/subtle.ConstantTimeCompare` | compare the proof of a code or a cookie | request | constant time; both of 32 bytes, as the size of the token is checked first |
+| `api/httpapi/login.go` `Login.newToken` | `crypto/rand.Read` | 16-byte nonce of a code or a cookie | local | never fails; tells codes apart, so that each works once |
+| `api/httpapi/login.go` `Login.proof` | `crop.KeyMaker.DeriveKey` | proof that who made a code or a cookie has the key | request, local | own context for each use; party of fixed size; never burned |
+| `api/httpapi/login.go` `NewLogin` | `crop.KeyMaker.DeriveKey`, `crop.SolidV1`, `crop.Suite.NewKeyMaker` | key maker of the login, and the name of its cookie | storage, local | own copy of the key; crop: at least 32 bytes, not zeros; own context |
+| `api/httpapi/visit.go` `API.visiting` | `crypto/subtle.ConstantTimeCompare` | compare the cookie of a visit | request | constant time; the length of the cookie is public, and the router's is never empty |
+| `api/httpapi/visit.go` `newVisitToken` | `crop.NewSecret` | 32-byte cookie of a visit | local | constant size; new at each start |
 | `cmd/mycoria/generate.go` `generate` | `crop.Suite.KeyPairType` | identity key pair type to generate | local | suite from `m.GetSuite` |
+| `config/storage/dashboard.go` `DashboardKey` | `crop.NewSecret` | key of the dashboard's login | local | constant size; written with mode 0600 |
 | `dashboard/dashboard.go` `New` | `crypto/rand.Read` | 32-byte secret of the request tokens | local | never fails; stays in the process |
+| `dashboard/dashboard.go` `filesETag` | `crop.Hash.New`, `crop.NewValueHasher`, `crop.ValueHasher.Add`, `crop.ValueHasher.AddString`, `crop.ValueHasher.Sum` | ETag of the dashboard's assets | local | constant hash name; protects nothing, tells the files of releases apart |
 | `dashboard/request_token.go` `Dashboard.CheckRequestToken` | `crypto/subtle.ConstantTimeCompare` | compare a request's token | request | constant time; the length of a token is public |
 | `dashboard/request_token.go` `Dashboard.CreateRequestToken` | `crypto/rand.Read` | 8-byte nonce of a request token | local | never fails; makes tokens differ, the secret keeps them from being forged |
 | `dashboard/request_token.go` `Dashboard.calculateToken` | `crop.Hash.New`, `hash.Hash.Reset`, `hash.Hash.Sum`, `hash.Hash.Write` | keyed BLAKE2b-256 token over the secret, the nonce and the actions | request, local | constant hash name; the secret goes first; state reset after use |

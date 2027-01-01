@@ -57,24 +57,18 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 	// Parse important fields.
 	src := netip.AddrFrom16([16]byte(packetData[8:24]))
 	dst := netip.AddrFrom16([16]byte(packetData[24:40]))
-	var (
-		srcPort uint16
-		dstPort uint16
-	)
-	protocol := packetData[6]
-	if protocol == 6 || protocol == 17 {
-		// TODO: Handle additional IPv6 headers.
-		srcPort = m.GetUint16(packetData[40:42])
-		dstPort = m.GetUint16(packetData[42:44])
-	}
 
 	// DEBUG:
 	// prot := packetData[6]
 	// fmt.Printf("packet: %s %s %d\n", src, dst, prot)
 
 	// Raw packet handling.
-	if dst == config.DefaultAPIAddress {
-		// Submit packet to API if going to API IP.
+	if dst == config.DefaultAPIAddress && src == routerIP {
+		// Submit packet to API if going from this host to API IP. A host that
+		// forwards IPv6 also passes on packets of other machines and of
+		// containers. The source check below drops them, so that they cannot
+		// use the dashboard and the DNS server. A known limit: packets that
+		// this host gives its own address with NAT look like its own.
 		r.instance.NetStack().SubmitPacket(packetData)
 		return
 	}
@@ -109,6 +103,33 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 		)
 		return
 	}
+
+	r.sendPacket(w, packetData, r.sendICMP6)
+}
+
+// sendICMP6Func answers the local sender of a packet, at the address to, with an
+// ICMPv6 error.
+type sendICMP6Func func(to netip.Addr, icmpMsg icmp.Message) error
+
+// sendPacket sends a packet, from this router's address to another router's, if
+// the policy allows it, and answers its sender through sendICMP6 if it does not.
+// The packet is of the TUN device or a stack of this router: IPv6 with a header
+// of at least 4 bytes in it. It does not keep the packet.
+func (r *Router) sendPacket(w *mgr.WorkerCtx, packetData []byte, sendICMP6 sendICMP6Func) {
+	// Parse important fields.
+	src := netip.AddrFrom16([16]byte(packetData[8:24]))
+	dst := netip.AddrFrom16([16]byte(packetData[24:40]))
+	var (
+		srcPort uint16
+		dstPort uint16
+	)
+	protocol := packetData[6]
+	if protocol == 6 || protocol == 17 {
+		// TODO: Handle additional IPv6 headers.
+		srcPort = m.GetUint16(packetData[40:42])
+		dstPort = m.GetUint16(packetData[42:44])
+	}
+
 	// Check policy.
 	key := connStateKey{
 		localIP:    src,
@@ -126,7 +147,8 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 	}
 	// Return network response if not allowed.
 	if status != connStatusAllowed {
-		if err := r.respondWithError(src, packetData, status); err != nil {
+		err := respondWithError(sendICMP6, src, packetData, status)
+		if err != nil {
 			w.Debug(
 				"failed to send icmp error",
 				"err", err,
@@ -182,7 +204,8 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 
 		case status = <-statusUpdate:
 			// Connection status changed.
-			if err := r.respondWithError(src, packetData, status); err != nil {
+			err := respondWithError(sendICMP6, src, packetData, status)
+			if err != nil {
 				w.Debug(
 					"failed to send icmp error",
 					"err", err,
@@ -222,7 +245,8 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 	dstMTU := session.TunMTU()
 	if dstMTU != 0 && len(packetData) > dstMTU {
 		// Packet is too big for MTU, notify OS.
-		if err := r.sendICMP6PacketTooBig(src, dstMTU, packetData); err != nil {
+		err := sendICMP6PacketTooBig(sendICMP6, src, dstMTU, packetData)
+		if err != nil {
 			w.Debug(
 				"failed to send icmp6 packet too big error",
 				"err", err,
@@ -232,7 +256,7 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 	}
 
 	// Make new frame from data.
-	// TODO: Stop copying data. (Don't forget about the ReturnPooledSlice above!)
+	// TODO: Stop copying data. (Don't forget about the ReturnPooledSlice in handleTunPacket!)
 	f, err := r.instance.FrameBuilder().NewFrameV2(
 		r.instance.Identity().IP, dst,
 		frame.NetworkTraffic,
@@ -271,32 +295,32 @@ func (r *Router) handleTunPacket(w *mgr.WorkerCtx, packetData []byte) { //nolint
 	session.RecordTraffic(openedHere)
 }
 
-func (r *Router) respondWithError(to netip.Addr, packetData []byte, status connStatus) error {
+func respondWithError(send sendICMP6Func, to netip.Addr, packetData []byte, status connStatus) error {
 	// Note: packetData must be copied!
 
 	switch status {
 	case connStatusUnreachable:
 		// Reply with ICMP error 1.3: "address unreachable".
 		// r.mgr.Debug("sent icmp error 1.3 address unreachable")
-		return r.sendICMP6Unreachable(to, 3, packetData)
+		return sendICMP6Unreachable(send, to, 3, packetData)
 
 	case connStatusProhibited:
 		// Denied locally.
 		// Reply with ICMP error 1.1: "communication with destination administratively prohibited".
 		// r.mgr.Debug("sent icmp error 1.1 administratively prohibited")
-		return r.sendICMP6Unreachable(to, 1, packetData)
+		return sendICMP6Unreachable(send, to, 1, packetData)
 
 	case connStatusDenied:
 		// Denied by remote.
 		// Reply with ICMP error 1.5: "source address failed ingress/egress policy".
 		// r.mgr.Debug("sent icmp error 1.5 denied: failed policy")
-		return r.sendICMP6Unreachable(to, 5, packetData)
+		return sendICMP6Unreachable(send, to, 5, packetData)
 
 	case connStatusRejected:
 		// Rejected for technical or operational reason.
 		// Reply with ICMP error 1.6: "reject route to destination".
 		// r.mgr.Debug("sent icmp error 1.6 reject route")
-		return r.sendICMP6Unreachable(to, 6, packetData)
+		return sendICMP6Unreachable(send, to, 6, packetData)
 
 	case connStatusUnknown, connStatusAllowed:
 		fallthrough
@@ -306,13 +330,13 @@ func (r *Router) respondWithError(to netip.Addr, packetData []byte, status connS
 	}
 }
 
-func (r *Router) sendICMP6Unreachable(to netip.Addr, code int, packetData []byte) error {
+func sendICMP6Unreachable(send sendICMP6Func, to netip.Addr, code int, packetData []byte) error {
 	packetBody := packetData
 	if len(packetBody) > 48 {
 		packetBody = packetBody[:48]
 	}
 
-	return r.sendICMP6(to, icmp.Message{
+	return send(to, icmp.Message{
 		Type: ipv6.ICMPTypeDestinationUnreachable,
 		Code: code,
 		Body: &icmp.DstUnreach{
@@ -321,13 +345,13 @@ func (r *Router) sendICMP6Unreachable(to netip.Addr, code int, packetData []byte
 	})
 }
 
-func (r *Router) sendICMP6PacketTooBig(to netip.Addr, mtu int, packetData []byte) error {
+func sendICMP6PacketTooBig(send sendICMP6Func, to netip.Addr, mtu int, packetData []byte) error {
 	packetBody := packetData
 	if len(packetBody) > 48 {
 		packetBody = packetBody[:48]
 	}
 
-	return r.sendICMP6(to, icmp.Message{
+	return send(to, icmp.Message{
 		Type: ipv6.ICMPTypePacketTooBig,
 		Body: &icmp.PacketTooBig{
 			MTU:  mtu,
@@ -336,6 +360,7 @@ func (r *Router) sendICMP6PacketTooBig(to netip.Addr, mtu int, packetData []byte
 	})
 }
 
+// sendICMP6 sends an ICMPv6 error to the TUN device.
 func (r *Router) sendICMP6(to netip.Addr, icmpMsg icmp.Message) error {
 	// Build ICMP packet.
 	icmpData, err := icmpMsg.Marshal(

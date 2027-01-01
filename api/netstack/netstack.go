@@ -1,9 +1,13 @@
 package netstack
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -26,7 +30,26 @@ import (
 	"github.com/mycoria/mycoria/tun"
 )
 
-var apiAddress = netip.MustParseAddr("fd00::b909")
+// The limits of ListenTCPForRouters.
+const (
+	// maxWaitingConns is how many connections wait until the listener accepts
+	// them; the stack drops more, whose routers then try again.
+	maxWaitingConns = 100
+	// maxKeptConns is how many accepted connections are in use at a time, by the
+	// server or by the stack, see routerListener. All other routers share it, so a
+	// program on the device of one of them can keep the others waiting, but not
+	// this device, whose connections do not count.
+	maxKeptConns = 100
+	// maxReceiveBuffer is how many bytes of a connection the stack keeps until
+	// they are read. Requests are small.
+	maxReceiveBuffer = 64 << 10
+	// maxSendBuffer is how many bytes of an answer the stack keeps until the other
+	// router acknowledges them: enough for the biggest file of the dashboard.
+	maxSendBuffer = 256 << 10
+	// closeTimeout is how long the stack keeps a connection at most after the server
+	// closed it: longer than the rest of an answer takes over a slow link.
+	closeTimeout = 10 * time.Second
+)
 
 // NetStack is virtual network stack to attach services to.
 type NetStack struct {
@@ -51,15 +74,17 @@ type instance interface {
 	API() *httpapi.API
 }
 
-// New returns an initialized API connected to the given tun device.
-// Input packets must be submitted manually using SubmitPacket().
-func New(instance instance, tunDevice *tun.Device) (*NetStack, error) {
+// New returns a network stack with the address, connected to the given tun
+// device. Input packets must be submitted manually using SubmitPacket(). If
+// tunDevice is nil, so must the packets that it sends be taken from it, using
+// ReadPacket().
+func New(instance instance, address netip.Addr, tunDevice *tun.Device) (*NetStack, error) {
 	ns := &NetStack{
 		mgr:       mgr.New("netstack"),
 		instance:  instance,
 		nicID:     1,
 		tunDevice: tunDevice,
-		address:   apiAddress,
+		address:   address,
 	}
 
 	// Create network stack.
@@ -102,7 +127,9 @@ func (ns *NetStack) Manager() *mgr.Manager {
 
 // Start starts the API stack.
 func (ns *NetStack) Start() error {
-	ns.mgr.Go("response packet handler", ns.handleResponsePackets)
+	if ns.tunDevice != nil {
+		ns.mgr.Go("response packet handler", ns.handleResponsePackets)
+	}
 
 	return nil
 }
@@ -112,7 +139,7 @@ func (ns *NetStack) Stop() error {
 	return nil
 }
 
-// ListenTCP returns a new listener on the given port of the API address.
+// ListenTCP returns a new listener on the given port of the stack's address.
 func (ns *NetStack) ListenTCP(port uint16) (net.Listener, error) {
 	ln, err := gonet.ListenTCP(ns.stack, tcpip.FullAddress{
 		NIC:  ns.nicID,
@@ -126,7 +153,121 @@ func (ns *NetStack) ListenTCP(port uint16) (net.Listener, error) {
 	return ln, nil
 }
 
-// ListenUDP returns a new listener on the given port of the API address.
+// ListenTCPForRouters is ListenTCP for connections of other routers. It bounds
+// what they can make the router keep: by default, 4096 connections could wait with
+// 1 MB each, and as much of the answer to each request would stay for many minutes
+// if they do not acknowledge it, also after the server closed the connection. It
+// accepts at most maxKeptConns connections at a time, see routerListener. The
+// sizes of the buffers apply to every connection of the stack.
+func (ns *NetStack) ListenTCPForRouters(port uint16) (net.Listener, error) {
+	bufferSize := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: maxReceiveBuffer, Max: maxReceiveBuffer}
+	tErr := ns.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &bufferSize)
+	if tErr != nil {
+		return nil, fmt.Errorf("failed to set the TCP receive buffer of the netstack: %v", tErr)
+	}
+	sendBufferSize := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: maxSendBuffer, Max: maxSendBuffer}
+	tErr = ns.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sendBufferSize)
+	if tErr != nil {
+		return nil, fmt.Errorf("failed to set the TCP send buffer of the netstack: %v", tErr)
+	}
+
+	// gonet.ListenTCP does the same with a fixed number of waiting connections.
+	var wq waiter.Queue
+	ep, tErr := ns.stack.NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
+	if tErr != nil {
+		return nil, fmt.Errorf("failed to create TCP endpoint on netstack: %v", tErr)
+	}
+	tErr = ep.Bind(tcpip.FullAddress{
+		NIC:  ns.nicID,
+		Addr: tcpip.AddrFromSlice(ns.address.AsSlice()),
+		Port: port,
+	})
+	if tErr != nil {
+		ep.Close()
+		return nil, fmt.Errorf("failed to bind TCP endpoint on netstack: %v", tErr)
+	}
+	tErr = ep.Listen(maxWaitingConns)
+	if tErr != nil {
+		ep.Close()
+		return nil, fmt.Errorf("failed to listen with TCP on netstack: %v", tErr)
+	}
+	return gonet.NewTCPListener(ns.stack, &wq, &routerListener{Endpoint: ep, wq: &wq}), nil
+}
+
+// routerListener is the endpoint of a listener for other routers. It accepts a
+// connection only while fewer than maxKeptConns of those that it accepted before
+// are in use. One counts until both sides are done with it. The server has closed
+// it: a router that resets each of its connections could else have ever more
+// requests served at the same time. And the stack has dropped it: a router that
+// asks for file after file and acknowledges none could else make the stack keep
+// ever more answers.
+type routerListener struct {
+	tcpip.Endpoint
+
+	wq   *waiter.Queue // Of the listener, not of a connection.
+	kept atomic.Int32
+}
+
+// Accept returns the next connection that waits, and its queue. If none waits, or
+// if enough of them are in use, it returns ErrWouldBlock, and the listener's
+// queue gets an event when it is worth another try. Not safe for concurrent use:
+// http.Server accepts in one goroutine.
+func (l *routerListener) Accept(peer *tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, tcpip.Error) {
+	// A closed listener must return its error, or its server would not stop.
+	if l.kept.Load() >= maxKeptConns && tcpState(l) == tcp.StateListen {
+		return nil, nil, &tcpip.ErrWouldBlock{}
+	}
+	ep, wq, tErr := l.Endpoint.Accept(peer)
+	if tErr != nil {
+		return nil, nil, tErr
+	}
+
+	l.kept.Add(1)
+	conn := &routerConn{Endpoint: ep, dropped: sync.OnceFunc(func() {
+		l.kept.Add(-1)
+		l.wq.Notify(waiter.ReadableEvents)
+	})}
+	conn.entry = waiter.NewFunctionEntry(waiter.EventHUp, func(waiter.EventMask) { conn.check() })
+	wq.EventRegister(&conn.entry)
+	return conn, wq, nil
+}
+
+// routerConn is the endpoint of a connection that a routerListener accepted.
+type routerConn struct {
+	tcpip.Endpoint
+
+	entry   waiter.Entry // Calls check.
+	dropped func()       // Makes the listener stop counting the connection.
+	closing sync.Once
+	// abort drops the connection at the end of closeTimeout; nil until Close.
+	abort atomic.Pointer[time.Timer]
+}
+
+// check tells the listener if both the server and the stack are done with the
+// connection. The stack also calls it earlier, such as when the other router has
+// acknowledged everything, so it looks at the state.
+func (c *routerConn) check() {
+	abort, state := c.abort.Load(), tcpState(c)
+	if abort == nil || (state != tcp.StateClose && state != tcp.StateError) {
+		return
+	}
+	abort.Stop() // Not needed, and it keeps the connection in memory.
+	c.dropped()
+}
+
+// tcpState returns the state of a TCP endpoint.
+func tcpState(ep tcpip.Endpoint) tcp.EndpointState {
+	return tcp.EndpointState(ep.State()) //nolint:gosec // State returns it as a uint32.
+}
+
+// Close closes the connection. The stack goes on to send the rest of the answer,
+// but drops it after closeTimeout.
+func (c *routerConn) Close() {
+	c.closing.Do(func() { c.abort.Store(time.AfterFunc(closeTimeout, c.Abort)) })
+	c.Endpoint.Close() // Calls check if the stack dropped the connection before.
+}
+
+// ListenUDP returns a new listener on the given port of the stack's address.
 func (ns *NetStack) ListenUDP(port uint16) (net.PacketConn, error) {
 	var wq waiter.Queue
 	ep, err := ns.stack.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
@@ -159,37 +300,51 @@ func (ns *NetStack) SubmitPacket(packet []byte) {
 	// TODO: Can we return the pooled buffer?
 }
 
+// ReadPacket returns the next packet that a stack without a tun device sends,
+// which the caller owns. It waits for one, and returns nil when ctx ends.
+func (ns *NetStack) ReadPacket(ctx context.Context) []byte {
+	return ns.readPacket(ctx, 0)
+}
+
+// readPacket returns the next packet that the stack sends, after offset unused
+// bytes, or nil when ctx ends.
+func (ns *NetStack) readPacket(ctx context.Context, offset int) []byte {
+	// Get from network stack.
+	pktBuf := ns.stackIO.ReadContext(ctx)
+	if pktBuf == nil {
+		return nil
+	}
+
+	// Copy all parts of the packet to one slice.
+	pktParts := pktBuf.AsSlices()
+	var fullLength int
+	for _, part := range pktParts {
+		fullLength += len(part)
+	}
+	pktWithOffset := make([]byte, offset, fullLength+offset)
+	for _, part := range pktParts {
+		pktWithOffset = append(pktWithOffset, part...)
+	}
+
+	// DEBUG:
+	// fmt.Printf("out:\n%s", hex.Dump(pktWithOffset[offset:]))
+
+	// Trigger resource release.
+	// This will (seemingly) also removed the packet from the queue it was in.
+	pktBuf.DecRef()
+	return pktWithOffset
+}
+
 // WriteNotify is the recv bridge to the API network stack.
 func (ns *NetStack) handleResponsePackets(w *mgr.WorkerCtx) error {
 	for {
-		// Get from network stack.
-		pktBuf := ns.stackIO.ReadContext(w.Ctx())
-		if pktBuf == nil {
-			return nil
-		}
-
 		// *tun.Device.Write() wants a 10 byte offset for packet data.
 		// Probably because it wants to use some special network stack features,
 		// where it needs to some space in front of the packet.
-		offset := ns.tunDevice.SendRawOffset()
-
-		// Copy all parts of the packet to one slice.
-		pktParts := pktBuf.AsSlices()
-		var fullLength int
-		for _, part := range pktParts {
-			fullLength += len(part)
+		pktWithOffset := ns.readPacket(w.Ctx(), ns.tunDevice.SendRawOffset())
+		if pktWithOffset == nil {
+			return nil
 		}
-		pktWithOffset := make([]byte, offset, fullLength+offset)
-		for _, part := range pktParts {
-			pktWithOffset = append(pktWithOffset, part...)
-		}
-
-		// DEBUG:
-		// fmt.Printf("out:\n%s", hex.Dump(pktWithOffset[offset:]))
-
-		// Trigger resource release.
-		// This will (seemingly) also removed the packet from the queue it was in.
-		pktBuf.DecRef()
 
 		// Write packet data to tun device.
 		select {
