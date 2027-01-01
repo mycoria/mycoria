@@ -157,6 +157,20 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 		}, accepted
 	}
 	passAll := func([]byte) bool { return true }
+	// openMany runs open for count clients at once, and again if the server still
+	// has fewer connections than it may. While it accepts slowly, as on a busy
+	// machine, the stack drops the end of a handshake that it has no room for. The
+	// request of a browser repairs that, but these clients send none. It starts
+	// nothing after 5 seconds, when the stack will soon give up the first ones.
+	openMany := func(count int, open func(), accepted *atomic.Int32) {
+		for started := time.Now(); accepted.Load() < maxKeptConns && time.Since(started) < 5*time.Second; {
+			var opening sync.WaitGroup
+			for range count {
+				opening.Go(open)
+			}
+			opening.Wait()
+		}
+	}
 
 	t.Run("not acknowledged", func(t *testing.T) {
 		t.Parallel()
@@ -187,12 +201,8 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 			}
 			return opened[from] == acknowledged
 		})
-		var opening sync.WaitGroup
-		for range 3 * maxKeptConns {
-			opening.Go(func() { _, _ = dial() }) // Fails if enough wait.
-		}
-		opening.Wait()
-		time.Sleep(500 * time.Millisecond) // The server closed the first ones long ago.
+		openMany(3*maxKeptConns, func() { _, _ = dial() }, accepted) // Fails if enough wait.
+		time.Sleep(500 * time.Millisecond)                           // The server closed the first ones long ago.
 		if n := accepted.Load(); n != maxKeptConns {
 			t.Errorf("the server got %d connections, want %d", n, maxKeptConns)
 		}
@@ -217,30 +227,29 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 			_, _ = conn.Write([]byte("xy"))
 			<-done
 		}, passAll)
-		var opening sync.WaitGroup
-		for range 2 * maxKeptConns {
-			opening.Go(func() {
-				conn, err := dial()
-				if err != nil {
-					return // Enough wait.
-				}
-				_ = conn.SetDeadline(time.Now().Add(time.Second))
-				_, _ = conn.Read(make([]byte, 1)) // Fails for those that wait.
-				_ = conn.Close()                  // Resets it, as some of the answer is unread.
-			})
-		}
-		opening.Wait()
+		openMany(2*maxKeptConns, func() {
+			conn, err := dial()
+			if err != nil {
+				return // Enough wait.
+			}
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			_, _ = conn.Read(make([]byte, 1)) // Fails for those that wait.
+			_ = conn.Close()                  // Resets it, as some of the answer is unread.
+		}, accepted)
 		time.Sleep(200 * time.Millisecond) // Let the resets arrive.
 		if n := accepted.Load(); n != maxKeptConns {
 			t.Errorf("the server works on %d connections, want %d", n, maxKeptConns)
 		}
 
 		close(done)
-		for range 100 {
+		for ended := time.Now(); time.Since(ended) < 5*time.Second; time.Sleep(50 * time.Millisecond) {
+			conn, err := dial() // Another one, as maybe none waits.
+			if err == nil {
+				_ = conn.Close()
+			}
 			if accepted.Load() > maxKeptConns {
 				return
 			}
-			time.Sleep(50 * time.Millisecond)
 		}
 		t.Error("the server got no other connection after it was done with the first ones")
 	})
