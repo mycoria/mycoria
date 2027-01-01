@@ -190,8 +190,9 @@ that other routers advertise.
   `/open`.
 - **With the login,** they stay on `router.myco` too, as `open.myco` needs a login of its own.
 - **On the dashboard of another router,** `open.myco` is the router of the device that shows the page.
-  The links of the services lead there, as that device looks the domain up. The form of the domains
-  stays on the router whose domains the page lists.
+  The links of the services lead there, as that device looks the domain up. They have the `/open`
+  that releases up to v0.6.2 need, as that router can have one of them. The form of the domains stays
+  on the router whose domains the page lists.
 - **A link leads nowhere else:** the domain and the router are escaped in every link, as a website or
   a router that advertises a service chooses them. After the page saved a mapping, it sends the
   browser to that domain only, with what follows the router in the link and its query. It does so with

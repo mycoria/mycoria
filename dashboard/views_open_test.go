@@ -334,13 +334,14 @@ func TestOpenPageSaves(t *testing.T) {
 // TestOpenLinks checks where the dashboard's pages open a domain: with open.myco only
 // if the browser that shows them finds it, and finds this router there, without another
 // login; and the services of other routers on the device of who looks at them, also
-// if that is not the router's own. A link would lead nowhere otherwise, or map a
-// domain on a router whose device does not open it.
+// if that is not the router's own, with the link that v0.6.2 knows too. A link would
+// lead nowhere otherwise, or map a domain on a router whose device does not open it.
 func TestOpenLinks(t *testing.T) {
 	t.Parallel()
 
 	const (
 		short  = "http://open.myco"
+		long   = "http://open.myco/open"
 		listen = "127.0.0.1:8080"
 	)
 	for _, tt := range []struct {
@@ -362,9 +363,10 @@ func TestOpenLinks(t *testing.T) {
 		{name: "own port for the API", system: config.System{APIListen: listen, DashboardLogin: new(false)}, host: "open.myco:8080", form: openPath},
 		{name: "own address for the API, router.myco", system: config.System{APIListen: "192.0.2.1:80", DashboardLogin: new(false)}, host: testDashboardHost, form: openPath},
 
-		{name: "other router", host: "[fd1f::909]:909", remote: true, form: openPath, services: short},
-		{name: "other router, by a name", host: "home.myco:909", remote: true, form: openPath, services: short},
-		{name: "other router with the login", system: config.System{DashboardLogin: new(true)}, host: "open.myco:909", remote: true, form: openPath, services: short},
+		{name: "other router", host: "[fd1f::909]:909", remote: true, form: openPath, services: long},
+		{name: "other router, by a name", host: "home.myco:909", remote: true, form: openPath, services: long},
+		{name: "other router, by the name router.myco", host: "router.myco:909", remote: true, form: openPath, services: long},
+		{name: "other router with the login", system: config.System{DashboardLogin: new(true)}, host: "open.myco:909", remote: true, form: openPath, services: long},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -426,7 +428,8 @@ func TestDiscoverLinks(t *testing.T) {
 // TestDiscoverPageForOtherRouters checks that the page with the services of other
 // routers links to open.myco for another router, which is that router's own there, but
 // not for this device under the dashboard's address. The mapping would otherwise be
-// saved here for another router, whose device does not open it.
+// saved here for another router, whose device does not open it. The link must have
+// /open, without which v0.6.2 on the other device has no such page.
 func TestDiscoverPageForOtherRouters(t *testing.T) {
 	t.Parallel()
 
@@ -476,7 +479,7 @@ func TestDiscoverPageForOtherRouters(t *testing.T) {
 	}
 	page, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if want := `href="http://open.myco` + link + `"`; err != nil || !strings.Contains(string(page), want) {
+	if want := `href="http://open.myco/open` + link + `"`; err != nil || !strings.Contains(string(page), want) {
 		t.Errorf("another router got status %d (%v) and no %s:\n%s", resp.StatusCode, err, want, page)
 	}
 }

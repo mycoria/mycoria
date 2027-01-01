@@ -154,10 +154,15 @@ func (d *Dashboard) openBase(r *http.Request) string {
 // serviceBase returns the base of the links that open the domains of services, as
 // openBase does; remote is whether the request is of another router. The browser
 // then looks the domains up with the router of its own device, so that one opens
-// them: here, a mapping would not help it.
+// them: here, a mapping would not help it. That router can have another release than
+// this one: those up to v0.6.2 have the page under open.myco only with openPath, and
+// later ones redirect to the link without it.
+//
+// TODO(dashboard): return openDomainURL alone — waits on routers up to v0.6.2 being
+// gone from the network.
 func (d *Dashboard) serviceBase(r *http.Request, remote bool) string {
 	if remote {
-		return openDomainURL
+		return openDomainURL + openPath
 	}
 	return d.openBase(r)
 }
