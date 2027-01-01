@@ -356,9 +356,9 @@ func TestLoginFlow(t *testing.T) {
 }
 
 // TestLoginReturns checks that a login sends the browser to the page that it
-// asked for, without the code, so that links from websites to /open/ lead there
-// also for who is not logged in yet; and never to another host, which a link
-// could name in its path.
+// asked for, without the code and with the rest of the query as it was, so that links
+// from websites to /open/ lead there also for who is not logged in yet; and never to
+// another host, which a link could name in its path.
 func TestLoginReturns(t *testing.T) {
 	t.Parallel()
 
@@ -373,6 +373,7 @@ func TestLoginReturns(t *testing.T) {
 		{"/open/test.myco/fd00::1/a/b", "/open/test.myco/fd00::1/a/b"},
 		{"/open/b%C3%BCcher.myco/fd00::1/", "/open/b%C3%BCcher.myco/fd00::1/"},
 		{"/open?domain=test&router=fd00%3A%3A1", "/open?domain=test&router=fd00%3A%3A1"},
+		{"/open/test.myco/fd00::1/?flag&b=2&a=1;c&d=100%", "/open/test.myco/fd00::1/?flag&b=2&a=1;c&d=100%"},
 		{"//evil.example/", onHost},
 		{"///evil.example/", onHost},
 		{`/\evil.example/`, "/%5Cevil.example/"},

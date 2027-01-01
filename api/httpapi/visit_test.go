@@ -51,13 +51,14 @@ func setCookies(rec *httptest.ResponseRecorder) []*http.Cookie {
 
 // TestVisit checks the way of a browser without a login: a page without data
 // sets a cookie that no other website can make the browser send, and leads to
-// the page that it asked for, without the mark of the second request; a browser
+// the page that it asked for, without the mark of the second request, and with the
+// rest of the query as it was, which open.myco hands on to a site; a browser
 // that keeps no cookies is told so instead of loading the page forever; and
 // after a restart of the router, the browser gets there in the same way.
 func TestVisit(t *testing.T) {
 	t.Parallel()
 
-	const target = "/open?domain=test&router=fd00%3A%3A1"
+	const target = "/open?router=fd00%3A%3A1&domain=test&flag&a=1;b=2&c=100%"
 	api := newTestAPI(t, config.System{})
 
 	first := serve(t, api, target)
@@ -183,10 +184,10 @@ func TestVisitReturns(t *testing.T) {
 		"/":                                "/?mycoria-visit=1",
 		testLink:                           "/open/test.myco/fd00::1/?mycoria-visit=1",
 		"/open/b%C3%BCcher.myco/fd00::1":   "/open/b%C3%BCcher.myco/fd00::1?mycoria-visit=1",
-		"/open?router=x&domain=y":          "/open?domain=y&router=x&mycoria-visit=1",
+		"/open?router=x&domain=y":          "/open?router=x&domain=y&mycoria-visit=1",
 		"//evil.example/":                  "/evil.example/?mycoria-visit=1",
 		`/\evil.example/`:                  "/%5Cevil.example/?mycoria-visit=1",
-		`/x?a="><script>alert(1)</script>`: "/x?a=%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E&mycoria-visit=1",
+		`/x?a="><script>alert(1)</script>`: `/x?a="><script>alert(1)</script>&mycoria-visit=1`,
 		`/x"><b>;url=http://evil.example`:  "/x%22%3E%3Cb%3E;url=http://evil.example?mycoria-visit=1",
 	} {
 		t.Run(target, func(t *testing.T) {
@@ -202,6 +203,71 @@ func TestVisitReturns(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCutParam checks that a parameter of the API's own leaves a query, however it
+// is escaped and as often as it is there, and that the rest stays as it was. A login
+// code would otherwise stay in the address of the page, or the page of a visit load
+// itself again and again.
+func TestCutParam(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		query string
+		rest  string
+		found bool
+	}{
+		{"", "", false},
+		{"code=x", "", true},
+		{"code", "", true},
+		{"b=2&code=x&a=1", "b=2&a=1", true},
+		{"code=x&a&code=y", "a", true},
+		{"c%6Fd%65=x&b=1", "b=1", true},
+		{"code=%zz&c=1", "c=1", true},
+		{"code=x;y&d=1", "d=1", true},
+		{"flag&&a=1;b=2&c=100%&", "flag&&a=1;b=2&c=100%&", false},
+		{"&", "&", false},
+		{"&code=x&", "&", true},
+		{"Code=x&xcode=y&a=code", "Code=x&xcode=y&a=code", false},
+		{"%zz=code&a", "%zz=code&a", false},
+	} {
+		rest, found := cutParam(tt.query, CodeParam)
+		if rest != tt.rest || found != tt.found {
+			t.Errorf("%q: got %q and %v, want %q and %v", tt.query, rest, found, tt.rest, tt.found)
+		}
+	}
+}
+
+// TestCutParamMemory checks that cutParam keeps little more than the query itself: a
+// request without a visit could else make the router use many times the memory of its
+// header, with a query of separators alone. It does not run in parallel, as it counts
+// allocations.
+func TestCutParamMemory(t *testing.T) {
+	query := strings.Repeat("&", 64<<10)
+	if got := testing.AllocsPerRun(10, func() { cutParam(query, CodeParam) }); got > 2 {
+		t.Errorf("got %v allocations, want one for the query", got)
+	}
+}
+
+// FuzzCutParam checks that no query, which any website can choose, hides a parameter
+// from cutParam that url.ParseQuery finds, as the login does, and that a query without
+// it stays as it is.
+func FuzzCutParam(f *testing.F) {
+	for _, query := range []string{"", "code=x", "a=1&c%6Fde=x&b", "code=x;y&a=%zz", "a;code=x&&"} {
+		f.Add(query)
+	}
+	f.Fuzz(func(t *testing.T, query string) {
+		rest, found := cutParam(query, CodeParam)
+		// An error is one of other parameters, which the values then leave out.
+		before, _ := url.ParseQuery(query)
+		after, _ := url.ParseQuery(rest)
+		if after.Has(CodeParam) || (before.Has(CodeParam) && !found) {
+			t.Errorf("%q still has the parameter: got %q and %v", query, rest, found)
+		}
+		if !found && rest != query {
+			t.Errorf("%q became %q", query, rest)
+		}
+	})
 }
 
 // TestLoginOptIn checks when the dashboard asks for a login: not by itself, as

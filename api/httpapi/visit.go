@@ -57,9 +57,7 @@ func newVisitToken() string {
 // If not, or if the browser should go on to the page itself, it answers the
 // request; remote is whether that is of another router.
 func (api *API) visit(w http.ResponseWriter, r *http.Request, remote bool) bool {
-	query := r.URL.Query()
-	second := query.Has(visitName)
-	query.Del(visitName)
+	query, second := cutParam(r.URL.RawQuery, visitName)
 	page := pageURL(r, query)
 
 	reads := r.Method == http.MethodGet || r.Method == http.MethodHead
@@ -156,10 +154,33 @@ var visitPage = template.Must(template.New("visit").Parse(`<!DOCTYPE html>
 </html>
 `))
 
+// cutParam returns the query without the parameter name, and whether it had it. It
+// leaves the rest as it is, with its order and what is no form, such as a semicolon:
+// a link to open.myco hands it on to a site, which can read its query in its own way.
+// It finds the name however it is escaped, as url.ParseQuery does, so that no login
+// code stays in the address, and no mark of a visit that would load the page again
+// and again. It keeps no list of the parts, as a query of a million separators would
+// make that many times bigger than the query, before the visit is checked.
+func cutParam(query, name string) (rest string, found bool) {
+	var kept strings.Builder
+	kept.Grow(len(query) + 1)
+	for part := range strings.SplitSeq(query, "&") {
+		key, _, _ := strings.Cut(part, "=")
+		key, err := url.QueryUnescape(key)
+		if err == nil && key == name {
+			found = true
+			continue
+		}
+		kept.WriteString(part)
+		kept.WriteByte('&')
+	}
+	return strings.TrimSuffix(kept.String(), "&"), found
+}
+
 // pageURL returns the path of the request with the query, to send a browser
 // there. It never leads to another host: browsers take a path that starts with
 // two slashes, or a slash and a backslash, for one, which a link could name.
-func pageURL(r *http.Request, query url.Values) string {
-	encoded := url.URL{RawQuery: query.Encode()}
-	return "/" + strings.TrimLeft(r.URL.EscapedPath(), `/\`) + encoded.String()
+func pageURL(r *http.Request, query string) string {
+	search := url.URL{RawQuery: query}
+	return "/" + strings.TrimLeft(r.URL.EscapedPath(), `/\`) + search.String()
 }

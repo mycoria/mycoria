@@ -41,10 +41,12 @@ const (
 	openForm = `action="http://open.myco"`
 	ownForm  = `action="/open"`
 	mapForm  = "Set and Open"
-	// notFound and badHost are in the answers for a page that does not exist, and
-	// under a name that is not the router's.
+	// notFound, badHost and badToken are in the answers for a page that does not
+	// exist, under a name that is not the router's, and for a form without the
+	// request token of its page.
 	notFound = "not found"
 	badHost  = "Host Not Allowed"
+	badToken = "Token mismatch"
 )
 
 // newOpenDashboard returns a dashboard with its HTTP API and an empty storage, for
@@ -102,6 +104,8 @@ func TestOpenPagePaths(t *testing.T) {
 		{testOpenHost, openPath + testMapQuery, http.StatusTemporaryRedirect, "/" + testMapQuery},
 		{testOpenHost, openPath + testMapPage, http.StatusTemporaryRedirect, testMapPage},
 		{testOpenHost, openPath + testMapPage + "a%3Fb/c?d=e", http.StatusTemporaryRedirect, testMapPage + "a%3Fb/c?d=e"},
+		{testOpenHost, openPath + testMapPage + "AC%2FDC/%2F..%2Fx", http.StatusTemporaryRedirect, testMapPage + "AC%2FDC/%2F..%2Fx"},
+		{testOpenHost, "/op%65n" + testMapPage + "a%2Fb", http.StatusTemporaryRedirect, testMapPage + "a%2Fb"},
 		{testOpenHost, "/op%65n" + testMapPage, http.StatusTemporaryRedirect, testMapPage},
 		{testOpenHost, "/open/%2Fevil.example/x/", http.StatusTemporaryRedirect, "/%2Fevil.example/x/"},
 		{testOpenHost, `/open/%5Cevil.example/x/`, http.StatusTemporaryRedirect, "/%5Cevil.example/x/"},
@@ -173,7 +177,8 @@ func TestOpenPageText(t *testing.T) {
 // page: a mapping needs the token of its page, for its domain and router, from the
 // user's own visit; no website gets the page, with its token, under a name that it
 // points at the router, or changes anything with a request from another origin; and
-// a mapping leads only to the domain that it is for, whatever the rest of the link.
+// a mapping leads only to the domain that it is for, whatever the rest of the link,
+// which the site gets with its query, but without the request token.
 func TestOpenPageGuards(t *testing.T) {
 	t.Parallel()
 
@@ -213,8 +218,9 @@ func TestOpenPageGuards(t *testing.T) {
 		{name: "change without a visit", method: http.MethodPost, host: testOpenHost, path: testMapPage, form: token(testMapDomain), origin: ownPage, outsideVisit: true, status: http.StatusForbidden, want: "belongs to no visit"},
 		{name: "change by a website", method: http.MethodPost, host: testOpenHost, path: testMapPage, form: token(testMapDomain), origin: "http://" + evil, status: http.StatusForbidden, want: "Cross-Origin"},
 		{name: "change by router.myco", method: http.MethodPost, host: testOpenHost, path: testMapPage, form: token(testMapDomain), origin: "http://" + testDashboardHost, status: http.StatusForbidden, want: "Cross-Origin"},
-		{name: "change without a token", method: http.MethodPost, host: testOpenHost, path: testMapPage, origin: ownPage, status: http.StatusBadRequest, want: "Token mismatch"},
-		{name: "change with the token of another domain", method: http.MethodPost, host: testOpenHost, path: testMapPage, form: token("other.myco"), origin: ownPage, status: http.StatusBadRequest, want: "Token mismatch"},
+		{name: "change without a token", method: http.MethodPost, host: testOpenHost, path: testMapPage, origin: ownPage, status: http.StatusBadRequest, want: badToken},
+		{name: "change with the token of another domain", method: http.MethodPost, host: testOpenHost, path: testMapPage, form: token("other.myco"), origin: ownPage, status: http.StatusBadRequest, want: badToken},
+		{name: "change with the token in the query", method: http.MethodPost, host: testOpenHost, path: testMapPage + "?" + token(testMapDomain), origin: ownPage, status: http.StatusBadRequest, want: badToken},
 		{name: "change without /open under router.myco", method: http.MethodPost, host: testDashboardHost, path: testMapPage, form: token(testMapDomain), origin: "http://" + testDashboardHost, status: http.StatusNotFound, want: notFound},
 		{name: "domain with a slash", host: testOpenHost, path: "/evil.example%2F.myco/fd1f::7/", status: http.StatusBadRequest, want: "Invalid domain"},
 		{name: "domain with a user name", host: testOpenHost, path: "/a@evil.myco/fd1f::7/", status: http.StatusBadRequest, want: "Invalid domain"},
@@ -222,9 +228,18 @@ func TestOpenPageGuards(t *testing.T) {
 		{name: "address of a website", host: testOpenHost, path: "/test.myco/2001:db8::1/", status: http.StatusBadRequest, want: "Invalid Mycoria router address"},
 
 		{name: "change", method: http.MethodPost, host: testOpenHost, path: testMapPage + "a/b", form: token(testMapDomain), origin: ownPage, status: http.StatusSeeOther, want: "http://test.myco/a/b", mapped: true},
+		{name: "change with a query", method: http.MethodPost, host: testOpenHost, path: testMapPage + "a?b=c&token=site&nonce=site", form: token(testMapDomain), origin: ownPage, status: http.StatusSeeOther, want: "http://test.myco/a?b=c&token=site&nonce=site", mapped: true},
 		{name: "mapped already", host: testOpenHost, path: testMapPage + "a", status: http.StatusSeeOther, want: "http://test.myco/a", mapped: true},
 		{name: "mapped already, with /open", host: testDashboardHost, path: openPath + testMapPage + "a/b", status: http.StatusSeeOther, want: "http://test.myco/a/b", mapped: true},
-		{name: "another host in the path", host: testOpenHost, path: testMapPage + "%5C%5Cevil.example/%2F..%2F@evil.example", status: http.StatusSeeOther, want: `http://test.myco/\\evil.example//../@evil.example`, mapped: true},
+		{name: "change with a query that is no form", method: http.MethodPost, host: testOpenHost, path: testMapPage + "?100%;a", form: token(testMapDomain), origin: ownPage, status: http.StatusSeeOther, want: "http://test.myco/?100%;a", mapped: true},
+		{name: "change with a form that is none", method: http.MethodPost, host: testOpenHost, path: testMapPage, form: "%;" + token(testMapDomain), origin: ownPage, status: http.StatusBadRequest, want: badToken, mapped: true},
+		{name: "mapped already, with a query", host: testOpenHost, path: testMapPage + "a?b=%26+%2F&b=&c", status: http.StatusSeeOther, want: "http://test.myco/a?b=%26+%2F&b=&c", mapped: true},
+		{name: "mapped already, with /open and a query", host: testDashboardHost, path: openPath + testMapPage + "?b=c", status: http.StatusSeeOther, want: "http://test.myco/?b=c", mapped: true},
+		{name: "question mark in the path", host: testOpenHost, path: testMapPage + "a%3Fb%23c?d=e", status: http.StatusSeeOther, want: "http://test.myco/a%3Fb%23c?d=e", mapped: true},
+		{name: "another host in the path", host: testOpenHost, path: testMapPage + "%5C%5Cevil.example/%2F..%2F@evil.example", status: http.StatusSeeOther, want: "http://test.myco/%5C%5Cevil.example/%2F..%2F@evil.example", mapped: true},
+		{name: "escaped slash in the path", host: testOpenHost, path: testMapPage + "AC%2FDC/a?b=c", status: http.StatusSeeOther, want: "http://test.myco/AC%2FDC/a?b=c", mapped: true},
+		{name: "escaped slash in the path, with /open", host: testDashboardHost, path: "/op%65n" + testMapPage + "AC%2FDC/a", status: http.StatusSeeOther, want: "http://test.myco/AC%2FDC/a", mapped: true},
+		{name: "another host in the query", host: testOpenHost, path: testMapPage + "?@evil.example/%0D%0ALocation:%20http://evil.example", status: http.StatusSeeOther, want: "http://test.myco/?@evil.example/%0D%0ALocation:%20http://evil.example", mapped: true},
 		{name: "change with the old path", method: http.MethodPost, host: testOpenHost, path: openPath + testMapPage, form: token(testMapDomain), origin: ownPage, status: http.StatusBadRequest, want: "Invalid", mapped: true},
 	} {
 		method := tt.method
@@ -266,7 +281,8 @@ func TestOpenPageGuards(t *testing.T) {
 // TestOpenPageSaves checks that the whole way from the form to the saved mapping
 // works under router.myco and under the address of the dashboard as under open.myco,
 // and stays under the name that it started with until the domain opens: these are the
-// ways that are left when open.myco does not work.
+// ways that are left when open.myco does not work. What a link has after the router,
+// with its query, must get to the site, also through the form that saves the mapping.
 func TestOpenPageSaves(t *testing.T) {
 	t.Parallel()
 
@@ -296,13 +312,19 @@ func TestOpenPageSaves(t *testing.T) {
 			if !strings.HasPrefix(page, "/") {
 				t.Fatalf("the form leads to %q, want a page under %s", page, host)
 			}
+			page += "a%3Fb/?c=d&token=site"
+			question := send(http.MethodGet, page, "").Body.String()
+			// Without an action, a browser sends the form to the whole URL of its page.
+			if !strings.Contains(question, `<form action="" method="POST">`) {
+				t.Errorf("the form does not go to the URL of its page:\n%s", question)
+			}
 			form := url.Values{}
-			for _, field := range tokenField.FindAllStringSubmatch(send(http.MethodGet, page, "").Body.String(), -1) {
+			for _, field := range tokenField.FindAllStringSubmatch(question, -1) {
 				form.Set(field[1], stdhtml.UnescapeString(field[2]))
 			}
 			rec := send(http.MethodPost, page, form.Encode())
 			// Another status could make the browser send the form on, with its token.
-			if got, want := rec.Header().Get("Location"), "http://test.myco/"; rec.Code != http.StatusSeeOther || got != want {
+			if got, want := rec.Header().Get("Location"), "http://test.myco/a%3Fb/?c=d&token=site"; rec.Code != http.StatusSeeOther || got != want {
 				t.Errorf("saved with status %d, then %q, want %d and %q:\n%s", rec.Code, got, http.StatusSeeOther, want, rec.Body)
 			}
 			mapped, err := d.instance.Storage().GetMapping(testMapDomain)
@@ -316,13 +338,14 @@ func TestOpenPageSaves(t *testing.T) {
 // TestOpenLinks checks where the dashboard's pages open a domain: with open.myco only
 // if the browser that shows them finds it, and finds this router there, without another
 // login; and the services of other routers on the device of who looks at them, also
-// if that is not the router's own. A link would lead nowhere otherwise, or map a
-// domain on a router whose device does not open it.
+// if that is not the router's own, with the link that v0.6.2 knows too. A link would
+// lead nowhere otherwise, or map a domain on a router whose device does not open it.
 func TestOpenLinks(t *testing.T) {
 	t.Parallel()
 
 	const (
 		short  = "http://open.myco"
+		long   = "http://open.myco/open"
 		listen = "127.0.0.1:8080"
 	)
 	for _, tt := range []struct {
@@ -344,9 +367,10 @@ func TestOpenLinks(t *testing.T) {
 		{name: "own port for the API", system: config.System{APIListen: listen, DashboardLogin: new(false)}, host: "open.myco:8080", form: openPath},
 		{name: "own address for the API, router.myco", system: config.System{APIListen: "192.0.2.1:80", DashboardLogin: new(false)}, host: testDashboardHost, form: openPath},
 
-		{name: "other router", host: "[fd1f::909]:909", remote: true, form: openPath, services: short},
-		{name: "other router, by a name", host: "home.myco:909", remote: true, form: openPath, services: short},
-		{name: "other router with the login", system: config.System{DashboardLogin: new(true)}, host: "open.myco:909", remote: true, form: openPath, services: short},
+		{name: "other router", host: "[fd1f::909]:909", remote: true, form: openPath, services: long},
+		{name: "other router, by a name", host: "home.myco:909", remote: true, form: openPath, services: long},
+		{name: "other router, by the name router.myco", host: "router.myco:909", remote: true, form: openPath, services: long},
+		{name: "other router with the login", system: config.System{DashboardLogin: new(true)}, host: "open.myco:909", remote: true, form: openPath, services: long},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -371,7 +395,8 @@ func TestOpenLinks(t *testing.T) {
 // TestDiscoverLinks checks that the page with the services of other routers opens
 // the domain of each for its own router, and that a domain cannot make the link
 // lead elsewhere, such as to the form with the domain and the router of someone
-// else: any router can advertise a service with any domain.
+// else: any router can advertise a service with any domain. One without a domain has
+// only the link to its router, as the other one would lead to no page.
 func TestDiscoverLinks(t *testing.T) {
 	t.Parallel()
 
@@ -389,6 +414,7 @@ func TestDiscoverLinks(t *testing.T) {
 		`../\evil.example`:               "http://open.myco/..%2F%5Cevil.example/fd1f::7/",
 		`"><script>alert(1)</script>`:    "http://open.myco/%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E/fd1f::7/",
 		"@evil.example":                  "http://open.myco/@evil.example/fd1f::7/",
+		"":                               "http://[fd1f::7]/",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/discover", nil)
 		req.Header.Set("Accept", acceptHTML)
@@ -397,13 +423,17 @@ func TestDiscoverLinks(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), `href="`+want+`"`) {
 			t.Errorf("%q: no link to %s:\n%s", domain, want, rec.Body)
 		}
+		if got := strings.Contains(rec.Body.String(), "Open Domain"); got != (domain != "") {
+			t.Errorf("%q: link to open the domain: %v, want %v:\n%s", domain, got, !got, rec.Body)
+		}
 	}
 }
 
 // TestDiscoverPageForOtherRouters checks that the page with the services of other
 // routers links to open.myco for another router, which is that router's own there, but
 // not for this device under the dashboard's address. The mapping would otherwise be
-// saved here for another router, whose device does not open it.
+// saved here for another router, whose device does not open it. The link must have
+// /open, without which v0.6.2 on the other device has no such page.
 func TestDiscoverPageForOtherRouters(t *testing.T) {
 	t.Parallel()
 
@@ -453,7 +483,7 @@ func TestDiscoverPageForOtherRouters(t *testing.T) {
 	}
 	page, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if want := `href="http://open.myco` + link + `"`; err != nil || !strings.Contains(string(page), want) {
+	if want := `href="http://open.myco/open` + link + `"`; err != nil || !strings.Contains(string(page), want) {
 		t.Errorf("another router got status %d (%v) and no %s:\n%s", resp.StatusCode, err, want, page)
 	}
 }

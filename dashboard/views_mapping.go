@@ -154,10 +154,15 @@ func (d *Dashboard) openBase(r *http.Request) string {
 // serviceBase returns the base of the links that open the domains of services, as
 // openBase does; remote is whether the request is of another router. The browser
 // then looks the domains up with the router of its own device, so that one opens
-// them: here, a mapping would not help it.
+// them: here, a mapping would not help it. That router can have another release than
+// this one: those up to v0.6.2 have the page under open.myco only with openPath, and
+// later ones redirect to the link without it.
+//
+// TODO(dashboard): return openDomainURL alone — waits on routers up to v0.6.2 being
+// gone from the network.
 func (d *Dashboard) serviceBase(r *http.Request, remote bool) string {
 	if remote {
-		return openDomainURL
+		return openDomainURL + openPath
 	}
 	return d.openBase(r)
 }
@@ -194,8 +199,33 @@ func (d *Dashboard) mappingManualOpen(w http.ResponseWriter, r *http.Request) {
 	// Stay under the name and on the path of the request: / or /open. The first
 	// segment that openLink adds is never empty, so that two slashes at the start
 	// cannot name a host.
-	page := openLink(strings.TrimSuffix(r.URL.Path, "/"), domain+config.DefaultDotTLD, router)
+	page := openLink(strings.TrimSuffix(r.URL.Path, "/"), enteredDomain(domain), router)
 	http.Redirect(w, r, page, http.StatusTemporaryRedirect) //nolint:gosec // A path, whose values openLink escaped.
+}
+
+// enteredDomain returns the .myco domain that the user entered in the form, with or
+// without .myco, in any case and with spaces around it. It does not check the domain,
+// so that the page that opens it can say what is wrong, and keeps the letters of an
+// internationalized one, which that page shows.
+func enteredDomain(entered string) string {
+	domain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entered)), ".")
+	if strings.HasSuffix(domain, config.DefaultDotTLD) {
+		return domain
+	}
+	return domain + config.DefaultDotTLD
+}
+
+// linkRest returns what follows the domain and the router in the path of a link,
+// escaped as the link has it, so that the site can tell an escaped slash, as in
+// AC%2FDC, from one that separates. The path has as many slashes before it as the
+// pattern that matched, as the mux takes no escaped one for a separator either.
+//
+// A known limit: if the path has a character that it may only have escaped, such as
+// the | that browsers leave, EscapedPath escapes the whole path anew, with plain
+// slashes.
+func linkRest(r *http.Request) string {
+	parts := strings.SplitN(r.URL.EscapedPath(), "/", strings.Count(r.Pattern, "/")+1)
+	return parts[len(parts)-1]
 }
 
 // redirectToRoot sends the browser from openPath, or a link that starts with it, to
@@ -206,8 +236,7 @@ func redirectToRoot(w http.ResponseWriter, r *http.Request) {
 	page := "/"
 	domain := r.PathValue("domain")
 	if domain != "" {
-		rest := url.URL{Path: r.PathValue("path")}
-		page = openLink("", domain, r.PathValue("router")) + rest.EscapedPath()
+		page = openLink("", domain, r.PathValue("router")) + linkRest(r)
 	}
 	query := url.URL{RawQuery: r.URL.RawQuery}
 	http.Redirect(w, r, page+query.String(), http.StatusTemporaryRedirect) //nolint:gosec // A path, whose values are escaped.
@@ -298,13 +327,14 @@ func (d *Dashboard) mappingOpenPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Dashboard) mappingOpenSet(w http.ResponseWriter, r *http.Request) {
-	// Parse from data.
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to parse form data: %s.", err), http.StatusInternalServerError)
-		return
-	}
-	nonce := r.Form.Get("nonce")
-	token := r.Form.Get("token")
+	// Take the request token from the body only. The query belongs to the site, which
+	// gets it: a request token there would leave the router, and the site can have
+	// values of its own with these names. ParseForm also fails for a query that is no
+	// form, such as one with a lone percent sign, which the site may take. So ignore
+	// its error: without a token from the body, the request is refused below.
+	_ = r.ParseForm()
+	nonce := r.PostForm.Get("nonce")
+	token := r.PostForm.Get("token")
 
 	// Check domain again.
 	domain := r.PathValue("domain")
@@ -345,12 +375,15 @@ func (d *Dashboard) mappingOpenSet(w http.ResponseWriter, r *http.Request) {
 	mappingOpenRedirect(w, r, cleanedDomain)
 }
 
-// mappingOpenRedirect sends the browser to the domain that it opened, which must
-// be clean, see config.CleanDomain, so that it names no other host.
+// mappingOpenRedirect sends the browser to the domain that it opened, with the rest
+// of the link and its query. The domain must be clean, see config.CleanDomain, so that
+// it names no other host. Any website can choose the rest, which stays escaped, so
+// that a question mark in the path does not start the query.
 //
 // See Other makes the browser get the site, also after the form that saved the
 // mapping: with Temporary Redirect, it would send the form there, with its request
 // token.
 func mappingOpenRedirect(w http.ResponseWriter, r *http.Request, domain string) {
-	http.Redirect(w, r, "http://"+domain+"/"+r.PathValue("path"), http.StatusSeeOther)
+	query := url.URL{RawQuery: r.URL.RawQuery}
+	http.Redirect(w, r, "http://"+domain+"/"+linkRest(r)+query.String(), http.StatusSeeOther)
 }

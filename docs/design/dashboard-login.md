@@ -190,12 +190,14 @@ that other routers advertise.
   `/open`.
 - **With the login,** they stay on `router.myco` too, as `open.myco` needs a login of its own.
 - **On the dashboard of another router,** `open.myco` is the router of the device that shows the page.
-  The links of the services lead there, as that device looks the domain up. The form of the domains
-  stays on the router whose domains the page lists.
+  The links of the services lead there, as that device looks the domain up. They have the `/open`
+  that releases up to v0.6.2 need, as that router can have one of them. The form of the domains stays
+  on the router whose domains the page lists.
 - **A link leads nowhere else:** the domain and the router are escaped in every link, as a website or
   a router that advertises a service chooses them. After the page saved a mapping, it sends the
-  browser to that domain only, with a new request, so that the site does not get the form with its
-  token.
+  browser to that domain only, with what follows the router in the link and its query. It does so with
+  a new request, so that the site does not get the form with its token. A token counts only in the
+  form, never in the query.
 
 ## Known limits
 
@@ -224,6 +226,13 @@ that other routers advertise.
 - The dashboard uses HTTP. That is fine on the host and in a tunnel, but on a network that
   others can listen to, they can copy the cookie.
 - After a restart, a code that was used in the last 5 minutes works again.
+- The page that starts a visit loses what a link has after a `#`, as the browser does not send it. In
+  a browser that needs a click to go on from there, a lone `%` in the query gets escaped. The form of
+  the login sends the query of a link anew, as forms do: sorted, without what is no form, and without
+  a `code` of the link's own, which the router takes for one to log in. After the visit has started,
+  or after the login, the same link opens with all of it.
+- A link of `open.myco` gets to the site with one slash where its path has two in a row. If the path
+  has a `|` or another character that it may only have escaped, an escaped slash becomes a plain one.
 - Each name of the dashboard needs a login of its own, such as `router.myco` and `open.myco`.
 - A reverse proxy must pass on the `Host` that the browser sent, with or without the port, or the
   router refuses changes, as their `Origin` is another one. It needs the login, as that is a name

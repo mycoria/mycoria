@@ -94,22 +94,86 @@ func TestListenTCPForRoutersBounds(t *testing.T) {
 	}
 }
 
+// openMany runs open for count clients at once, and again if the server still
+// has fewer connections than it may. While it accepts slowly, as on a busy
+// machine, the stack drops the end of a handshake that it has no room for. The
+// request of a browser repairs that, but these clients send none. The server must
+// keep each connection until openMany returns, or the count would not stand still.
+func openMany(count int, open func(), accepted *atomic.Int32) {
+	for started := time.Now(); accepted.Load() < maxKeptConns && time.Since(started) < time.Minute; {
+		var opening sync.WaitGroup
+		for range count {
+			opening.Go(open)
+		}
+		opening.Wait()
+	}
+}
+
+// acceptsMore reports whether the server accepts more connections than it may have
+// at a time, as it does once it is done with some. It opens others, as maybe none
+// waits. It can notice the next connection as much later as a dial takes to give up,
+// so its time only tells a stack that is done much too early or too late.
+func acceptsMore(dial func() (net.Conn, error), accepted *atomic.Int32) bool {
+	for started := time.Now(); time.Since(started) < 2*closeTimeout; time.Sleep(50 * time.Millisecond) {
+		conn, err := dial()
+		if err == nil {
+			_ = conn.Close()
+		}
+		if accepted.Load() > maxKeptConns {
+			return true
+		}
+	}
+	return false
+}
+
+// onlyOpening returns a function that reports whether a packet may pass if, of each
+// connection, only those packets should arrive that open it, also if they are sent
+// again: all have the acknowledgment number of the first one. So do the end and the
+// reset of a client whose dial times out just as it gets connected. With one of them,
+// the stack is rightly done with the connection as soon as the server is, and the
+// server gets another one early. Call the function in one goroutine.
+func onlyOpening() func(packet []byte) bool {
+	const finFlag, synFlag, resetFlag = 1, 2, 4
+	opened := make(map[string]string)
+	return func(packet []byte) bool {
+		flags := packet[53]
+		if flags&(finFlag|resetFlag) != 0 {
+			return false
+		}
+		if flags&synFlag != 0 {
+			return true
+		}
+		from, acknowledged := string(packet[40:42]), string(packet[48:52])
+		if opened[from] == "" {
+			opened[from] = acknowledged
+		}
+		return opened[from] == acknowledged
+	}
+}
+
 // TestListenTCPForRoutersKeeps checks how many connections of other routers are in
 // use at a time, and how much of an answer the stack keeps. A connection counts
 // until both the server and the stack are done with it: a program that acknowledges
 // no answer, or that resets its connections, could else use up the memory of a
 // small router. The stack gives up the first kind, so that others get their turn.
 // Those that ended do not count, so that many good ones after each other do not
-// wait. The server stops at once when its listener closes, also at the limit.
+// wait. The server stops when its listener closes, also at the limit, where it
+// would otherwise wait until the stack gives up a connection.
+//
+// A machine can be slow for seconds, such as one that runs many tests at once. So
+// the test waits for what must happen with time to spare, and lets a fixed time pass
+// only to see that something does not happen. It still fails on a machine that stalls
+// for about closeTimeout, as it checks what has to happen before or after that time.
 func TestListenTCPForRoutersKeeps(t *testing.T) {
 	t.Parallel()
 
 	// serve runs handle for each connection on a new stack, and then closes it. It
-	// returns the function that opens one from another device, whose packets reach
-	// the stack if pass lets them, and how many the server accepted.
+	// returns the function that opens one from another device, and gives up after
+	// patience, and how many the server accepted. The packets of the device reach the
+	// stack if pass lets them.
 	const port = 909
 	address := netip.MustParseAddr("fd1f::909")
-	serve := func(t *testing.T, handle func(conn net.Conn), pass func(packet []byte) bool) (dial func() (net.Conn, error), accepted *atomic.Int32) {
+	serve := func(t *testing.T, patience time.Duration, handle func(conn net.Conn), pass func(packet []byte) bool) (dial func() (net.Conn, error), accepted *atomic.Int32) {
 		t.Helper()
 
 		c := config.MakeTestConfig(config.Store{})
@@ -126,7 +190,7 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 			_ = ln.Close()
 			select {
 			case <-stopped:
-			case <-time.After(time.Second):
+			case <-time.After(closeTimeout / 2):
 				t.Error("the server still waits for connections after its listener closed")
 			}
 		})
@@ -151,26 +215,13 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 			}
 		}, ns.ReadPacket)
 		return func() (net.Conn, error) {
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second) // Enough to send a lost packet again.
+			ctx, cancel := context.WithTimeout(t.Context(), patience)
 			defer cancel()
 			return open(ctx, netip.AddrPortFrom(address, port))
 		}, accepted
 	}
 	passAll := func([]byte) bool { return true }
-	// openMany runs open for count clients at once, and again if the server still
-	// has fewer connections than it may. While it accepts slowly, as on a busy
-	// machine, the stack drops the end of a handshake that it has no room for. The
-	// request of a browser repairs that, but these clients send none. It starts
-	// nothing after 5 seconds, when the stack will soon give up the first ones.
-	openMany := func(count int, open func(), accepted *atomic.Int32) {
-		for started := time.Now(); accepted.Load() < maxKeptConns && time.Since(started) < 5*time.Second; {
-			var opening sync.WaitGroup
-			for range count {
-				opening.Go(open)
-			}
-			opening.Wait()
-		}
-	}
+	const resend = 3 * time.Second // Enough to send a lost packet again.
 
 	t.Run("not acknowledged", func(t *testing.T) {
 		t.Parallel()
@@ -178,31 +229,28 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 		var (
 			lock   sync.Mutex
 			most   int // Bytes that the stack took of an answer.
-			opened = make(map[string]string)
+			closed atomic.Int32
+			enough = make(chan struct{}) // Closed once the server has all that it may.
 		)
-		dial, accepted := serve(t, func(conn net.Conn) {
-			_ = conn.SetDeadline(time.Now().Add(100 * time.Millisecond))
+		dial, accepted := serve(t, resend, func(conn net.Conn) {
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
 			n, _ := conn.Write(make([]byte, 2*maxSendBuffer)) // Fails, as the stack does not take all.
 			lock.Lock()
-			defer lock.Unlock()
 			most = max(most, n)
-		}, func(packet []byte) bool {
-			// Of each connection, only the packets arrive that open it, also if they
-			// are sent again: all have the acknowledgment number of the first one.
-			lock.Lock()
-			defer lock.Unlock()
-			const synFlag = 2
-			if packet[53]&synFlag != 0 {
-				return true
-			}
-			from, acknowledged := string(packet[40:42]), string(packet[48:52])
-			if opened[from] == "" {
-				opened[from] = acknowledged
-			}
-			return opened[from] == acknowledged
-		})
+			lock.Unlock()
+			// The stack gives up a connection closeTimeout after this, so close none
+			// while others still open.
+			<-enough
+			_ = conn.Close()
+			closed.Add(1)
+		}, onlyOpening())
 		openMany(3*maxKeptConns, func() { _, _ = dial() }, accepted) // Fails if enough wait.
-		time.Sleep(500 * time.Millisecond)                           // The server closed the first ones long ago.
+		ended := time.Now()
+		close(enough)
+		for started := time.Now(); closed.Load() < accepted.Load() && time.Since(started) < closeTimeout/2; {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(500 * time.Millisecond) // Time to accept another one, which it must not.
 		if n := accepted.Load(); n != maxKeptConns {
 			t.Errorf("the server got %d connections, want %d", n, maxKeptConns)
 		}
@@ -212,9 +260,14 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 		}
 		lock.Unlock()
 
-		time.Sleep(closeTimeout)
-		if n := accepted.Load(); n <= maxKeptConns || n > 2*maxKeptConns {
-			t.Errorf("the server got %d connections after the first ones were given up, want more than %d, and at most %d", n, maxKeptConns, 2*maxKeptConns)
+		if !acceptsMore(dial, accepted) {
+			t.Error("the server got no other connection, want the stack to give up the first ones")
+		} else if took := time.Since(ended); took < closeTimeout {
+			t.Errorf("the stack gave up the first ones after %s, want it to send them the answer for %s", took, closeTimeout)
+		}
+		time.Sleep(500 * time.Millisecond) // Time to accept more than it may again.
+		if n := accepted.Load(); n > 2*maxKeptConns {
+			t.Errorf("the server got %d connections after the first ones were given up, want at most %d", n, 2*maxKeptConns)
 		}
 	})
 
@@ -223,7 +276,7 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 
 		// The server still works on each connection when the client resets it.
 		done := make(chan struct{})
-		dial, accepted := serve(t, func(conn net.Conn) {
+		dial, accepted := serve(t, resend, func(conn net.Conn) {
 			_, _ = conn.Write([]byte("xy"))
 			<-done
 		}, passAll)
@@ -241,24 +294,20 @@ func TestListenTCPForRoutersKeeps(t *testing.T) {
 			t.Errorf("the server works on %d connections, want %d", n, maxKeptConns)
 		}
 
+		ended := time.Now()
 		close(done)
-		for ended := time.Now(); time.Since(ended) < 5*time.Second; time.Sleep(50 * time.Millisecond) {
-			conn, err := dial() // Another one, as maybe none waits.
-			if err == nil {
-				_ = conn.Close()
-			}
-			if accepted.Load() > maxKeptConns {
-				return
-			}
+		if !acceptsMore(dial, accepted) {
+			t.Error("the server got no other connection after it was done with the first ones")
+		} else if took := time.Since(ended); took >= closeTimeout {
+			t.Errorf("the server got another connection after %s, want it at once, as the first ones were reset", took)
 		}
-		t.Error("the server got no other connection after it was done with the first ones")
 	})
 
 	t.Run("ended", func(t *testing.T) {
 		t.Parallel()
 
 		const answer = 1000
-		dial, accepted := serve(t, func(conn net.Conn) {
+		dial, accepted := serve(t, closeTimeout, func(conn net.Conn) {
 			_ = conn.SetDeadline(time.Now().Add(closeTimeout))
 			_, _ = conn.Write(make([]byte, answer))
 			_, _ = io.Copy(io.Discard, conn) // Ends when the client closes.

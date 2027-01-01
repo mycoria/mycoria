@@ -91,6 +91,7 @@ func TestMappingOpenPageErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const invalidDomain = "Invalid domain."
 	routerIP := m.RoutingAddressPrefix.Addr().Next().String()
 	tests := []struct {
 		name   string
@@ -100,9 +101,10 @@ func TestMappingOpenPageErrors(t *testing.T) {
 		err    string
 	}{
 		{name: "not .myco", domain: "test.com", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain. Must end with .myco"},
-		{name: "invalid domain", domain: "te st.myco", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain."},
-		{name: "invalid IDN", domain: "bü cher.myco", router: routerIP, status: http.StatusBadRequest, err: "Invalid domain."},
-		{name: "invalid router", domain: "test.myco", router: "192.0.2.1", status: http.StatusBadRequest, err: "Invalid Mycoria router address."},
+		{name: "invalid domain", domain: "te st.myco", router: routerIP, status: http.StatusBadRequest, err: invalidDomain},
+		{name: "only .myco", domain: ".myco", router: routerIP, status: http.StatusBadRequest, err: invalidDomain},
+		{name: "invalid IDN", domain: "bü cher.myco", router: routerIP, status: http.StatusBadRequest, err: invalidDomain},
+		{name: "invalid router", domain: testMapDomain, router: "192.0.2.1", status: http.StatusBadRequest, err: "Invalid Mycoria router address."},
 		{name: "no TUN", domain: "test.myco", router: routerIP, status: http.StatusServiceUnavailable, err: "Domain mappings need the TUN device"},
 	}
 	for _, tt := range tests {
@@ -140,20 +142,33 @@ func TestMappingOpenPageErrors(t *testing.T) {
 }
 
 // TestMappingManualOpen checks that the form that asks for a domain leads to the
-// page of the mapping, under open.myco and with /open, and never to another host,
-// whatever values it has: any website can link there, and could otherwise use the
-// dashboard's address to lead the user to a page that asks for a login code.
+// page of the mapping, under open.myco and with /open, whether or not the domain was
+// entered with the .myco that the form shows behind it: the page would otherwise map
+// test.myco.myco, without an error. It must never lead to another host, whatever
+// values it has: any website can link there, and could otherwise use the dashboard's
+// address to lead the user to a page that asks for a login code.
 func TestMappingManualOpen(t *testing.T) {
 	t.Parallel()
 
-	const router = "fd00::1"
+	const (
+		router = "fd00::1"
+		page   = "/test.myco/fd00::1/"
+	)
 	for _, tt := range []struct {
 		name   string
 		domain string
 		router string
 		want   string // Where it leads, after /open.
 	}{
-		{"mapping", "test", router, "/test.myco/fd00::1/"},
+		{"mapping", "test", router, page},
+		{"with .myco", "test.myco", router, page},
+		{"with .myco and a dot", "test.myco.", router, page},
+		{"upper case and spaces", "  Test.MYCO ", router, page},
+		{"subdomain", "www.test", router, "/www.test.myco/fd00::1/"},
+		{"internationalized", "B\u00fccher.myco", router, "/b%C3%BCcher.myco/fd00::1/"},
+		{"ending like .myco", "testmyco", router, "/testmyco.myco/fd00::1/"},
+		{"only .myco", ".myco", router, "/.myco/fd00::1/"},
+		{"only spaces", "  ", router, "/.myco/fd00::1/"},
 		{"backslash host", `../\evil.example/x`, "y", "/..%2F%5Cevil.example%2Fx.myco/y/"},
 		{"slash host", "..//evil.example/x", "y", "/..%2F%2Fevil.example%2Fx.myco/y/"},
 		{"slash host first", "//evil.example/x", "y", "/%2F%2Fevil.example%2Fx.myco/y/"},
@@ -162,7 +177,7 @@ func TestMappingManualOpen(t *testing.T) {
 		{"host in the router", "x", `../../\evil.example`, "/x.myco/..%2F..%2F%5Cevil.example/"},
 		{"query", "x?a=b#c", "y", "/x%3Fa=b%23c.myco/y/"},
 		{"parent directories", "x", "..", "/"},
-		{"dot", ".", "y", "/..myco/y/"},
+		{"dot", ".", "y", "/.myco/y/"},
 	} {
 		for from, base := range map[string]string{"/": "", openPath: openPath} {
 			t.Run(tt.name+", "+from, func(t *testing.T) {
@@ -298,7 +313,8 @@ func TestMappingChangeFails(t *testing.T) {
 		}
 		form.Set("nonce", token.Nonce)
 		form.Set("token", token.Token)
-		req := httptest.NewRequest(http.MethodPost, "/open/"+domain+"/"+routerIP+"/?"+form.Encode(), nil)
+		req := httptest.NewRequest(http.MethodPost, "/open/"+domain+"/"+routerIP+"/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.SetPathValue("domain", domain)
 		req.SetPathValue("router", routerIP)
 		rec := httptest.NewRecorder()

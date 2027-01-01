@@ -29,13 +29,8 @@ func cleanLogAttr(_ []string, a slog.Attr) (cleaned slog.Attr) {
 		if r == nil {
 			return
 		}
-		// Print a value whose MarshalText panicked as the handler does: a nil
-		// pointer as <nil>, and others with the panic, which may hold text
-		// from other routers too.
-		if v := reflect.ValueOf(a.Value.Any()); v.Kind() == reflect.Pointer && v.IsNil() {
-			cleaned = slog.String(a.Key, "<nil>")
-			return
-		}
+		// Print a value whose MarshalText panicked as the handler does, with the
+		// panic, which may hold text from other routers too.
 		cleaned = slog.String(a.Key, cleanLogText(fmt.Sprintf("!PANIC: %v", r)))
 	}()
 
@@ -43,6 +38,16 @@ func cleanLogAttr(_ []string, a slog.Attr) (cleaned slog.Attr) {
 	case slog.KindString:
 		a.Value = slog.StringValue(cleanLogText(a.Value.String()))
 	case slog.KindAny:
+		// Print a nil pointer as the handler and fmt do if its method panics, but
+		// without a call of MarshalText, String or Error. Most of them read through the
+		// pointer, and to recover from that fault can crash the router on some Windows
+		// machines, see https://go.dev/issue/81238. What a method that takes a nil
+		// pointer would print is lost; those of the types that the router logs print
+		// <nil> too.
+		if v := reflect.ValueOf(a.Value.Any()); v.Kind() == reflect.Pointer && v.IsNil() {
+			a.Value = slog.StringValue("<nil>")
+			break
+		}
 		switch v := a.Value.Any().(type) {
 		case slog.Level, *slog.Source:
 		case encoding.TextMarshaler:

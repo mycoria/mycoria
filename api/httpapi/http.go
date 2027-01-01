@@ -468,8 +468,7 @@ func (api *API) admit(w http.ResponseWriter, r *http.Request, remote bool) bool 
 // for, so that links from websites, such as those to open.myco, lead there. Without
 // a code and a login, it answers with the login page.
 func (api *API) logIn(w http.ResponseWriter, r *http.Request) bool {
-	query := r.URL.Query()
-	code := query.Get(CodeParam)
+	code := r.URL.Query().Get(CodeParam)
 	now := time.Now()
 	// Use the code first, even if the browser is logged in already: the code
 	// would otherwise stay in the address, and log in whoever sees it there.
@@ -477,7 +476,7 @@ func (api *API) logIn(w http.ResponseWriter, r *http.Request) bool {
 	switch {
 	case ok:
 		http.SetCookie(w, cookie)
-		query.Del(CodeParam)
+		query, _ := cutParam(r.URL.RawQuery, CodeParam)
 		http.Redirect(w, r, pageURL(r, query), http.StatusSeeOther) //nolint:gosec // pageURL stays on the host.
 	case api.login.loggedIn(r, now):
 		return true
