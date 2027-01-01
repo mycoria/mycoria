@@ -194,8 +194,9 @@ that other routers advertise.
   stays on the router whose domains the page lists.
 - **A link leads nowhere else:** the domain and the router are escaped in every link, as a website or
   a router that advertises a service chooses them. After the page saved a mapping, it sends the
-  browser to that domain only, with a new request, so that the site does not get the form with its
-  token.
+  browser to that domain only, with what follows the router in the link and its query. It does so with
+  a new request, so that the site does not get the form with its token. A token counts only in the
+  form, never in the query.
 
 ## Known limits
 

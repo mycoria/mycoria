@@ -25,7 +25,9 @@
           </p>
         </div>
         <div class="card-footer bg-body-tertiary d-flex justify-content-around">
+          {{ if .Domain }}
           <a target="_blank" href="{{ $.Page.OpenLink .Domain $router.Address.IP }}">Open Domain</a>
+          {{ end }}
           <a target="_blank" href="http://[{{ $router.Address.IP }}]/">Open IP</a>
         </div>
       </div>
