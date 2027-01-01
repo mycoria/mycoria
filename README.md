@@ -197,6 +197,7 @@ both routers and run `ssh home.myco`. On Linux, `.myco` names
 | Separate networks | Runs a network of your own, with `router.universe`, a long, random `router.universeSecret` and your routers in `router.connect`. |
 
 The [configuration guide](https://mycoria.org/configure/) explains the main settings.
+The [benchmarks](docs/benchmarks.md) show how much traffic routers carry.
 
 ## Install
 

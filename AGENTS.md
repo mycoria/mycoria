@@ -61,6 +61,7 @@ run those, and `test-release-scripts.sh` tests them.
 | `just vet` | go vet on the whole tree, for Linux, Windows and macOS |
 | `just cover` | Tests with the race detector; fails below the coverage floor in `scripts/coverage.sh` |
 | `just fuzz` | Every fuzz target for 10s (`FUZZTIME=1m just fuzz` for longer) |
+| `just bench` | How much traffic whole routers carry and drop, five times; the comment of `BenchmarkThroughput` says how to read the results |
 | `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod`, for Linux, Windows and macOS |
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
 | `just release` | The binaries for every supported platform, into `cmd/mycoria/dist` |

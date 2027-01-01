@@ -33,6 +33,10 @@ test-coverage:
     @go tool cover -html=coverage.out -o coverage.html
     @echo "Coverage report generated: coverage.html"
 
+# Measure the traffic that whole routers carry and drop; the comment of BenchmarkThroughput says how to read the results
+bench:
+    @go test -run '^$' -bench Throughput -count 5 .
+
 # Run every fuzz target for 10s, or for FUZZTIME (`FUZZTIME=1m just fuzz`)
 fuzz:
     @sh scripts/fuzz.sh
