@@ -16,9 +16,13 @@ import (
 // TestFullDisk checks that the router starts on a disk that takes no more data, as
 // the user may reach the device only through it, and leaves the state file as it
 // was. With domain mappings to move, it does not start: it could not save what the
-// user changes, or the next start would bring back what they delete. It limits the
-// size of files in the process, so it does not run in parallel.
-func TestFullDisk(t *testing.T) { //nolint:paralleltest // Changes a limit of the process.
+// user changes, or the next start would bring back what they delete.
+func TestFullDisk(t *testing.T) {
+	t.Parallel()
+	if !fulldisk.OwnProcess(t) {
+		return
+	}
+
 	var routers strings.Builder
 	for i := range 100 {
 		fmt.Fprintf(&routers, `"fd1f::%x":{},`, i+1)
