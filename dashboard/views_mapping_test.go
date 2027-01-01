@@ -43,12 +43,13 @@ const testVersion = "v0.0.0-test"
 // testInstance is an instance with only a config, an identity, unless it
 // stands for one with system.disableTun, a DNS server, for the tests that
 // change what the user saved, a storage and a router, and, for the tests that
-// call New, the HTTP API.
+// call New, the HTTP API, and a state for the one that lists routers.
 type testInstance struct {
 	config   *config.Config
 	identity *m.Address
 	dns      *dns.Server
 	store    storage.Storage
+	state    *state.State
 	router   *router.Router
 	api      *httpapi.API
 }
@@ -57,7 +58,7 @@ func (i *testInstance) Version() string           { return testVersion }
 func (i *testInstance) Config() *config.Config    { return i.config }
 func (i *testInstance) Identity() *m.Address      { return i.identity }
 func (i *testInstance) Storage() storage.Storage  { return i.store }
-func (i *testInstance) State() *state.State       { return nil }
+func (i *testInstance) State() *state.State       { return i.state }
 func (i *testInstance) API() *httpapi.API         { return i.api }
 func (i *testInstance) DNS() *dns.Server          { return i.dns }
 func (i *testInstance) TunDevice() *tun.Device    { return nil }
@@ -138,10 +139,10 @@ func TestMappingOpenPageErrors(t *testing.T) {
 	}
 }
 
-// TestMappingManualOpen checks that a link to /open leads to the page of the
-// mapping, and never to another host, whatever values it has: any website can
-// link there, and could otherwise use the dashboard's address to lead the user
-// to a page that asks for a login code.
+// TestMappingManualOpen checks that the form that asks for a domain leads to the
+// page of the mapping, under open.myco and with /open, and never to another host,
+// whatever values it has: any website can link there, and could otherwise use the
+// dashboard's address to lead the user to a page that asks for a login code.
 func TestMappingManualOpen(t *testing.T) {
 	t.Parallel()
 
@@ -150,26 +151,32 @@ func TestMappingManualOpen(t *testing.T) {
 		name   string
 		domain string
 		router string
-		want   string
+		want   string // Where it leads, after /open.
 	}{
-		{"mapping", "test", router, "/open/test.myco/fd00::1/"},
-		{"backslash host", `../\evil.example/x`, "y", "/open/..%2F%5Cevil.example%2Fx.myco/y/"},
-		{"slash host", "..//evil.example/x", "y", "/open/..%2F%2Fevil.example%2Fx.myco/y/"},
-		{"host in the router", "x", `../../\evil.example`, "/open/x.myco/..%2F..%2F%5Cevil.example/"},
-		{"query", "x?a=b#c", "y", "/open/x%3Fa=b%23c.myco/y/"},
-		{"parent directories", "x", "..", "/open/"},
+		{"mapping", "test", router, "/test.myco/fd00::1/"},
+		{"backslash host", `../\evil.example/x`, "y", "/..%2F%5Cevil.example%2Fx.myco/y/"},
+		{"slash host", "..//evil.example/x", "y", "/..%2F%2Fevil.example%2Fx.myco/y/"},
+		{"slash host first", "//evil.example/x", "y", "/%2F%2Fevil.example%2Fx.myco/y/"},
+		{"backslash host first", `\evil.example/x`, "y", "/%5Cevil.example%2Fx.myco/y/"},
+		{"URL", "http://evil.example/x", "y", "/http:%2F%2Fevil.example%2Fx.myco/y/"},
+		{"host in the router", "x", `../../\evil.example`, "/x.myco/..%2F..%2F%5Cevil.example/"},
+		{"query", "x?a=b#c", "y", "/x%3Fa=b%23c.myco/y/"},
+		{"parent directories", "x", "..", "/"},
+		{"dot", ".", "y", "/..myco/y/"},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		for from, base := range map[string]string{"/": "", openPath: openPath} {
+			t.Run(tt.name+", "+from, func(t *testing.T) {
+				t.Parallel()
 
-			query := url.Values{"domain": {tt.domain}, "router": {tt.router}}
-			rec := httptest.NewRecorder()
-			new(Dashboard).mappingManualOpen(rec, httptest.NewRequest(http.MethodGet, "/open?"+query.Encode(), nil))
-			got := rec.Header().Get("Location")
-			if got != tt.want {
-				t.Errorf("leads to %q, want %q", got, tt.want)
-			}
-		})
+				query := url.Values{"domain": {tt.domain}, "router": {tt.router}}
+				rec := httptest.NewRecorder()
+				new(Dashboard).mappingManualOpen(rec, httptest.NewRequest(http.MethodGet, from+"?"+query.Encode(), nil))
+				got := rec.Header().Get("Location")
+				if got != base+tt.want {
+					t.Errorf("leads to %q, want %q", got, base+tt.want)
+				}
+			})
+		}
 	}
 }
 

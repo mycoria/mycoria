@@ -115,6 +115,7 @@ func (d *Dashboard) registerRoutes() {
 	// The login page needs the assets. They and their ETag are the same for
 	// every router of a release, so they tell nothing about this one.
 	d.instance.API().HandlePublicFunc("/assets/", d.serveAssets)
+	d.instance.API().HandlePublicFunc(config.OpenDomain+"/assets/", d.serveAssets)
 	d.instance.API().SetLoginPage(d.loginPage)
 
 	d.registerViews()

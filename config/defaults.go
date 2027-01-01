@@ -16,12 +16,17 @@ var DefaultAPIAddress = netip.MustParseAddr("fd00::b909")
 // server commonly uses, so that it leaves those to the services of the host.
 const RemoteDashboardPort = 909
 
+const (
+	// DashboardDomain is the main domain of the dashboard.
+	DashboardDomain = "router.myco"
+	// OpenDomain is the domain of the page that opens a .myco domain for a
+	// router, as http://open.myco/<domain>/<router>/. It serves nothing else.
+	OpenDomain = "open.myco"
+)
+
 // DefaultAPIDomains are the domains of DefaultAPIAddress: the DNS server
 // resolves them to it, and the HTTP API answers to them.
-var DefaultAPIDomains = []string{
-	"router.myco", // Main UI domain.
-	"open.myco",   // For TOFU Names.
-}
+var DefaultAPIDomains = []string{DashboardDomain, OpenDomain}
 
 // DefaultTLD is the default TLD that Mycoria uses.
 var DefaultTLD = "myco"

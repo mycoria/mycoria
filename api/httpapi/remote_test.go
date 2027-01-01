@@ -95,6 +95,30 @@ func TestRemoteHostCheck(t *testing.T) {
 	}
 }
 
+// TestIsRemote checks that a handler can tell the requests of other routers from
+// those of this device, whatever host they name: with the login, any host will do.
+func TestIsRemote(t *testing.T) {
+	t.Parallel()
+
+	api, remote := newRemoteAPI(t, true)
+	var got bool
+	api.HandlePublicFunc("/who", func(_ http.ResponseWriter, r *http.Request) { got = IsRemote(r) })
+	for _, host := range []string{"[" + testRouterIP + "]:909", testAPIDomain, "open.myco"} {
+		for want, handler := range map[bool]http.Handler{true: remote, false: api} {
+			got = !want
+			req := httptest.NewRequest(http.MethodGet, "/who", nil)
+			req.Host = host
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			if got != want {
+				t.Errorf("host %q: a request is remote: %v, want %v", host, got, want)
+			}
+		}
+	}
+	if IsRemote(httptest.NewRequest(http.MethodGet, "/", nil)) {
+		t.Error("a request that no API got is remote")
+	}
+}
+
 // TestRemoteGuards checks that other routers get in the same way as this
 // device: a browser through a visit, and with the login only with a code, then
 // also under any name; and that a page of another origin on their devices does

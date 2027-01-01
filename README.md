@@ -310,6 +310,12 @@ same dashboard, and also works where `.myco` names do not, as on Linux
 It needs no login: it answers only on this device and under its own names, and refuses what other websites
 ask of it. Other users and programs on the device can use it too.
 
+`http://open.myco` opens a `.myco` domain of another router: enter the domain and the router's address. The
+link `http://open.myco/<domain>/<router address>/` does the same, also on websites. Your router asks before it
+adds the domain to yours. The same page is at `http://router.myco/open` and `http://[fd00::b909]/open`, in
+case `open.myco` does not work. Releases up to v0.6.2 know the link only as
+`http://open.myco/open/<domain>/<router address>/`, which works with every release.
+
 The `.myco` names and the routers that you save in the dashboard are kept in `saved.json` in the state
 directory, which is `~/.mycoria` or the one of `--dir`. Include it in your backups. To keep the state on
 another disk, move or link the whole directory, not single files in it.

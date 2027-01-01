@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -95,10 +96,13 @@ func New(instance instance, ln net.Listener, loginKey []byte) (*API, error) {
 		visitToken:         newVisitToken(),
 		login:              login,
 	}
-	// Only who is logged in gets here, see logIn.
-	api.HandleFunc("GET "+loginPath, func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-	})
+	// Only who is logged in gets here, see logIn. The dashboard takes every other
+	// path of the open domain.
+	for _, host := range []string{"", config.OpenDomain} {
+		api.HandleFunc("GET "+host+loginPath, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+		})
+	}
 	api.httpServer = &http.Server{
 		Handler:      api,
 		ReadTimeout:  time.Second,
@@ -219,6 +223,17 @@ func (api *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	api.serve(w, r, false)
 }
 
+// remoteKey is the key of the request context's value for IsRemote.
+type remoteKey struct{}
+
+// IsRemote reports whether a request that a handler of the API got is of another
+// router, see API.ServeRemote. On its device, the API's own address and domains
+// are those of its own router.
+func IsRemote(r *http.Request) bool {
+	remote, _ := r.Context().Value(remoteKey{}).(bool)
+	return remote
+}
+
 // serve answers a request; remote is whether it is of another router, see
 // ServeRemote.
 func (api *API) serve(w http.ResponseWriter, r *http.Request, remote bool) {
@@ -243,7 +258,7 @@ func logText(text string) string {
 
 func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http.Request, remote bool) {
 	// Set retrievable request context.
-	r = r.WithContext(wkr.AddToCtx(wkr.Ctx()))
+	r = r.WithContext(context.WithValue(wkr.AddToCtx(wkr.Ctx()), remoteKey{}, remote))
 
 	// Capture status code for logging.
 	statusCodeWriter := NewStatusCodeWriter(w, r)
@@ -423,7 +438,7 @@ func (api *API) handleRequest(wkr *mgr.WorkerCtx, w http.ResponseWriter, r *http
 
 // fromOtherSite reports whether the browser says that a page of another origin
 // made the request, other than by a link: links must work, such as those to
-// /open/, and a page learns nothing from the answer to one. Browsers only say so
+// open.myco, and a page learns nothing from the answer to one. Browsers only say so
 // to hosts that they trust, which are localhost and those with HTTPS. For the
 // others, the cookie of the visit or the login, which they do not send with what
 // a page loads, and Cross-Origin-Resource-Policy keep other sites out.
@@ -450,7 +465,7 @@ func (api *API) admit(w http.ResponseWriter, r *http.Request, remote bool) bool 
 
 // logIn reports whether the request is logged in. If it has a valid code in the
 // query, it logs the browser in with it, and sends it to the page that it asked
-// for, so that links from websites, such as those to /open/, lead there. Without
+// for, so that links from websites, such as those to open.myco, lead there. Without
 // a code and a login, it answers with the login page.
 func (api *API) logIn(w http.ResponseWriter, r *http.Request) bool {
 	query := r.URL.Query()
