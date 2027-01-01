@@ -231,6 +231,8 @@ that other routers advertise.
   the login sends the query of a link anew, as forms do: sorted, without what is no form, and without
   a `code` of the link's own, which the router takes for one to log in. After the visit has started,
   or after the login, the same link opens with all of it.
+- A link of `open.myco` gets to the site with one slash where its path has two in a row. If the path
+  has a `|` or another character that it may only have escaped, an escaped slash becomes a plain one.
 - Each name of the dashboard needs a login of its own, such as `router.myco` and `open.myco`.
 - A reverse proxy must pass on the `Host` that the browser sent, with or without the port, or the
   router refuses changes, as their `Origin` is another one. It needs the login, as that is a name

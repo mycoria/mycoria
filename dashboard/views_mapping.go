@@ -215,6 +215,19 @@ func enteredDomain(entered string) string {
 	return domain + config.DefaultDotTLD
 }
 
+// linkRest returns what follows the domain and the router in the path of a link,
+// escaped as the link has it, so that the site can tell an escaped slash, as in
+// AC%2FDC, from one that separates. The path has as many slashes before it as the
+// pattern that matched, as the mux takes no escaped one for a separator either.
+//
+// A known limit: if the path has a character that it may only have escaped, such as
+// the | that browsers leave, EscapedPath escapes the whole path anew, with plain
+// slashes.
+func linkRest(r *http.Request) string {
+	parts := strings.SplitN(r.URL.EscapedPath(), "/", strings.Count(r.Pattern, "/")+1)
+	return parts[len(parts)-1]
+}
+
 // redirectToRoot sends the browser from openPath, or a link that starts with it, to
 // the same page without it, with the query. It builds the path from the values that
 // the pattern matched, as the start of the request's path can be escaped: to cut
@@ -223,8 +236,7 @@ func redirectToRoot(w http.ResponseWriter, r *http.Request) {
 	page := "/"
 	domain := r.PathValue("domain")
 	if domain != "" {
-		rest := url.URL{Path: r.PathValue("path")}
-		page = openLink("", domain, r.PathValue("router")) + rest.EscapedPath()
+		page = openLink("", domain, r.PathValue("router")) + linkRest(r)
 	}
 	query := url.URL{RawQuery: r.URL.RawQuery}
 	http.Redirect(w, r, page+query.String(), http.StatusTemporaryRedirect) //nolint:gosec // A path, whose values are escaped.
@@ -365,13 +377,13 @@ func (d *Dashboard) mappingOpenSet(w http.ResponseWriter, r *http.Request) {
 
 // mappingOpenRedirect sends the browser to the domain that it opened, with the rest
 // of the link and its query. The domain must be clean, see config.CleanDomain, so that
-// it names no other host. Any website can choose the rest, which url.URL escapes, so
+// it names no other host. Any website can choose the rest, which stays escaped, so
 // that a question mark in the path does not start the query.
 //
 // See Other makes the browser get the site, also after the form that saved the
 // mapping: with Temporary Redirect, it would send the form there, with its request
 // token.
 func mappingOpenRedirect(w http.ResponseWriter, r *http.Request, domain string) {
-	site := url.URL{Scheme: "http", Host: domain, Path: "/" + r.PathValue("path"), RawQuery: r.URL.RawQuery}
-	http.Redirect(w, r, site.String(), http.StatusSeeOther)
+	query := url.URL{RawQuery: r.URL.RawQuery}
+	http.Redirect(w, r, "http://"+domain+"/"+linkRest(r)+query.String(), http.StatusSeeOther)
 }
