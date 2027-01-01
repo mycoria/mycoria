@@ -1,0 +1,30 @@
+# A web server and a Mycoria router that share one network. The README next to
+# this file explains it.
+
+services:
+  web:
+    image: traefik/whoami # A tiny web server. Put yours here.
+    network_mode: service:mycoria # Use the network of the router below.
+
+  mycoria:
+    image: ghcr.io/mycoria/mycoria
+    # The router adds a network interface, which needs these three:
+    user: root
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun]
+    configs: [{ source: mycoria, target: /var/lib/mycoria/config.yaml }]
+    volumes: ["mycoria:/var/lib/mycoria"] # Keeps the router's key.
+
+configs:
+  mycoria:
+    content: |
+      router:
+        bootstrap: ["tcp://bootstrap.mycoria.org:47369"]
+        autoConnect: true
+      services:
+        - name: web
+          url: tcp://:80
+          public: true
+
+volumes:
+  mycoria:
