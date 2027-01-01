@@ -173,11 +173,14 @@ func testAnnouncement(t *testing.T, receiver *Router, origin *m.Address, forward
 }
 
 // testOrigin returns the announcement msg from origin, signed as origin
-// sends it, and its ping body.
+// sends it, and its ping body. A frame holds its date in whole milliseconds,
+// rounded down, so that one dated now would be dated before the start of a
+// receiver that started in the same millisecond, which refuses it. The
+// announcement is dated one millisecond ahead, and so after that start.
 func testOrigin(t *testing.T, receiver *Router, origin *m.Address, msg *AnnouncePingMsg) (frame.Frame, []byte) {
 	t.Helper()
 
-	return testOriginAt(t, receiver, origin, msg, time.Now())
+	return testOriginAt(t, receiver, origin, msg, time.Now().Add(state.DefaultPrecision))
 }
 
 // testOriginAt is testOrigin with the announcement dated date.
