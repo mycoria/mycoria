@@ -39,6 +39,16 @@ tunnel() {
 
 [ -z "$(tunnel fd00::/8)" ] || fail "fd00::/8 goes to $(tunnel fd00::/8) already: stop the router that runs on this Mac first"
 
+# In a virtual machine, the router and the DNS server of the host can answer, so
+# that the checks below pass without the router that they test. dig asks the DNS
+# server itself, so that macOS does not cache that the name does not exist.
+if curl -s -m 2 -o /dev/null "http://[$api]/"; then
+	fail "$api answers already: stop the router that answers, such as one on the host of this virtual machine"
+fi
+if [ "$(dig router.myco AAAA +short +time=2 +tries=1)" = "$api" ]; then
+	fail "the DNS server finds router.myco already: stop the router that it asks, such as one on the host of this virtual machine"
+fi
+
 resolver_file=/etc/resolver/myco
 if [ -e "$resolver_file" ] || [ -L "$resolver_file" ]; then
 	fail "$resolver_file exists already: remove it if you do not need it"
