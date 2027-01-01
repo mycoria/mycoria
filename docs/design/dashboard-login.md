@@ -226,6 +226,11 @@ that other routers advertise.
 - The dashboard uses HTTP. That is fine on the host and in a tunnel, but on a network that
   others can listen to, they can copy the cookie.
 - After a restart, a code that was used in the last 5 minutes works again.
+- The page that starts a visit loses what a link has after a `#`, as the browser does not send it. In
+  a browser that needs a click to go on from there, a lone `%` in the query gets escaped. The form of
+  the login sends the query of a link anew, as forms do: sorted, without what is no form, and without
+  a `code` of the link's own, which the router takes for one to log in. After the visit has started,
+  or after the login, the same link opens with all of it.
 - Each name of the dashboard needs a login of its own, such as `router.myco` and `open.myco`.
 - A reverse proxy must pass on the `Host` that the browser sent, with or without the port, or the
   router refuses changes, as their `Origin` is another one. It needs the login, as that is a name
