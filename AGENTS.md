@@ -40,7 +40,7 @@ change in place.
 | `tun` | the TUN device, through wireguard-go |
 | `api/netstack` | the gVisor IPv6 stack that serves the API and the resolver on `fd00::b909`, and another one that serves the dashboard on the router's address to the routers in `system.dashboard_for` |
 | `api/httpapi`, `dashboard` | the local HTTP API with what guards it (`visit.go`, and `login.go` if the config asks for a login), and the dashboard, with its embedded templates |
-| `api/dns` | the `.myco` resolver, router advertisements, and the file in `/etc/resolver` that points macOS to the resolver |
+| `api/dns` | the `.myco` resolver and the file in `/etc/resolver` that points macOS to the resolver |
 | `mgr` | managers, workers, tasks, events and alerts; a worker restarts after an error or a panic |
 
 Platform-specific code is split by file name suffix (`_linux`, `_windows`, `_darwin`); Mycoria

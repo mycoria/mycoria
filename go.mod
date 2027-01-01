@@ -8,7 +8,6 @@ require (
 	github.com/lmittmann/tint v1.2.1
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
-	github.com/mdlayher/ndp v1.1.0
 	github.com/miekg/dns v1.1.74
 	github.com/mycoria/crop v0.6.0
 	github.com/spf13/cobra v1.10.2
