@@ -109,7 +109,7 @@ func New(instance instance, address netip.Addr, tunDevice *tun.Device) (*NetStac
 	// Add listen address and default route.
 	listenAddress := tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFromSlice(ns.address.AsSlice()).WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(ns.address),
 	}
 	tErr = ns.stack.AddProtocolAddress(ns.nicID, listenAddress, stack.AddressProperties{})
 	if tErr != nil {
@@ -143,7 +143,7 @@ func (ns *NetStack) Stop() error {
 func (ns *NetStack) ListenTCP(port uint16) (net.Listener, error) {
 	ln, err := gonet.ListenTCP(ns.stack, tcpip.FullAddress{
 		NIC:  ns.nicID,
-		Addr: tcpip.AddrFromSlice(ns.address.AsSlice()),
+		Addr: ns.address,
 		Port: port,
 	}, ipv6.ProtocolNumber)
 	if err != nil {
@@ -179,7 +179,7 @@ func (ns *NetStack) ListenTCPForRouters(port uint16) (net.Listener, error) {
 	}
 	tErr = ep.Bind(tcpip.FullAddress{
 		NIC:  ns.nicID,
-		Addr: tcpip.AddrFromSlice(ns.address.AsSlice()),
+		Addr: ns.address,
 		Port: port,
 	})
 	if tErr != nil {
@@ -276,7 +276,7 @@ func (ns *NetStack) ListenUDP(port uint16) (net.PacketConn, error) {
 	}
 	err = ep.Bind(tcpip.FullAddress{
 		NIC:  ns.nicID,
-		Addr: tcpip.AddrFromSlice(ns.address.AsSlice()),
+		Addr: ns.address,
 		Port: port,
 	})
 	if err != nil {

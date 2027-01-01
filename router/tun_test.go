@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 
 	"github.com/mycoria/mycoria/api/netstack"
@@ -81,8 +80,8 @@ func testAPIPacket(src netip.Addr) []byte {
 	udp := header.UDP(packet[header.IPv6MinimumSize:])
 	udp.SetChecksum(^udp.CalculateChecksum(header.PseudoHeaderChecksum(
 		header.UDPProtocolNumber,
-		tcpip.AddrFromSlice(src.AsSlice()),
-		tcpip.AddrFromSlice(config.DefaultAPIAddress.AsSlice()),
+		src,
+		config.DefaultAPIAddress,
 		header.UDPMinimumSize,
 	)))
 	return packet

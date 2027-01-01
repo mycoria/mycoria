@@ -52,7 +52,7 @@ func Device(t *testing.T, own netip.Addr, mtu int, send func(packet []byte), rec
 	}
 	tErr = system.AddProtocolAddress(nic, tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFromSlice(own.AsSlice()).WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(own),
 	}, stack.AddressProperties{})
 	if tErr != nil {
 		t.Fatal(tErr)
@@ -74,6 +74,6 @@ func Device(t *testing.T, own netip.Addr, mtu int, send func(packet []byte), rec
 	}()
 
 	return func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
-		return gonet.DialContextTCP(ctx, system, tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFromSlice(to.Addr().AsSlice()), Port: to.Port()}, ipv6.ProtocolNumber)
+		return gonet.DialContextTCP(ctx, system, tcpip.FullAddress{NIC: nic, Addr: to.Addr(), Port: to.Port()}, ipv6.ProtocolNumber)
 	}
 }

@@ -83,5 +83,5 @@ golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee/go.mod h1:rpwXGsir
 golang.zx2c4.com/wireguard/windows v1.1.1 h1:8/H97U1v1PNDNcBsMZgU3KFuND9MQdTsU2NOwmCXArE=
 golang.zx2c4.com/wireguard/windows v1.1.1/go.mod h1:+fbT3FFdX4zzYDLwJh5+HPEcNN/3HyNdzhNSVsQM+zs=
 gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
-gvisor.dev/gvisor v0.0.0-20261206181830-9612017e38f7 h1:06DP9Q/tHSkn/WTgXk2HfoRIDq2QxjH3rGErwM+uM8o=
-gvisor.dev/gvisor v0.0.0-20261206181830-9612017e38f7/go.mod h1:AGCFHJ8yer01MsPbOE1JJtEOoLx79kr4ranU2wAm67k=
+gvisor.dev/gvisor v0.0.0-20261224034646-b1507870c4d3 h1:POuXMf95mvEj8mmlwFD5eWf2cxctZIUvNHvPbtrG6EA=
+gvisor.dev/gvisor v0.0.0-20261224034646-b1507870c4d3/go.mod h1:2T4XTpGWbAVdUNA38xaMg0wMir9CK7GSMyYXcudHy98=

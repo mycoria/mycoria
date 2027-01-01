@@ -34,7 +34,7 @@ require (
 	// - go mod tidy # transforms the require into a valid version string
 	// Option 3: Forced, but might break IDE
 	// - replace gvisor.dev/gvisor => gvisor.dev/gvisor go
-	gvisor.dev/gvisor v0.0.0-20261206181830-9612017e38f7
+	gvisor.dev/gvisor v0.0.0-20261224034646-b1507870c4d3
 )
 
 require (
