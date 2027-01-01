@@ -613,7 +613,7 @@ func TestFilesReplaced(t *testing.T) {
 	const mode = 0o640
 	file := testFiles(t, oldState, `{"my_routers": {"fd1f::1": {"name": "home"}}}`)
 	dir := filepath.Dir(file)
-	err := os.Chmod(file, mode)
+	err := os.Chmod(file, mode) //nolint:gosec // The test needs another mode than the default.
 	if err != nil {
 		t.Fatal(err)
 	}
