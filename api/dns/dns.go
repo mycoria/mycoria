@@ -15,7 +15,6 @@ import (
 	"github.com/mycoria/mycoria/mgr"
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/storage"
-	"github.com/mycoria/mycoria/tun"
 )
 
 // Server is DNS Server.
@@ -37,7 +36,6 @@ type instance interface {
 	Config() *config.Config
 	Identity() *m.Address
 	State() *state.State
-	TunDevice() *tun.Device
 }
 
 // New returns a new HTTP API.
@@ -73,14 +71,6 @@ func (srv *Server) Start() error {
 	// Start DNS server worker.
 	srv.mgr.Go("dns server", srv.dnsServerWorker)
 
-	// Advertise DNS server via RA.
-	err := srv.SendRouterAdvertisement(srv.instance.Identity().IP)
-	if err != nil {
-		srv.mgr.Error(
-			"failed to send router advertisement to announce DNS server",
-			"err", err,
-		)
-	}
 	srv.addToSystem()
 
 	return nil

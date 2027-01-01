@@ -15,8 +15,6 @@ import (
 	txtTemplate "text/template"
 	"time"
 
-	"github.com/leekchan/gtf"
-
 	"github.com/mycoria/crop"
 	"github.com/mycoria/mycoria/api/dns"
 	"github.com/mycoria/mycoria/api/httpapi"
@@ -160,9 +158,28 @@ func (d *Dashboard) serveAssets(w http.ResponseWriter, r *http.Request) {
 	d.assetServer.ServeHTTP(w, r)
 }
 
+// templateFuncs are the functions of the templates, besides those of Go.
+var templateFuncs = map[string]any{"filesizeformat": formatSize}
+
+// formatSize returns a number of bytes for people to read, such as "1.5 MB", in
+// units of 1024 of the one before.
+func formatSize(size uint64) string {
+	if size < 1<<10 {
+		return fmt.Sprintf("%d bytes", size)
+	}
+	value, unit := float64(size)/(1<<10), "KB"
+	for _, next := range []string{"MB", "GB", "TB", "PB"} {
+		if value < 1<<10 {
+			break
+		}
+		value, unit = value/(1<<10), next
+	}
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", value), ".0") + " " + unit
+}
+
 func (d *Dashboard) loadTemplates(baseFS fs.FS) error {
 	// Load html templates.
-	includeTemplates, err := template.New("").Funcs(gtf.GtfFuncMap).ParseFS(baseFS, "views/include/*.html")
+	includeTemplates, err := template.New("").Funcs(templateFuncs).ParseFS(baseFS, "views/include/*.html")
 	if err != nil {
 		return fmt.Errorf("load include templates: %w", err)
 	}
@@ -188,7 +205,7 @@ func (d *Dashboard) loadTemplates(baseFS fs.FS) error {
 	}
 
 	// Load txt templates.
-	d.txtTemplates, err = txtTemplate.New("").Funcs(gtf.GtfFuncMap).ParseFS(baseFS, "views/*.txt")
+	d.txtTemplates, err = txtTemplate.New("").Funcs(templateFuncs).ParseFS(baseFS, "views/*.txt")
 	if err != nil {
 		return fmt.Errorf("load txt templates: %w", err)
 	}

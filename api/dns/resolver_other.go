@@ -3,8 +3,7 @@
 package dns
 
 // addToSystem does nothing: Windows gets the DNS server with the settings of
-// the interface, and on Linux, the user sets up what the router advertisement
-// does not.
+// the interface, and on Linux, the user sets it up.
 func (srv *Server) addToSystem() {}
 
 // removeFromSystem does nothing, as addToSystem.

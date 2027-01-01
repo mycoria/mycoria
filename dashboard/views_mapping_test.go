@@ -19,7 +19,6 @@ import (
 	"github.com/mycoria/mycoria/router"
 	"github.com/mycoria/mycoria/state"
 	"github.com/mycoria/mycoria/storage"
-	"github.com/mycoria/mycoria/tun"
 )
 
 // acceptHTML and acceptText are the Accept headers of the requests for a page
@@ -61,7 +60,6 @@ func (i *testInstance) Storage() storage.Storage  { return i.store }
 func (i *testInstance) State() *state.State       { return i.state }
 func (i *testInstance) API() *httpapi.API         { return i.api }
 func (i *testInstance) DNS() *dns.Server          { return i.dns }
-func (i *testInstance) TunDevice() *tun.Device    { return nil }
 func (i *testInstance) Router() *router.Router    { return i.router }
 func (i *testInstance) Peering() *peering.Peering { return nil }
 

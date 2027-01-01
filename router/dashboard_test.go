@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 
@@ -224,7 +223,7 @@ func TestDashboardForOtherRouters(t *testing.T) {
 // testTCPPacket returns an IPv6 packet from src to dst that opens a TCP
 // connection.
 func testTCPPacket(src, dst netip.AddrPort) []byte {
-	from, to := tcpip.AddrFromSlice(src.Addr().AsSlice()), tcpip.AddrFromSlice(dst.Addr().AsSlice())
+	from, to := src.Addr(), dst.Addr()
 	packet := make([]byte, header.IPv6MinimumSize+header.TCPMinimumSize)
 	header.IPv6(packet).Encode(&header.IPv6Fields{
 		PayloadLength:     header.TCPMinimumSize,

@@ -1,10 +1,6 @@
 package config
 
-import (
-	"github.com/mitchellh/copystructure"
-
-	"github.com/mycoria/mycoria/m"
-)
+import "github.com/mycoria/mycoria/m"
 
 // Store holds all configuration in a storable format. It also reads the names
 // that settings had in v0.6.2, see oldNames, but writes only those here. Decode
@@ -213,13 +209,4 @@ type System struct { //nolint:maligned
 	StatePath string `json:"state_path,omitempty" yaml:"state_path,omitempty"`
 
 	DisableChromiumWorkaround bool `json:"disable_chromium_workaround,omitempty" yaml:"disable_chromium_workaround,omitempty"`
-}
-
-// Clone returns a full copy the store.
-func (s Store) Clone() (Store, error) {
-	copied, err := copystructure.Copy(s)
-	if err != nil {
-		return Store{}, err
-	}
-	return copied.(Store), nil //nolint:forcetypeassert
 }

@@ -5,13 +5,10 @@ go 1.27.5
 require (
 	github.com/brianvoe/gofakeit v3.18.0+incompatible
 	github.com/fxamacker/cbor/v2 v2.10.0
-	github.com/leekchan/gtf v0.0.0-20190214083521-5fba33c5b00b
 	github.com/lmittmann/tint v1.2.1
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
-	github.com/mdlayher/ndp v1.1.0
 	github.com/miekg/dns v1.1.74
-	github.com/mitchellh/copystructure v1.2.0
 	github.com/mycoria/crop v0.6.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
@@ -19,7 +16,7 @@ require (
 	github.com/vishvananda/netlink v1.3.1
 	go.yaml.in/yaml/v3 v3.0.6
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
-	golang.org/x/exp v0.0.0-20260709172345-9ea1abe57597
+	golang.org/x/exp v0.0.0-20261221221335-b60be12c2001
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
@@ -34,7 +31,7 @@ require (
 	// - go mod tidy # transforms the require into a valid version string
 	// Option 3: Forced, but might break IDE
 	// - replace gvisor.dev/gvisor => gvisor.dev/gvisor go
-	gvisor.dev/gvisor v0.0.0-20261206181830-9612017e38f7
+	gvisor.dev/gvisor v0.0.0-20261224034646-b1507870c4d3
 )
 
 require (
@@ -42,7 +39,6 @@ require (
 	github.com/google/btree v1.1.3 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
-	github.com/mitchellh/reflectwalk v1.0.2 // indirect
 	github.com/mr-tron/base58 v1.3.1 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/vishvananda/netns v0.0.5 // indirect

@@ -61,7 +61,7 @@
   <div class="d-flex align-items-center justify-content-between text-body-tertiary">
     <div>
       Mycoria {{ .Version }}<br>
-      on {{ .Hostname | default "unknown host" }}<br>
+      on {{ or .Hostname "unknown host" }}<br>
       up {{ .Uptime.Round 1000000000 }}
     </div>
 
