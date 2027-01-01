@@ -194,12 +194,10 @@ func (d *Dashboard) infoPage(w http.ResponseWriter, r *http.Request) {
 	memStats := new(runtime.MemStats)
 	runtime.ReadMemStats(memStats)
 
-	// Get, redact and marshal config.
-	store, err := d.instance.Config().Store.Clone()
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to clone config: %s", err), http.StatusInternalServerError)
-		return
-	}
+	// Get, redact and marshal config. The assignment copies the strings, but not
+	// what the lists, maps and pointers of the config hold: to redact something
+	// in one of those, copy it first, or the router loses it.
+	store := d.instance.Config().Store
 	store.Router.Address.PrivateKey = "***"
 	if store.Router.UniverseSecret != "" {
 		store.Router.UniverseSecret = "***"

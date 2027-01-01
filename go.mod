@@ -10,7 +10,6 @@ require (
 	github.com/mattn/go-isatty v0.0.24
 	github.com/mdlayher/ndp v1.1.0
 	github.com/miekg/dns v1.1.74
-	github.com/mitchellh/copystructure v1.2.0
 	github.com/mycoria/crop v0.6.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
@@ -41,7 +40,6 @@ require (
 	github.com/google/btree v1.1.3 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
-	github.com/mitchellh/reflectwalk v1.0.2 // indirect
 	github.com/mr-tron/base58 v1.3.1 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
 	github.com/vishvananda/netns v0.0.5 // indirect
