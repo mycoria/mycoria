@@ -17,7 +17,7 @@
           <th class="bg-body-tertiary">
             <a href="{{ .URL }}/" target="_blank"
               class="link-body-emphasis link-offset-3 link-underline-opacity-25 link-underline-opacity-100-hover">
-              {{ .Name | default "Unnamed" }}
+              {{ or .Name "Unnamed" }}
             </a>
           </th>
           <td class="bg-body-tertiary fw-light font-monospace">{{ .Address.StringExpanded }}</td>

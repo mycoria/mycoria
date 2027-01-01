@@ -5,7 +5,6 @@ go 1.27.5
 require (
 	github.com/brianvoe/gofakeit v3.18.0+incompatible
 	github.com/fxamacker/cbor/v2 v2.10.0
-	github.com/leekchan/gtf v0.0.0-20190214083521-5fba33c5b00b
 	github.com/lmittmann/tint v1.2.1
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
