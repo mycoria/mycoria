@@ -31,13 +31,13 @@ fi
 mycoria=$1
 api=fd00::b909 # Where the dashboard and the resolver listen.
 
-# tunnel prints the interface that macOS sends packets for Mycoria's addresses
-# to, or nothing if there is none.
+# tunnel prints the interface of the route to the prefix $1, or nothing if there
+# is no route to exactly this prefix.
 tunnel() {
-	netstat -rn -f inet6 | awk '$1 == "fd00::/8" { print $4 }'
+	netstat -rn -f inet6 | awk -v prefix="$1" '$1 == prefix { print $4 }'
 }
 
-[ -z "$(tunnel)" ] || fail "fd00::/8 goes to $(tunnel) already: stop the router that runs on this Mac first"
+[ -z "$(tunnel fd00::/8)" ] || fail "fd00::/8 goes to $(tunnel fd00::/8) already: stop the router that runs on this Mac first"
 
 resolver_file=/etc/resolver/myco
 if [ -e "$resolver_file" ] || [ -L "$resolver_file" ]; then
@@ -100,8 +100,12 @@ for _ in $(seq 30); do
 	sleep 0.5
 done
 
-interface=$(tunnel)
+interface=$(tunnel fd00::/8)
 [ -n "$interface" ] || fail "no route for fd00::/8"
+# The dashboard also answers through the route above, unless the local network has
+# a more specific one. With the length, netstat prints only a route that was
+# added, not an entry that macOS made for the address itself.
+[ "$(tunnel "$api/128")" = "$interface" ] || fail "no route for $api/128 through $interface"
 address=$(ifconfig "$interface" | awk '$1 == "inet6" && $3 == "prefixlen" && $4 == 8 { print $2 }')
 [ -n "$address" ] || fail "$interface has no address with the prefix length 8"
 
@@ -122,8 +126,8 @@ for _ in $(seq 20); do
 done
 [ "$found" = "$api" ] || fail "macOS finds \"$found\" for router.myco, not $api: if a profile sets up encrypted DNS on this Mac, exclude the domain myco in it"
 
-# macOS adds the route for fd00::/8 itself. The router adds one on a Mac
-# without public IPv6, for Chromium, and only warns if it cannot.
+# On a Mac without public IPv6, the router also adds a route for Chromium, and
+# only warns if it cannot.
 if grep 'chromium workaround' "$work/log" | grep -q failed; then
 	fail "the router could not add its route for Chromium"
 fi
