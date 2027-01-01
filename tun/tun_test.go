@@ -13,8 +13,9 @@ import (
 // TestRouteAPIAddress guards that the route to the API address wins against
 // every route of a local network that covers the address, such as fd00::/64
 // from a home router: otherwise, the packets for the dashboard and the
-// resolver leave through the wrong interface. It also guards that a route
-// that exists already is no error, while every other failure is reported.
+// resolver leave through the wrong interface. It also guards that every failure
+// is reported, also that another interface has the route already: otherwise,
+// the dashboard and the resolver are unreachable without a warning.
 func TestRouteAPIAddress(t *testing.T) {
 	t.Parallel()
 
@@ -25,7 +26,7 @@ func TestRouteAPIAddress(t *testing.T) {
 		expected error
 	}{
 		{"added", nil, nil},
-		{"exists", fmt.Errorf("add route: %w", fs.ErrExist), nil},
+		{"another interface has it", fmt.Errorf("add route: %w", fs.ErrExist), fs.ErrExist},
 		{"fails", errOther, errOther},
 	} {
 		t.Run(test.name, func(t *testing.T) {

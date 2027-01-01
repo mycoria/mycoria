@@ -126,15 +126,16 @@ func (d *Device) Start() error {
 // all of Mycoria is not enough: a home router that hands out addresses from
 // fd00::/64 gives the system a more specific route, which covers the API
 // address and would send the packets for the dashboard and the resolver to the
-// local network. Where routes have a priority, this one has a high one, so that
-// it also wins against another one to the API address alone. A route that exists
-// already is no error, as a persistent TUN device on Linux keeps its routes
-// while no router runs.
+// local network. The route has high priority, so that on Linux, it also wins
+// against another one to the API address alone. If another interface has the
+// same route already, such as the one of a second router on the device, packets
+// keep going there, and the error is an fs.ErrExist. On Windows, there is no
+// error then: see AddRoute there.
 func routeAPIAddress(addRoute func(prefix netip.Prefix, highPrio bool) error) error {
 	apiAddress := config.DefaultAPIAddress
 	err := addRoute(netip.PrefixFrom(apiAddress, apiAddress.BitLen()), true)
 	if errors.Is(err, fs.ErrExist) {
-		return nil
+		return fmt.Errorf("another interface has this route: %w", err)
 	}
 	return err
 }
