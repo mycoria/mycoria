@@ -14,6 +14,11 @@ import (
 	"github.com/mycoria/mycoria/state"
 )
 
+// errNotRelayed is returned for a frame with a switch block that this router
+// refuses to forward, as it relays only for friends, and neither the frame's
+// source nor its destination is one.
+var errNotRelayed = errors.New("not relaying: neither source nor destination is a friend")
+
 // Switch handles packets based on switch labels.
 type Switch struct {
 	mgr *mgr.Manager
@@ -119,6 +124,12 @@ func (s *Switch) handleFrame(f frame.Frame) error {
 	// Check if we are the destination.
 	if nextHopLabel == 0 {
 		return s.escalateFrame(f)
+	}
+
+	// Refuse what the router would refuse to relay without a switch block:
+	// any router can add one, and would otherwise get around router.relay.
+	if !s.instance.Config().RelaysBetween(f.SrcIP(), f.DstIP()) {
+		return errNotRelayed
 	}
 
 	// Forward frame to next hop.

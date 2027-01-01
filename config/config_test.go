@@ -141,6 +141,81 @@ func TestNetworkSize(t *testing.T) {
 	}
 }
 
+// TestRelaySetting checks for whom a router relays: for everyone unless
+// router.relay says "friends", or the router is isolated and router.relay is
+// not set; that a router that relays only for friends does so if either end is
+// one, and never between two routers that are not, and announces itself as a
+// stub to those, but not to friends, which could not reach others through it
+// otherwise; and that a misspelt value is refused at startup, so that it does
+// not leave a router relaying for everyone.
+func TestRelaySetting(t *testing.T) {
+	t.Parallel()
+
+	friendA, friendB := netip.MustParseAddr("fd1e::a"), netip.MustParseAddr("fd1e::b")
+	strangerA, strangerB := netip.MustParseAddr("fd1e::c"), netip.MustParseAddr("fd1e::d")
+	for _, test := range []struct {
+		relay       string
+		isolate     bool
+		friendsOnly bool
+	}{
+		{"", false, false},
+		{"", true, true},
+		{RelayAll, false, false},
+		{RelayAll, true, false},
+		{RelayFriends, false, true},
+		{RelayFriends, true, true},
+	} {
+		t.Run(fmt.Sprintf("relay %q isolate %v", test.relay, test.isolate), func(t *testing.T) {
+			t.Parallel()
+
+			c := MakeTestConfig(Store{
+				Router: Router{Relay: test.relay, Isolate: test.isolate},
+				FriendConfigs: []FriendConfig{
+					{Name: "a", IP: friendA.String()},
+					{Name: "b", IP: friendB.String()},
+				},
+			})
+			if got := c.RelaysForFriendsOnly(); got != test.friendsOnly {
+				t.Errorf("relays for friends only: %v, want %v", got, test.friendsOnly)
+			}
+			if got := c.AnnouncesAsStubTo(strangerA); got != test.friendsOnly {
+				t.Errorf("announces as stub to a stranger: %v, want %v", got, test.friendsOnly)
+			}
+			if c.AnnouncesAsStubTo(friendA) {
+				t.Error("announces as stub to a friend")
+			}
+			for _, pair := range []struct {
+				name string
+				a, b netip.Addr
+				want bool
+			}{
+				{"friend to friend", friendA, friendB, true},
+				{"friend to stranger", friendA, strangerA, true},
+				{"stranger to friend", strangerA, friendA, true},
+				{"stranger to stranger", strangerA, strangerB, !test.friendsOnly},
+			} {
+				if got := c.RelaysBetween(pair.a, pair.b); got != pair.want {
+					t.Errorf("relays %s: %v, want %v", pair.name, got, pair.want)
+				}
+			}
+		})
+	}
+
+	c := MakeTestConfig(Store{
+		Router:        Router{Stub: true},
+		FriendConfigs: []FriendConfig{{Name: "a", IP: friendA.String()}},
+	})
+	if !c.AnnouncesAsStubTo(friendA) || !c.AnnouncesAsStubTo(strangerA) {
+		t.Error("router with router.stub does not announce itself as a stub to every peer")
+	}
+	for _, relay := range []string{"Friends", "friend", "none"} {
+		_, err := Store{Router: Router{Relay: relay}}.parse(true)
+		if err == nil || !strings.Contains(err.Error(), "router.relay") {
+			t.Errorf("router.relay %q: got error %v, want one about router.relay", relay, err)
+		}
+	}
+}
+
 // TestTunMTUBounds checks that the config refuses a tun MTU below IPv6's
 // minimum, which a tun device of IPv6 packets cannot use, or above
 // MaxTunMTU, whose largest packets no frame holds, and takes one between

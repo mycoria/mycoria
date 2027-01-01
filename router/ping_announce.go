@@ -130,8 +130,10 @@ func (h *AnnouncePingHandler) Clean(w *mgr.WorkerCtx) error {
 type AnnouncePingMsg struct {
 	Info        *m.RouterInfo `cbor:"i,omitempty" json:"i,omitempty"`
 	ReturnLabel m.SwitchLabel `cbor:"b,omitempty" json:"b,omitempty"`
-	// Stub signifies that the router is a dead end:
-	// It only has 1 peer or only lite peers.
+	// Stub signifies that the router is a dead end: it only has 1 peer or
+	// only lite peers, is set to be a stub, or relays only for friends, and To
+	// is none. Other routers then do not send it frames for routers that they
+	// have no route to, only those for which it announced one.
 	Stub    bool      `cbor:"s,omitempty" json:"s,omitempty"`
 	Expires time.Time `cbor:"e,omitempty" json:"e,omitempty"`
 	// To is the peer that the origin sent the announcement to, under the
@@ -167,7 +169,8 @@ type AnnouncePingAttachment struct {
 // one announcement, which they forward, and no copy is dated later than
 // another to make them refuse the others as delayed. A link whose
 // announcement fails is logged, and the others still get theirs. stub is
-// whether this router is a dead end. Known limits: a signed frame of this
+// whether its links make this router a dead end; the settings can make it one
+// for single peers too, see config.Config.AnnouncesAsStubTo. Known limits: a signed frame of this
 // router dated after the cycle's announcements, which are set back by the
 // replay checks' precision, makes a router that it reaches before the cycle's
 // announcement refuse the announcement, every copy of it, as delayed until the
@@ -181,13 +184,13 @@ type AnnouncePingAttachment struct {
 func (h *AnnouncePingHandler) Send(w *mgr.WorkerCtx, links []peering.Link, stub bool, now time.Time) {
 	msg := AnnouncePingMsg{
 		Info:    h.r.instance.Config().GetRouterInfo(),
-		Stub:    stub,
 		Expires: now.Add(announceInterval*2 + 10*time.Second),
 	}
 	msg.Info.Version = h.r.instance.Version()
 
 	for _, link := range links {
 		msg.ReturnLabel = link.SwitchLabel()
+		msg.Stub = stub || h.r.instance.Config().AnnouncesAsStubTo(link.Peer())
 		msg.To = link.Peer()
 		err := h.announce(&msg, link.Peer(), now)
 		if err != nil {
@@ -380,6 +383,10 @@ forwardToPeers:
 
 		case sendLink.Peer() == recvLink.Peer():
 			// Do not send back to link where it came from.
+			continue forwardToPeers
+
+		case !h.r.instance.Config().RelaysBetween(f.SrcIP(), sendLink.Peer()):
+			// Do not offer a route that this router refuses to relay on.
 			continue forwardToPeers
 
 		default:
@@ -711,8 +718,7 @@ func (r *Router) announceWorker(w *mgr.WorkerCtx) error {
 				nextCycle = now.Add(announceInterval)
 			}
 			next = now.Add(announceSpacing)
-			stub := r.instance.Config().Router.Stub || r.instance.Peering().IsStub()
-			r.AnnouncePing.Send(w, links, stub, now)
+			r.AnnouncePing.Send(w, links, r.instance.Peering().IsStub(), now)
 
 		case <-w.Done():
 			return nil

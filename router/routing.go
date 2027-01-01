@@ -33,6 +33,11 @@ var (
 	// ErrTableEmpty is returned when a packet cannot be routed because the
 	// routing table is empty.
 	ErrTableEmpty = errors.New("not routing: table empty")
+
+	// ErrNotRelayed is returned when a packet of another router is refused
+	// because this router relays only for friends, and neither its source nor
+	// its destination is one.
+	ErrNotRelayed = errors.New("not routing: neither source nor destination is a friend")
 )
 
 // RouteFrame forwards the given frame to the next hop based on the destination
